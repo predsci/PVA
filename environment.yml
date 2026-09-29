@@ -1,0 +1,48 @@
+channels:
+  - conda-forge
+dependencies:
+  # -------- Core Python --------
+  - python=3.13.9
+
+  # -------- Python Runtime --------
+  - numpy
+  - scipy
+  - astropy
+  - sunpy
+  - psutil
+
+  # -------- Build Toolchain --------
+  - setuptools
+  - python-build
+
+  # -------- Testing / QA --------
+  - pytest
+  - mypy
+  - ruff
+
+  # -------- Docs --------
+  - sphinx
+  - sphinx-book-theme
+  - sphinx-gallery
+  - sphinx-design
+  - sphinx-copybutton
+  - numpydoc
+  - matplotlib
+  - python-dotenv
+  - imageio-ffmpeg
+  - ffmpeg=*=lgpl*   # the LGPL build; the same build the frozen app ships (deploy/pva.spec)
+
+  # -------- Pip installs --------
+  - pip
+  - pip:
+    - pyside6==6.11.1
+    - pyvistaqt==0.11.4
+    - qtawesome==1.4.2
+    - psi-io[hdf4,interp]==2.2.1
+    - mapflpy[hdf4]==1.2.1
+    - psi-data-utils==1.0.0
+    - pooch==1.9.0
+    - psi-pyvisual==1.0.3
+    - hapiclient==0.2.6  # Spacecraft in-situ data (vendor/cohoweb.py)
+    - superqt==0.8.2  # QToggleSwitch, QCollapsible, QColormapComboBox, ...
+    - cmap==0.7.2  # superqt's colormap combo backend

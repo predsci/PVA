@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- Disable App Sandbox (only App Store builds use sandbox=true).
+         The file/network entitlement keys that used to live below this
+         comment are meaningful only inside the sandbox: without
+         app-sandbox=true they are no-ops, so they have been dropped
+         rather than carried along unused. -->
+    <key>com.apple.security.app-sandbox</key>
+    <false/>
+
+    <!-- Hardened Runtime, tuned for a PyInstaller/VTK/Python bundle:
+         the interpreter JITs bytecode into unsigned pages and VTK's
+         ~150 shared libraries are ad-hoc signed with no Team ID, so
+         both checks must be relaxed or the app fails to launch. -->
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>

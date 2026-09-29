@@ -1,0 +1,13 @@
+version: 0.1.0
+name: POT3D Reader
+nodes:
+- type: POT3D File
+  title: POT3D File
+  position: [212.0, 0.0]
+  params:
+    source: psi-data-utils
+    dataset: PFSS
+    file: br
+edges: []
+groups: []
+notes: []

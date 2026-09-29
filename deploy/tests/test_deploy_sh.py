@@ -1,0 +1,217 @@
+"""Tests for the root ``deploy.sh`` script.
+
+Run explicitly (``pyproject.toml``'s ``testpaths`` is not modified for
+this pre-release deploy tooling)::
+
+    conda run -n pyvisual-apps-dev python -m pytest deploy/tests -q
+"""
+
+from __future__ import annotations
+
+import platform
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEPLOY_SH = REPO_ROOT / "deploy.sh"
+HOST_ARCH = platform.machine()
+
+PHASE_NAMES = (
+    "Preflight",
+    "Environment",
+    "Icon",
+    "Build",
+    "Sign",
+    "Smoke test",
+    "DMG",
+    "Summary",
+)
+
+
+def _run(*args: str, timeout: float = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", str(DEPLOY_SH), *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def test_bash_syntax_ok():
+    result = subprocess.run(
+        ["bash", "-n", str(DEPLOY_SH)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_sign_phase_codesigns_the_bundled_ffmpeg():
+    """Always-on: the Sign phase must codesign the nested ffmpeg
+    executable ahead of the app-level sign, or notarization later
+    rejects the unsigned binary inside an otherwise-signed bundle."""
+    text = DEPLOY_SH.read_text()
+    assert "Contents/Frameworks/ffmpeg" in text
+    nested = text[text.index("Codesigning nested executable") :]
+    nested = nested[: nested.index('codesign failed for ${ffmpeg_path}')]
+    assert '--entitlements "${ENTITLEMENTS_FILE}"' in nested
+
+
+def test_help_exits_zero_and_prints_usage():
+    result = _run("--help")
+    assert result.returncode == 0, result.stderr
+    assert "Usage" in result.stdout
+
+
+def test_unknown_flag_exits_nonzero_with_message():
+    result = _run("--frobnicate")
+    assert result.returncode != 0
+    assert "Unknown option" in (result.stdout + result.stderr)
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_dry_run_skip_env_reports_phases_and_config_without_side_effects():
+    build_dir = REPO_ROOT / "pva-deploy" / HOST_ARCH / "build"
+    dist_dir = REPO_ROOT / "pva-deploy" / HOST_ARCH / "dist"
+    build_existed = build_dir.exists()
+    dist_existed = dist_dir.exists()
+    build_mtime = build_dir.stat().st_mtime if build_existed else None
+    dist_mtime = dist_dir.stat().st_mtime if dist_existed else None
+
+    result = _run("--dry-run", "--skip-env")
+
+    assert result.returncode == 0, result.stderr
+    for phase in PHASE_NAMES:
+        assert phase in result.stdout, f"missing phase name {phase!r} in output"
+    assert "PVA" in result.stdout
+    assert "com.predsci.pva" in result.stdout
+
+    # No side effects: build/dist untouched (created, or mtimes bumped).
+    if build_existed:
+        assert build_dir.stat().st_mtime == build_mtime
+    else:
+        assert not build_dir.exists()
+    if dist_existed:
+        assert dist_dir.stat().st_mtime == dist_mtime
+    else:
+        assert not dist_dir.exists()
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_version_defaults_to_pva_dunder_version():
+    """With no ``--version`` override, the resolved version comes
+    from ``_pva/__init__.py``'s ``__version__`` (``git describe``/
+    ``0.0.0`` are only a last-resort fallback)."""
+    import _pva
+
+    result = _run("--dry-run", "--skip-env")
+    assert result.returncode == 0, result.stderr
+    assert f"Version:          {_pva.__version__}" in result.stdout
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_version_override_flag_wins():
+    result = _run("--dry-run", "--skip-env", "--version", "9.9.9")
+    assert result.returncode == 0, result.stderr
+    assert "Version:          9.9.9" in result.stdout
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_out_flag_relocates_build_and_dist(tmp_path):
+    out = tmp_path / "somewhere"
+    result = _run("--dry-run", "--skip-env", "--out", str(out))
+
+    assert result.returncode == 0, result.stderr
+    arch_dir = out / "pva-deploy" / HOST_ARCH
+    assert f"Output folder:    {arch_dir}" in result.stdout
+    assert f"build dir:      {arch_dir / 'build'}" in result.stdout
+    assert f"dist dir:       {arch_dir / 'dist'}" in result.stdout
+    # A dry run resolves the paths but creates nothing.
+    assert not out.exists()
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_out_desktop_shorthand():
+    result = _run("--dry-run", "--skip-env", "--out", "desktop")
+    assert result.returncode == 0, result.stderr
+    arch_dir = Path.home() / "Desktop" / "pva-deploy" / HOST_ARCH
+    assert f"Output folder:    {arch_dir}" in result.stdout
+
+
+def test_out_requires_value():
+    result = _run("--out")
+    assert result.returncode != 0
+    assert "--out requires a value" in (result.stdout + result.stderr)
+
+
+def test_arch_rejects_unknown_value():
+    result = _run("--arch", "mips")
+    assert result.returncode != 0
+    message = result.stdout + result.stderr
+    assert "arm64" in message
+    assert "x86_64" in message
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_dry_run_reports_arch_env_subdir_and_dmg():
+    result = _run("--dry-run", "--skip-env", "--arch", "x86_64")
+    assert result.returncode == 0, result.stderr
+    assert "Arch:             x86_64" in result.stdout
+    assert "Conda subdir:     osx-64" in result.stdout
+    expected_env = "pyvisual-apps-deploy" if HOST_ARCH == "x86_64" else "pyvisual-apps-deploy-x86_64"
+    assert f"Conda env:        {expected_env}" in result.stdout
+    expected_timeout = "180" if HOST_ARCH == "x86_64" else "900"
+    assert f"Smoke timeout:    {expected_timeout}" in result.stdout
+    assert str(REPO_ROOT / "pva-deploy" / "x86_64" / "dist") in result.stdout
+    assert f"PVA-{_resolved_version()}-x86_64.dmg" in result.stdout
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_dry_run_host_arch_uses_default_env_and_timeout():
+    result = _run("--dry-run", "--skip-env")
+    assert result.returncode == 0, result.stderr
+    assert f"Arch:             {HOST_ARCH}" in result.stdout
+    assert "Conda env:        pyvisual-apps-deploy " in result.stdout
+    assert "Smoke timeout:    180" in result.stdout
+
+
+def test_smoke_timeout_requires_positive_integer():
+    result = _run("--smoke-timeout", "abc")
+    assert result.returncode != 0
+
+    result = _run("--smoke-timeout", "0")
+    assert result.returncode != 0
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_env_only_reported_in_dry_run():
+    result = _run("--dry-run", "--skip-env", "--env-only")
+    assert result.returncode == 0, result.stderr
+    assert "Env only:         true" in result.stdout
+
+
+def _resolved_version() -> str:
+    import _pva
+
+    return _pva.__version__

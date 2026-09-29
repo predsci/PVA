@@ -1,0 +1,79 @@
+"""``ViewMenu``: the View menu.
+
+One raise action per dockable bottom pane (:data:`~_pva.views.
+pane_docks.PANE_KEYS`, static titles -- the Parameters dock's live
+title is not used here), then "Reset pane layout"
+(:meth:`~_pva.views.pane_docks.PaneDocks.reset_layout`), then a
+separator and the four canvas actions (Zoom In / Zoom Out / Fit Canvas
+to Selection / Fit Canvas to Graph): these now
+carry the ``view.zoom_in``/``view.zoom_out``/``view.fit_selection``/
+``view.fit_all`` shortcuts as ``QAction``s (``apply_shortcut``, window
+context) -- the matching ``QShortcut``s are removed from
+``views/canvas/scene.py``'s ``install_view_shortcuts`` (a QAction and a
+GraphView QShortcut on the same sequence would be ambiguous and neither
+fires).  User-visible consequence: those keys now fire with any focus
+in the window, not only the canvas.  ``view.reset`` stays on the
+GraphView (no menu action -- unbound from any dedicated command here).
+
+Its own module rather than a class in ``menus.py``: ``pane_docks.py``
+already imports ``menus.action_enablement``, so a ``ViewMenu`` living
+in ``menus.py`` would make the import circular.
+"""
+
+from __future__ import annotations
+
+from functools import partial
+from typing import TYPE_CHECKING
+
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import QMenu, QWidget
+
+from .keymap import COMMAND_LABELS, apply_shortcut
+from .pane_docks import PANE_KEYS, PANE_TITLES
+
+if TYPE_CHECKING:
+    from .canvas.scene import GraphView
+    from .pane_docks import PaneDocks
+
+__all__ = ["ViewMenu"]
+
+#: The four canvas actions, in menu order -- each a ``(command,
+#: GraphView method name)`` pair.
+_CANVAS_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("view.zoom_in", "zoom_in"),
+    ("view.zoom_out", "zoom_out"),
+    ("view.fit_selection", "fit_selection"),
+    ("view.fit_all", "fit_all"),
+)
+
+
+class ViewMenu(QMenu):
+    """The View menu: one raise action per pane, "Reset pane layout",
+    then the four canvas actions."""
+
+    def __init__(
+        self,
+        pane_docks: PaneDocks,
+        canvas: GraphView,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__("View", parent)
+        for key in PANE_KEYS:
+            action = QAction(PANE_TITLES[key], self)
+            action.triggered.connect(partial(pane_docks.raise_pane, key))
+            self.addAction(action)
+        self.addSeparator()
+        reset_action = QAction("Reset pane layout", self)
+        reset_action.triggered.connect(pane_docks.reset_layout)
+        self.addAction(reset_action)
+        self.addSeparator()
+        for command, method_name in _CANVAS_ACTIONS:
+            label = COMMAND_LABELS[command][1]
+            action = QAction(label, self)
+            apply_shortcut(action, command)
+            # A bound method reference, not a lambda closing over
+            # `method_name` -- `canvas` is fixed for this menu's whole
+            # lifetime (no session-load scene swap to track, unlike
+            # `install_view_shortcuts`'s own GraphView-level slots).
+            action.triggered.connect(getattr(canvas, method_name))
+            self.addAction(action)

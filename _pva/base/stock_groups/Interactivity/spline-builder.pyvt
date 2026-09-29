@@ -1,0 +1,36 @@
+version: 0.1.0
+name: Spline Builder
+nodes:
+- type: Pick Point
+  title: Pick Point
+  position: [0, 0]
+  params:
+    active: true
+    chord: '1'
+    picker: point
+    show_point: false
+- type: Accumulator
+  title: Accumulator
+  position: [300, 0]
+  params:
+    size: 8
+- type: Upsample
+  title: Upsample
+  position: [600, 0]
+  params:
+    factor: 10
+    line_method: cubic
+- type: Plot
+  title: Plot
+  position: [900, 0]
+  params:
+    form: splines
+    color_by: solid
+    color: '#ff2600'
+    show_scalar_bar: false
+edges:
+- {src: 0, dst: 1, port: x}
+- {src: 1, dst: 2, port: x}
+- {src: 2, dst: 3, port: in}
+groups: []
+notes: []

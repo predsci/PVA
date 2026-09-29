@@ -1,0 +1,42 @@
+version: 0.1.0
+name: Current Sheet
+nodes:
+- type: MAS File
+  title: MAS Reader (br)
+  position: [212.0, 0.0]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+    variable: br
+- type: Read
+  title: Read All
+  position: [424.0, 0.0]
+  params:
+    scales: true
+- type: To Mesh
+  title: To Mesh
+  position: [636.0, 0.0]
+- type: Contour
+  title: Br = 0
+  position: [848.0, 0.0]
+  params:
+    isosurfaces: 1
+    range: [0.0, 0.0]
+    method: contour
+- type: Plot
+  title: Plot
+  position: [1060.0, 0.0]
+  params:
+    show: true
+    color_by: solid
+    style: surface
+    show_scalar_bar: false
+    color: '#c2975a'
+edges:
+- {src: 0, dst: 1, port: reader}
+- {src: 1, dst: 2, port: x}
+- {src: 2, dst: 3, port: x}
+- {src: 3, dst: 4, port: in}
+groups: []
+notes: []

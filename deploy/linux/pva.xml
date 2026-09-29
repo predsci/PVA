@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  shared-mime-info definition for PVA session files (2026-09-20, "open
+  a file at launch", commit-history #97): declares application/x-pva-
+  session (*.pyv) so pva.desktop's MimeType= entry resolves to
+  something the desktop's MIME database actually knows, and file
+  managers offer PVA as the opener/icon for a .pyv file. Installed
+  under usr/share/mime/packages/ inside the AppDir by build.sh, beside
+  usr/share/applications/pva.desktop.
+-->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-pva-session">
+    <comment>PVA Session</comment>
+    <glob pattern="*.pyv"/>
+  </mime-type>
+</mime-info>

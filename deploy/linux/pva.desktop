@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PVA
+Comment=PSI Visual Analysis
+Exec=PVA %f
+Icon=pva
+Terminal=false
+Categories=Science;Education;
+StartupWMClass=PVA
+MimeType=application/x-pva-session;application/x-hdf;application/x-hdf5;

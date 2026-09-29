@@ -1,0 +1,60 @@
+version: 0.1.0
+name: Pick to Trace
+nodes:
+- type: MAS File
+  title: cor br file
+  position: [0, 0]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- type: MAS File
+  title: cor bt file
+  position: [0, 120]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- type: MAS File
+  title: cor bp file
+  position: [0, 240]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- type: Tracer
+  title: Tracer
+  position: [300, 120]
+- type: Pick Point
+  title: Pick Point
+  position: [0, 360]
+  params:
+    active: true
+    picker: cell
+    show_point: false
+- type: Trace Forward & Backward
+  title: Trace Forward & Backward
+  position: [600, 120]
+  exposed: [lps]
+  params:
+    values: polarity
+    r0: {value: 1.0, unit: R_sun}
+    r1: {value: 30.0, unit: R_sun}
+- type: Plot
+  title: Plot
+  position: [900, 120]
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+edges:
+- {src: 0, dst: 3, port: br}
+- {src: 1, dst: 3, port: bt}
+- {src: 2, dst: 3, port: bp}
+- {src: 3, dst: 5, port: tracer}
+- {src: 4, dst: 5, port: lps}
+- {src: 5, dst: 6, port: in}
+groups:
+- {name: Tracer, members: [0, 1, 2, 3], collapsed: true, parent: null}
+notes: []

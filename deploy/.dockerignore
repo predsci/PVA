@@ -1,0 +1,5 @@
+# Build context for deploy/linux/Dockerfile is deploy/ (so COPY
+# environment.yml works); trim what the image never needs.
+tests/
+icon/*.icns
+README.md

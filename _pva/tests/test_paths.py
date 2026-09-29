@@ -1,0 +1,115 @@
+"""Tests for base/paths.py -- the PVA home folder resolution.
+
+The autouse ``pva_home`` fixture (conftest.py) already points
+``PVA_HOME`` at a tmp directory for every test in the suite; these
+tests exercise the resolution logic itself, including the platform-
+default branches with ``PVA_HOME`` explicitly unset.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+
+from _pva.base import paths as paths_mod
+from _pva.base.paths import (
+    cache_dir,
+    config_dir,
+    ensure_dir,
+    groups_dir,
+    pva_home,
+    screenshots_dir,
+    sessions_dir,
+    templates_dir,
+    tmp_dir,
+)
+
+
+class TestEnvOverride:
+    def test_pva_home_env_wins(self, tmp_path, monkeypatch):
+        target = tmp_path / "custom_home"
+        monkeypatch.setenv("PVA_HOME", str(target))
+        assert pva_home() == target
+
+    def test_resolved_fresh_every_call(self, tmp_path, monkeypatch):
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        monkeypatch.setenv("PVA_HOME", str(first))
+        assert pva_home() == first
+        monkeypatch.setenv("PVA_HOME", str(second))
+        assert pva_home() == second
+
+
+class TestPlatformDefaults:
+    def test_macos_default(self, monkeypatch):
+        monkeypatch.delenv("PVA_HOME", raising=False)
+        monkeypatch.setattr(paths_mod.sys, "platform", "darwin")
+        assert pva_home() == Path("~/Library/Application Support/pva").expanduser()
+
+    def test_windows_default_uses_appdata(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("PVA_HOME", raising=False)
+        monkeypatch.setattr(paths_mod.sys, "platform", "win32")
+        monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+        assert pva_home() == tmp_path / "roaming" / "pva"
+
+    def test_windows_default_without_appdata(self, monkeypatch):
+        monkeypatch.delenv("PVA_HOME", raising=False)
+        monkeypatch.setattr(paths_mod.sys, "platform", "win32")
+        monkeypatch.delenv("APPDATA", raising=False)
+        assert pva_home() == Path("~/AppData/Roaming/pva").expanduser()
+
+    def test_linux_default_xdg_data_home(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("PVA_HOME", raising=False)
+        monkeypatch.setattr(paths_mod.sys, "platform", "linux")
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+        assert pva_home() == tmp_path / "xdg" / "pva"
+
+    def test_linux_default_without_xdg(self, monkeypatch):
+        monkeypatch.delenv("PVA_HOME", raising=False)
+        monkeypatch.setattr(paths_mod.sys, "platform", "linux")
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+        assert pva_home() == Path("~/.local/share/pva").expanduser()
+
+
+class TestSubdirs:
+    def test_config_dir_is_home(self):
+        assert config_dir() == pva_home()
+
+    def test_subdir_names(self):
+        home = pva_home()
+        assert groups_dir() == home / "groups"
+        assert templates_dir() == home / "templates"
+        assert sessions_dir() == home / "sessions"
+        assert tmp_dir() == home / "tmp"
+        assert cache_dir() == home / "cache"
+        assert screenshots_dir() == home / "screenshots"
+
+    def test_ensure_dir_creates_and_returns(self, tmp_path):
+        target = tmp_path / "a" / "b" / "c"
+        assert not target.exists()
+        result = ensure_dir(target)
+        assert result == target
+        assert target.is_dir()
+
+    def test_ensure_dir_idempotent(self, tmp_path):
+        target = tmp_path / "already"
+        target.mkdir()
+        ensure_dir(target)  # must not raise on an existing dir
+        assert target.is_dir()
+
+
+class TestDownstreamPaths:
+    def test_settings_path_under_home(self):
+        from _pva.base.settings import Settings
+
+        assert Settings().path == pva_home() / "settings.yaml"
+
+    def test_stylesheet_path_under_home(self):
+        from _pva.views.style import stylesheet_path
+
+        assert stylesheet_path() == pva_home() / "style.toml"
+
+    def test_spacecraft_cache_under_home(self):
+        from _pva.base.engines.spacecraft import default_cache_dir
+
+        assert default_cache_dir() == pva_home() / "cache" / "spacecraft"

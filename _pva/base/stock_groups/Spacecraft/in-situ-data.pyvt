@@ -1,0 +1,28 @@
+version: 0.1.0
+name: In Situ Data
+nodes:
+- type: Spacecraft
+  title: Spacecraft
+  position: [0, 0]
+  params:
+    t0: '2024-03-01T00:00:00'
+    t1: '2024-03-20T00:00:00'
+    quantities: [br]
+- type: Spacecraft Read
+  title: Spacecraft Read
+  position: [300, 0]
+- type: Plot
+  title: Plot
+  position: [600, 0]
+  params:
+    form: points
+    render_points_as_spheres: true
+    point_size: 5.0
+    cmap: bwr
+  symmetric:
+  - clim
+edges:
+- {src: 0, dst: 1, port: sc, component: br}
+- {src: 1, dst: 2, port: in}
+groups: []
+notes: []

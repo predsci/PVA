@@ -1,0 +1,14 @@
+#!/bin/sh
+# AppRun -- AppImage entry point for PVA.
+#
+# pyvistaqt's VTK render widget is unreliable under Qt's wayland
+# platform plugin; xcb (via XWayland on Wayland sessions) is the safe
+# default. Still overridable by the caller's environment. The AppImage
+# runtime exports $APPDIR before this script runs; when AppRun is
+# launched directly from an extracted bundle (a smoke test, or a
+# user's --appimage-extract), $APPDIR is unset, so fall back to this
+# script's own location.
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-xcb}"
+APPDIR="${APPDIR:-$(dirname "$(readlink -f "$0")")}"
+
+exec "$APPDIR/usr/bin/PVA/PVA" "$@"

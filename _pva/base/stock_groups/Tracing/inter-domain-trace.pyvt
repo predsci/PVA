@@ -1,0 +1,94 @@
+version: 0.1.0
+name: Inter-Domain Trace
+nodes:
+- type: MAS File
+  title: cor br file
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- type: MAS File
+  title: cor bt file
+  position: [0, 120]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- type: MAS File
+  title: cor bp file
+  position: [0, 240]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- type: Tracer
+  title: Coronal Tracer
+  position: [300, 120]
+  ports: {inputs: left, outputs: right}
+- type: MAS File
+  title: hel br file
+  position: [0, 360]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: br002
+- type: MAS File
+  title: hel bt file
+  position: [0, 480]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: bt002
+- type: MAS File
+  title: hel bp file
+  position: [0, 600]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: bp002
+- type: Tracer
+  title: Heliospheric Tracer
+  position: [300, 480]
+  ports: {inputs: left, outputs: right}
+- type: Trace Multi Domain
+  title: Trace Multi Domain
+  position: [600, 300]
+  ports: {inputs: left, outputs: top}
+  params:
+    r: {value: 1.0, unit: R_sun}
+    values: polarity
+    r0: {value: 1.0, unit: R_sun}
+    r1: {value: 236.0, unit: R_sun}
+    atol: {value: 1.0, unit: R_sun}
+    r_interface: {value: 30.0, unit: R_sun}
+- type: Plot
+  title: Plot
+  position: [600, 120]
+  ports: {inputs: bottom, outputs: right}
+  params:
+    show: true
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+edges:
+- {src: 0, dst: 3, port: br}
+- {src: 1, dst: 3, port: bt}
+- {src: 2, dst: 3, port: bp}
+- {src: 4, dst: 7, port: br}
+- {src: 5, dst: 7, port: bt}
+- {src: 6, dst: 7, port: bp}
+- {src: 3, dst: 8, port: cor}
+- {src: 7, dst: 8, port: hel}
+- {src: 8, dst: 9, port: in}
+groups:
+- {name: Coronal Tracer, members: [0, 1, 2, 3], collapsed: true, parent: null}
+- {name: Heliospheric Tracer, members: [4, 5, 6, 7], collapsed: true, parent: null}
+notes: []

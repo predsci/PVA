@@ -1,0 +1,111 @@
+version: 0.1.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [1200, 240]
+- id: 1
+  type: MAS File
+  title: MAS File
+  position: [0, 120]
+  ports: {inputs: top, outputs: bottom}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: rho002
+- id: 2
+  type: Read
+  title: Read All
+  position: [0, 240]
+  ports: {inputs: top, outputs: bottom}
+- id: 3
+  type: Log10
+  title: Log10
+  position: [0, 360]
+  ports: {inputs: top, outputs: right}
+- id: 4
+  type: Plane
+  title: Plane
+  position: [300, 0]
+  params:
+    center:
+    - 0.0
+    - 0.0
+    - 0.0
+    i_size: {value: 6.0, unit: R_sun}
+    j_size: {value: 6.0, unit: R_sun}
+    i_resolution: 60
+    j_resolution: 60
+- id: 5
+  type: Sample
+  title: Sample
+  position: [600, 0]
+- id: 6
+  type: Plot
+  title: Plot
+  position: [900, 0]
+  params:
+    cmap: plasma
+- id: 7
+  type: Sphere
+  title: Sphere
+  position: [300, 480]
+  params:
+    radius: {value: 2.0, unit: R_sun}
+    theta_resolution: 90
+    phi_resolution: 180
+- id: 8
+  type: Sample
+  title: Sample
+  position: [600, 480]
+- id: 9
+  type: Plot
+  title: Plot
+  position: [900, 480]
+  params:
+    cmap: plasma
+edges:
+- {src: 1, dst: 2, port: reader}
+- {src: 2, dst: 3, port: x}
+- {src: 4, dst: 5, port: x}
+- {src: 3, dst: 5, port: field}
+- {src: 5, dst: 6, port: in}
+- {src: 7, dst: 8, port: x}
+- {src: 3, dst: 8, port: field}
+- {src: 8, dst: 9, port: in}
+- {src: 6, dst: 0, port: scene}
+- {src: 9, dst: 0, port: scene}
+groups:
+- {id: 0, name: Log10 Density, members: [1, 2, 3], collapsed: true, parent: null}
+- {id: 1, name: Plane Sample, members: [4, 5, 6], collapsed: false, parent: null}
+- {id: 2, name: Sphere Sample, members: [7, 8, 9], collapsed: false, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    Geometry Sampling shows the Sample function: it interpolates a field (here, log10 density) onto any geometry's points, whether or not that geometry lines up with the file's own grid.
+
+    Plane Sample builds a flat 6x6 R_sun cut through the origin and samples density onto its 60x60 grid; Sphere Sample instead samples the same field onto a sphere of radius 2 R_sun.
+
+    Swap the Plane/Sphere for any other Datasets ▸ Shapes node, or point the MAS File node at a different quantity, and the Sample nodes keep working unchanged -- only the geometry or the field changes.
+
+    Built from: no stock groups -- a plain MAS reader chain plus two Shapes nodes.
+- id: 1
+  title: Log10 Density
+  body: Density read in and log10'd, ready to promote to a mesh or sample.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Plane Sample
+  body: A flat cut through the origin, sampled with the Log10 density field.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Sphere Sample
+  body: A spherical shell, sampled with the Log10 density field.
+  collapsed: true
+  group: 2
+camera: null
+plotter: 0

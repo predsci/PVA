@@ -1,0 +1,180 @@
+version: 0.1.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Measured
+  position: [1500, 120]
+- id: 1
+  type: XYZ Plotter
+  title: Model
+  position: [1500, 600]
+- id: 2
+  type: Spacecraft
+  title: Spacecraft
+  position: [0, 0]
+  params:
+    t0: '2024-03-01T00:00:00'
+    t1: '2024-03-20T00:00:00'
+    quantities:
+    - br
+- id: 3
+  type: Spacecraft Read
+  title: Spacecraft Read
+  position: [300, 0]
+- id: 4
+  type: Plot
+  title: Plot
+  position: [600, 0]
+  params:
+    form: points
+    render_points_as_spheres: true
+    point_size: 5.0
+    cmap: bwr
+  symmetric:
+  - clim
+- id: 5
+  type: Map File
+  title: Map File
+  position: [0, 360]
+  ports: {inputs: top, outputs: bottom}
+  params:
+    source: psi-data-utils
+    dataset: Quantities
+    file: ch_pm
+- id: 6
+  type: Read
+  title: Read All
+  position: [0, 480]
+  ports: {inputs: top, outputs: right}
+- id: 7
+  type: Set Scale
+  title: Radius
+  position: [300, 480]
+  ports: {inputs: left, outputs: top}
+  params:
+    value: 1.0
+- id: 8
+  type: Plot
+  title: Plot
+  position: [300, 360]
+  ports: {inputs: bottom, outputs: right}
+  params:
+    cmap: bwr
+    show_scalar_bar: false
+- id: 9
+  type: MAS File
+  title: MAS File
+  position: [300, 600]
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: br002
+- id: 10
+  type: Read
+  title: Interpolate
+  position: [600, 600]
+  params:
+    method: points
+- id: 11
+  type: Convert
+  title: To Gauss
+  position: [900, 600]
+  params:
+    unit: G
+- id: 12
+  type: Plot
+  title: Plot
+  position: [1200, 600]
+  params:
+    form: points
+    render_points_as_spheres: true
+    point_size: 5.0
+    cmap: bwr
+  symmetric:
+  - clim
+- id: 13
+  type: Map File
+  title: Map File
+  position: [0, 960]
+  ports: {inputs: top, outputs: bottom}
+  params:
+    source: psi-data-utils
+    dataset: Quantities
+    file: ch_pm
+- id: 14
+  type: Read
+  title: Read All
+  position: [0, 1080]
+  ports: {inputs: top, outputs: right}
+- id: 15
+  type: Set Scale
+  title: Radius
+  position: [300, 1080]
+  ports: {inputs: left, outputs: top}
+  params:
+    value: 1.0
+- id: 16
+  type: Plot
+  title: Plot
+  position: [300, 960]
+  ports: {inputs: bottom, outputs: right}
+  params:
+    cmap: bwr
+    show_scalar_bar: false
+edges:
+- {src: 2, dst: 3, port: sc, component: br}
+- {src: 3, dst: 4, port: in}
+- {src: 5, dst: 6, port: reader}
+- {src: 6, dst: 7, port: x}
+- {src: 7, dst: 8, port: in}
+- {src: 9, dst: 10, port: reader}
+- {src: 3, dst: 10, port: lps}
+- {src: 10, dst: 11, port: x}
+- {src: 11, dst: 12, port: in}
+- {src: 13, dst: 14, port: reader}
+- {src: 14, dst: 15, port: x}
+- {src: 15, dst: 16, port: in}
+- {src: 4, dst: 0, port: scene}
+- {src: 8, dst: 0, port: scene}
+- {src: 12, dst: 1, port: scene}
+- {src: 16, dst: 1, port: scene}
+groups:
+- {id: 0, name: In Situ Data, members: [2, 3, 4], collapsed: false, parent: null}
+- {id: 1, name: Coronal Hole Map, members: [5, 6, 7, 8], collapsed: true, parent: null}
+- {id: 2, name: Model Sample, members: [9, 10, 11, 12], collapsed: false, parent: null}
+- {id: 3, name: Coronal Hole Map, members: [13, 14, 15, 16], collapsed: true, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    In Situ vs Model compares a spacecraft's own measured Br against the same quantity sampled from a MAS heliosphere model, side by side in two Plotters.
+
+    Measured (Plotter A) fetches PSP's in-situ Br over a 1-to-20-March-2024 window (the Spacecraft node's br dot, dragged into Spacecraft Read's sc port); Model (Plotter B) reads a MAS heliosphere Br file and samples it at those exact same trajectory points (a Read node, method = points; its lps port is wired straight from the Spacecraft Read node), then a Convert node re-expresses the sampled values in Gauss (MAS files are in code units, MAS_b, about 2.2 G each; the measured Br is already in Gauss), so both Plots color the identical set of points on the same physical scale.
+
+    The comparison is qualitative, not a true epoch match: the model run is a single Carrington rotation (CR2309), not a time-dependent simulation covering PSP's actual dates.
+
+    Built from: Groups ▸ Stock ▸ Spacecraft ▸ In Situ Data; Groups ▸ Stock ▸ Maps ▸ Coronal Hole Map.
+- id: 1
+  title: In Situ Data
+  body: Measured Br along the spacecraft's own trajectory.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Coronal Hole Map
+  body: Photospheric coronal hole map (ch_pm), placed on a sphere of radius 1 R_sun by Set Scale, shown for context.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Model Sample
+  body: The same trajectory points, sampled from a MAS heliosphere model instead of measured, then converted from MAS code units to Gauss.
+  collapsed: true
+  group: 2
+- id: 4
+  title: Coronal Hole Map
+  body: Photospheric coronal hole map (ch_pm), placed on a sphere of radius 1 R_sun by Set Scale, shown for context.
+  collapsed: true
+  group: 3
+camera: null
+plotter: 0

@@ -1,0 +1,62 @@
+version: 0.1.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [600, 120]
+- id: 1
+  type: Map File
+  title: Map File
+  position: [0, 120]
+  ports: {inputs: top, outputs: bottom}
+  params:
+    source: psi-data-utils
+    dataset: Quantities
+    file: ch_pm
+- id: 2
+  type: Read
+  title: Read All
+  position: [0, 240]
+  ports: {inputs: top, outputs: right}
+- id: 3
+  type: Set Scale
+  title: Radius
+  position: [300, 240]
+  ports: {inputs: left, outputs: top}
+  params:
+    value: 1.0
+- id: 4
+  type: Plot
+  title: Plot
+  position: [300, 120]
+  ports: {inputs: bottom, outputs: right}
+  params:
+    cmap: bwr
+    show_scalar_bar: false
+edges:
+- {src: 1, dst: 2, port: reader}
+- {src: 2, dst: 3, port: x}
+- {src: 3, dst: 4, port: in}
+- {src: 4, dst: 0, port: scene}
+groups:
+- {id: 0, name: Coronal Hole Map, members: [1, 2, 3, 4], collapsed: false, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    "ch_pm" is a photospheric coronal-hole map: a 2-D (theta, phi) polarity-signed array.
+
+    Map File reads it: the fixed reader for exactly this shape of file (no MAS/POT3D model metadata), always interpreting it as a 2-D (theta, phi) map -- mesh staggering "mm" ("main-main") to say the scales cannot be remeshed to some alternative staggering, and axes t,p (instead of the usual r,t,p) to say the file is two-dimensional, no radial axis.
+
+    Set Scale then adds the missing radial axis by placing the whole 2-D map on a sphere of radius 1 R_sun (the photosphere); raise its value to lift the map to a different shell for comparison against, say, a source-surface quantity.
+
+    Built from: Groups ▸ Stock ▸ Maps ▸ Coronal Hole Map.
+- id: 1
+  title: Coronal Hole Map
+  body: Photospheric coronal hole map (ch_pm), placed on a sphere of radius 1 R_sun by Set Scale, shown for context.
+  collapsed: true
+  group: 0
+camera: null
+plotter: 0

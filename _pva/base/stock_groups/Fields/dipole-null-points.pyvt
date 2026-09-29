@@ -1,0 +1,27 @@
+version: 0.1.0
+name: Dipole Null Points
+nodes:
+- type: Poloidal Field
+  title: Poloidal Field
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    moment: 1.0
+    uniform: 0.5
+    uniform_direction: [1, 0, 0]
+- type: Null Points
+  title: Null Points
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+- type: Plot
+  title: Plot
+  position: [600, 0]
+  params:
+    point_size: 10.0
+    render_points_as_spheres: true
+    clim: [-1.0, 1.0]
+edges:
+- {src: 0, dst: 1, port: v}
+- {src: 1, dst: 2, port: in}
+groups: []
+notes: []

@@ -1,0 +1,220 @@
+version: 0.1.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [1800, 240]
+- id: 1
+  type: Spacecraft
+  title: Spacecraft
+  position: [0, 0]
+  params:
+    t0: '2024-03-01T00:00:00'
+    t1: '2024-04-01T00:00:00'
+- id: 2
+  type: Spacecraft Read
+  title: Spacecraft Read
+  position: [300, 0]
+- id: 3
+  type: Plot
+  title: Plot
+  position: [600, 0]
+  params:
+    form: points
+    render_points_as_spheres: true
+    point_size: 5.0
+- id: 4
+  type: Downsample
+  title: Downsample
+  position: [600, 120]
+  params:
+    mode: stride
+    stride: 12
+- id: 5
+  type: Plot
+  title: Plot
+  position: [900, 120]
+  params:
+    form: points
+    render_points_as_spheres: true
+    point_size: 5.0
+- id: 6
+  type: MAS File
+  title: cor br file
+  position: [0, 360]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 7
+  type: MAS File
+  title: cor bt file
+  position: [0, 480]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- id: 8
+  type: MAS File
+  title: cor bp file
+  position: [0, 600]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- id: 9
+  type: Tracer
+  title: Coronal Tracer
+  position: [300, 480]
+  ports: {inputs: left, outputs: right}
+- id: 10
+  type: MAS File
+  title: hel br file
+  position: [0, 720]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: br002
+- id: 11
+  type: MAS File
+  title: hel bt file
+  position: [0, 840]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: bt002
+- id: 12
+  type: MAS File
+  title: hel bp file
+  position: [0, 960]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: bp002
+- id: 13
+  type: Tracer
+  title: Heliospheric Tracer
+  position: [300, 840]
+  ports: {inputs: left, outputs: right}
+- id: 14
+  type: Trace Multi Domain
+  title: Trace Multi Domain
+  position: [600, 660]
+  exposed: [lps]
+  params:
+    values: polarity
+    r0: {value: 1.0, unit: R_sun}
+    r1: {value: 236.0, unit: R_sun}
+    atol: {value: 1.0, unit: R_sun}
+- id: 15
+  type: Plot
+  title: Plot
+  position: [900, 480]
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+- id: 16
+  type: Map File
+  title: Map File
+  position: [0, 1320]
+  ports: {inputs: top, outputs: bottom}
+  params:
+    source: psi-data-utils
+    dataset: Quantities
+    file: ch_pm
+- id: 17
+  type: Read
+  title: Read All
+  position: [0, 1440]
+  ports: {inputs: top, outputs: right}
+- id: 18
+  type: Set Scale
+  title: Radius
+  position: [300, 1440]
+  ports: {inputs: left, outputs: top}
+  params:
+    value: 1.0
+- id: 19
+  type: Plot
+  title: Plot
+  position: [300, 1320]
+  ports: {inputs: bottom, outputs: right}
+  params:
+    cmap: bwr
+    show_scalar_bar: false
+edges:
+- {src: 1, dst: 2, port: sc, component: ephemeris}
+- {src: 2, dst: 3, port: in}
+- {src: 2, dst: 4, port: x}
+- {src: 4, dst: 5, port: in}
+- {src: 4, dst: 14, port: lps}
+- {src: 6, dst: 9, port: br}
+- {src: 7, dst: 9, port: bt}
+- {src: 8, dst: 9, port: bp}
+- {src: 10, dst: 13, port: br}
+- {src: 11, dst: 13, port: bt}
+- {src: 12, dst: 13, port: bp}
+- {src: 9, dst: 14, port: cor}
+- {src: 13, dst: 14, port: hel}
+- {src: 14, dst: 15, port: in}
+- {src: 16, dst: 17, port: reader}
+- {src: 17, dst: 18, port: x}
+- {src: 18, dst: 19, port: in}
+- {src: 3, dst: 0, port: scene}
+- {src: 5, dst: 0, port: scene}
+- {src: 15, dst: 0, port: scene}
+- {src: 19, dst: 0, port: scene}
+groups:
+- {id: 0, name: Ephemeris, members: [1, 2, 3], collapsed: true, parent: null}
+- {id: 1, name: Inter-Domain Trace, members: [14, 15], collapsed: false, parent: null}
+- {id: 2, name: Coronal Tracer, members: [6, 7, 8, 9], collapsed: true, parent: 1}
+- {id: 3, name: Heliospheric Tracer, members: [10, 11, 12, 13], collapsed: true, parent: 1}
+- {id: 4, name: Coronal Hole Map, members: [16, 17, 18, 19], collapsed: true, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    Spacecraft Launch Points turns a whole spacecraft orbit into a set of field-line launch points: PSP's March 2024 ephemeris (about 744 hourly points) is downsampled by a stride of 12, leaving 62 points roughly one every half day.
+
+    Those 62 points feed Trace Multi Domain's lps port directly, so each one launches a field line traced through both the coronal and heliospheric domains via Inter-Domain Trace.
+
+    Raise or lower Downsample's stride to trade off launch-point density against how many field lines get traced.
+
+    Built from: Groups ▸ Stock ▸ Spacecraft ▸ Ephemeris; Groups ▸ Stock ▸ Tracing ▸ Inter-Domain Trace; Groups ▸ Stock ▸ Maps ▸ Coronal Hole Map.
+- id: 1
+  title: Ephemeris
+  body: One spacecraft's Carrington-frame trajectory, fetched and plotted as points.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Inter-Domain Trace
+  body: The multi-domain trace, joining the coronal and heliospheric tracers at r_interface.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Coronal Tracer
+  body: The coronal-domain Tracer, wired to br/bt/bp MAS corona files.
+  collapsed: true
+  group: 2
+- id: 4
+  title: Heliospheric Tracer
+  body: The heliospheric-domain Tracer, wired to br/bt/bp MAS heliosphere files.
+  collapsed: true
+  group: 3
+- id: 5
+  title: Coronal Hole Map
+  body: Photospheric coronal hole map (ch_pm), placed on a sphere of radius 1 R_sun by Set Scale, shown for context.
+  collapsed: true
+  group: 4
+camera: null
+plotter: 0

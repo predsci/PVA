@@ -1,0 +1,44 @@
+name: Release notes
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compose the release notes from the tagged commit
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          git log -1 --format=%b "${tag}" > notes.md
+          {
+            echo
+            echo "---"
+            echo
+            echo "**Note:** the most recent installers and documentation for PVA are published at"
+            echo "<https://www.predsci.com/doc/PVA/>. Binaries attached to GitHub releases, if any,"
+            echo "may lag behind that site."
+          } >> notes.md
+
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          latest="$(git tag --list 'v*' --sort=-v:refname | head -n 1)"
+          args=(--title "PVA ${tag}" --notes-file notes.md)
+          if [[ "${tag}" == "${latest}" ]]; then args+=(--latest); else args+=(--latest=false); fi
+          case "${tag}" in v0.*) args+=(--prerelease) ;; esac
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release edit "${tag}" "${args[@]}"
+          else
+            gh release create "${tag}" "${args[@]}"
+          fi

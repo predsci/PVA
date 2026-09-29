@@ -1,0 +1,189 @@
+version: 0.1.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [2400, 360]
+- id: 1
+  type: MAS File
+  title: MAS Reader
+  position: [300, 0]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 2
+  type: Read
+  title: Read All
+  position: [600, 0]
+- id: 3
+  type: To Mesh
+  title: To Mesh
+  position: [900, 0]
+- id: 4
+  type: Contour
+  title: Br = 0
+  position: [1200, 0]
+  params:
+    isosurfaces: 1
+    range: [0.0, 0.0]
+- id: 5
+  type: MAS File
+  title: MAS Reader
+  position: [300, 240]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- id: 6
+  type: Read
+  title: Read All
+  position: [600, 240]
+- id: 7
+  type: To Mesh
+  title: To Mesh
+  position: [900, 240]
+- id: 8
+  type: Contour
+  title: Bt = 0
+  position: [1200, 240]
+  params:
+    isosurfaces: 1
+    range: [0.0, 0.0]
+- id: 9
+  type: MAS File
+  title: MAS Reader
+  position: [300, 480]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- id: 10
+  type: Read
+  title: Read All
+  position: [600, 480]
+- id: 11
+  type: To Mesh
+  title: To Mesh
+  position: [900, 480]
+- id: 12
+  type: Contour
+  title: Bp = 0
+  position: [1200, 480]
+  params:
+    isosurfaces: 1
+    range: [0.0, 0.0]
+- id: 13
+  type: Plot
+  title: Plot
+  position: [1500, 0]
+  params:
+    color_by: solid
+    color: '#c2975a'
+    opacity: 0.3
+    show_scalar_bar: false
+- id: 14
+  type: Intersect
+  title: Intersect
+  position: [1500, 120]
+- id: 15
+  type: Line Intersection
+  title: Line Intersection
+  position: [1800, 240]
+- id: 16
+  type: Plot
+  title: Plot
+  position: [2100, 240]
+  params:
+    point_size: 10.0
+    color_by: solid
+    color: '#ffffff'
+- id: 17
+  type: Tracer
+  title: Tracer
+  position: [300, 720]
+- id: 18
+  type: Trace Forward & Backward
+  title: Trace Forward & Backward
+  position: [600, 720]
+  exposed: [lps]
+  params:
+    values: polarity
+    r0: {value: 1.0, unit: R_sun}
+    r1: {value: 30.0, unit: R_sun}
+- id: 19
+  type: Plot
+  title: Plot
+  position: [900, 720]
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+edges:
+- {src: 1, dst: 2, port: reader}
+- {src: 2, dst: 3, port: x}
+- {src: 3, dst: 4, port: x}
+- {src: 5, dst: 6, port: reader}
+- {src: 6, dst: 7, port: x}
+- {src: 7, dst: 8, port: x}
+- {src: 9, dst: 10, port: reader}
+- {src: 10, dst: 11, port: x}
+- {src: 11, dst: 12, port: x}
+- {src: 4, dst: 13, port: in}
+- {src: 4, dst: 14, port: x}
+- {src: 8, dst: 14, port: y}
+- {src: 14, dst: 15, port: x}
+- {src: 12, dst: 15, port: surface}
+- {src: 15, dst: 16, port: in}
+- {src: 1, dst: 17, port: br}
+- {src: 5, dst: 17, port: bt}
+- {src: 9, dst: 17, port: bp}
+- {src: 15, dst: 18, port: lps}
+- {src: 17, dst: 18, port: tracer}
+- {src: 18, dst: 19, port: in}
+- {src: 13, dst: 0, port: scene}
+- {src: 16, dst: 0, port: scene}
+- {src: 19, dst: 0, port: scene}
+groups:
+- {id: 0, name: Br = 0, members: [1, 2, 3, 4], collapsed: true, parent: null}
+- {id: 1, name: Bt = 0, members: [5, 6, 7, 8], collapsed: true, parent: null}
+- {id: 2, name: Bp = 0, members: [9, 10, 11, 12], collapsed: true, parent: null}
+- {id: 3, name: Null Points, members: [14, 15, 16], collapsed: false, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    This pipeline takes several seconds to evaluate; the field-line trace from the null points is the slow leg.
+
+    Intersecting Isosurfaces finds the magnetic null points in a MAS corona run: three isosurfaces (Br = 0, Bt = 0, Bp = 0) each mark where one component vanishes, and a point where all three surfaces meet is where the whole vector field B is zero.
+
+    Intersect finds the curve where the Br and Bt surfaces cross; Line Intersection then finds the discrete points where that curve punches through the Bp surface -- those are the null points, shown as white spheres.
+
+    The three MAS File readers double as both the isosurface sources and the Tracer's br/bt/bp inputs, so the null points themselves become launch points for Trace Forward & Backward; a translucent copy of the Br = 0 surface (the current sheet) is shown for context.
+
+    Built from: Groups ▸ Stock ▸ Surfaces ▸ Null Points (Isosurfaces). Functions ▸ Calculus ▸ Null Points finds the same points directly from one vector field, with no isosurface chain at all.
+- id: 1
+  title: Br = 0
+  body: The Br = 0 isosurface, one of three used to find magnetic null points.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Bt = 0
+  body: The Bt = 0 isosurface, one of three used to find magnetic null points.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Bp = 0
+  body: The Bp = 0 isosurface, one of three used to find magnetic null points.
+  collapsed: true
+  group: 2
+- id: 4
+  title: Null Points
+  body: Where all three B-component isosurfaces meet -- the magnetic null points.
+  collapsed: true
+  group: 3
+camera: null
+plotter: 0

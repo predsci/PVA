@@ -1,0 +1,38 @@
+version: 0.1.0
+name: Isosurfaces
+nodes:
+- type: MAS File
+  title: MAS Reader
+  position: [300, 0]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: rho002
+- type: Read
+  title: Read All
+  position: [600, 0]
+- type: Log10
+  title: Log10
+  position: [900, 0]
+- type: To Mesh
+  title: To Mesh
+  position: [1200, 0]
+- type: Contour
+  title: Contour
+  position: [1500, 0]
+  params:
+    isosurfaces: 4
+- type: Plot
+  title: Plot
+  position: [1800, 0]
+  params:
+    opacity: 0.4
+edges:
+- {src: 0, dst: 1, port: reader}
+- {src: 1, dst: 2, port: x}
+- {src: 2, dst: 3, port: x}
+- {src: 3, dst: 4, port: x}
+- {src: 4, dst: 5, port: in}
+groups:
+- {name: Log10 Density, members: [0, 1, 2], collapsed: true, parent: null}
+notes: []

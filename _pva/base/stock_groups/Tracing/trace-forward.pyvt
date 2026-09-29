@@ -1,0 +1,58 @@
+version: 0.1.0
+name: Trace Forward
+nodes:
+- type: MAS File
+  title: cor br file
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- type: MAS File
+  title: cor bt file
+  position: [0, 120]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- type: MAS File
+  title: cor bp file
+  position: [0, 240]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- type: Tracer
+  title: Coronal Tracer
+  position: [300, 120]
+  ports: {inputs: left, outputs: right}
+- type: Trace Forward
+  title: Trace Forward
+  position: [600, 120]
+  ports: {inputs: left, outputs: bottom}
+  params:
+    r: {value: 1.0, unit: R_sun}
+    values: polarity
+    r0: {value: 1.0, unit: R_sun}
+    r1: {value: 30.0, unit: R_sun}
+- type: Plot
+  title: Plot
+  position: [600, 240]
+  ports: {inputs: top, outputs: right}
+  params:
+    show: true
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+edges:
+- {src: 0, dst: 3, port: br}
+- {src: 1, dst: 3, port: bt}
+- {src: 2, dst: 3, port: bp}
+- {src: 3, dst: 4, port: tracer}
+- {src: 4, dst: 5, port: in}
+groups: []
+notes: []

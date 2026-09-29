@@ -1,0 +1,97 @@
+version: 0.1.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [1500, 120]
+- id: 1
+  type: Table DAT
+  title: Time Series Table
+  position: [0, 0]
+  params:
+    source: path
+    path: ''
+    table_format: fixed_width
+    frame: rtp
+    c1: pos_r
+    c2: pos_t
+    c3: pos_p
+    time: time
+    values: [spacecraft_br, simulation_br]
+- id: 2
+  type: Read
+  title: Read All
+  position: [300, 0]
+- id: 3
+  type: Plot
+  title: Plot
+  position: [600, 0]
+  params:
+    form: points
+    render_points_as_spheres: true
+    point_size: 5.0
+    cmap: bwr
+    dataid: spacecraft_br
+  symmetric:
+  - clim
+- id: 4
+  type: Stack Slice
+  title: Stack Slice
+  position: [600, 120]
+  exposed: [time]
+  params:
+    method: value
+    time_mode: instant
+- id: 5
+  type: DateTime
+  title: DateTime
+  position: [600, 240]
+  params:
+    value: '2024-04-20T00:00:00'
+- id: 6
+  type: Plot
+  title: Plot
+  position: [900, 120]
+  params:
+    color_by: solid
+    form: points
+    render_points_as_spheres: true
+    point_size: 14.0
+edges:
+- {src: 1, dst: 2, port: reader}
+- {src: 2, dst: 3, port: in}
+- {src: 2, dst: 4, port: x}
+- {src: 5, dst: 4, port: time}
+- {src: 4, dst: 6, port: in}
+- {src: 3, dst: 0, port: scene}
+- {src: 6, dst: 0, port: scene}
+groups:
+- {id: 0, name: Time Series Table, members: [1, 2, 3], collapsed: false, parent: null}
+- {id: 1, name: Time Cursor, members: [4, 5, 6], collapsed: false, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    Table Time Series reads a table downloaded from the Time Series tool on MHDweb (https://predsci.com/mhdweb2/tools/time-series; see https://predsci.com/mhdweb2/about) straight off disk: Time Series Table (a Table DAT reader) is left with a blank path on purpose -- set it to your own file before evaluating -- and its Frame/columns are configured for a fixed-width, pipe-delimited layout with columns time, pos_r, pos_t, pos_p, spacecraft_br, simulation_br (one row per hourly sample; r in R_sun, t/p in radians, time an ISO 8601 timestamp). Table Format is pinned to fixed_width explicitly (auto would also detect the leading "|"), so the file is never parsed by guesswork.
+
+    Read All pulls the whole table into a point stack, colored by the spacecraft_br value column on an auto-symmetric blue-white-red scale.
+
+    Time Cursor shows the same table addressed by time instead of read whole: Stack Slice (method: value, time_mode: instant) picks out the single row nearest one requested instant, driven by a DateTime controller defaulting to 2024-04-20T00:00:00 -- move it to walk through the table's own time range.
+
+    The columns and layout here are those of an MHDweb Time Series comparison saved as a fixed-width ASCII table: the tool pairs a spacecraft's in situ measurements with a MAS run's simulated values along the spacecraft's trajectory, one row per hourly sample, for one chosen quantity -- here the radial magnetic field, hence the spacecraft_br/simulation_br pair. Point the reader at any such download (a different quantity changes only the value column names), or edit Frame/c1/c2/c3/Time/Value Columns to match a different table.
+
+    Built from: no stock groups -- the bring-your-own-file Table DAT reader here matches Groups ▸ Stock ▸ Readers ▸ Table DAT Reader, but is built directly rather than instantiated from it.
+- id: 1
+  title: Time Series Table
+  body: The whole table, read at once and colored by spacecraft_br.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Time Cursor
+  body: One row at a time, picked by a live DateTime controller.
+  collapsed: true
+  group: 1
+camera: null
+plotter: 0

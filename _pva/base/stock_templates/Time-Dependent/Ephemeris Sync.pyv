@@ -1,0 +1,267 @@
+version: 0.1.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [2700, 600]
+- id: 1
+  type: DateTime
+  title: Time
+  position: [0, -480]
+  params: {value: '2024-03-30T02:00:00'}
+- id: 2
+  type: MAS File
+  title: Eclipse Run
+  position: [0, -240]
+  params:
+    source: directory
+    directory: /path/to/eclipse_2024_subset1_psp
+    pattern: '{var}{seq:06d}.h5'
+    first_sequence: 2127
+    t0: '2024-01-01T00:00:00'
+    sequence_scale: table
+    table_path: /path/to/eclipse_2024_subset1_psp/mas_dumps_3d.txt
+    quantities:
+    - {name: br}
+    - {name: bt}
+    - {name: bp}
+    - {name: rho}
+- id: 3
+  type: Read
+  title: Context Read
+  position: [300, -240]
+  exposed: [time]
+  params:
+    method: value
+    r:
+      value: [1.0, 1.0]
+      unit: R_sun
+- id: 4
+  type: Plot
+  title: Plot
+  position: [600, -240]
+  params: {slice_type: slices, show_scalar_bar: false}
+- id: 5
+  type: Tracer
+  title: Coronal Tracer
+  position: [300, -360]
+  exposed: [time]
+  params: {time_mode: value}
+- id: 6
+  type: MAS File
+  title: hel br file
+  position: [0, 0]
+  ports: {inputs: top, outputs: bottom}
+  params: {source: psi-data-utils, dataset: MAS heliosphere, file: br002}
+- id: 7
+  type: MAS File
+  title: hel bt file
+  position: [0, 120]
+  ports: {inputs: top, outputs: bottom}
+  params: {source: psi-data-utils, dataset: MAS heliosphere, file: bt002}
+- id: 8
+  type: MAS File
+  title: hel bp file
+  position: [0, 240]
+  ports: {inputs: top, outputs: bottom}
+  params: {source: psi-data-utils, dataset: MAS heliosphere, file: bp002}
+- id: 9
+  type: Tracer
+  title: Heliospheric Tracer
+  position: [300, 120]
+- id: 10
+  type: Spacecraft
+  title: PSP
+  position: [900, 0]
+  params: {sampling: linspace, t0: '2024-03-29T14:00:00', t1: '2024-03-30T14:00:00', n: 25}
+- id: 11
+  type: Spacecraft Read
+  title: Spacecraft Read
+  position: [1200, 0]
+- id: 12
+  type: Plot
+  title: Plot
+  position: [1500, 0]
+  params: {form: points, point_size: 5.0, render_points_as_spheres: true}
+- id: 13
+  type: Stack Slice
+  title: Stack Slice
+  position: [1500, 120]
+  exposed: [time]
+  params: {method: value}
+- id: 14
+  type: Plot
+  title: Plot
+  position: [1800, 120]
+  params: {form: points, point_size: 10.0, render_points_as_spheres: true}
+- id: 15
+  type: Trace Multi Domain
+  title: Trace Multi Domain
+  position: [1800, 0]
+  exposed: [lps]
+  params:
+    values: polarity
+    r0: {value: 1.0, unit: R_sun}
+    r1: {value: 236.0, unit: R_sun}
+    atol: {value: 1.0, unit: R_sun}
+- id: 16
+  type: Plot
+  title: Plot
+  position: [2100, 0]
+  params: {form: splines, fieldlines: true, axis: 1, polarity: true}
+- id: 17
+  type: Spacecraft
+  title: Solar Orbiter
+  position: [900, 600]
+  params: {spacecraft: solo, sampling: linspace, t0: '2024-03-29T14:00:00', t1: '2024-03-30T14:00:00', n: 25}
+- id: 18
+  type: Spacecraft Read
+  title: Spacecraft Read
+  position: [1200, 600]
+- id: 19
+  type: Plot
+  title: Plot
+  position: [1500, 600]
+  params: {form: points, point_size: 5.0, render_points_as_spheres: true}
+- id: 20
+  type: Stack Slice
+  title: Stack Slice
+  position: [1500, 720]
+  exposed: [time]
+  params: {method: value}
+- id: 21
+  type: Plot
+  title: Plot
+  position: [1800, 720]
+  params: {form: points, point_size: 10.0, render_points_as_spheres: true}
+- id: 22
+  type: Trace Multi Domain
+  title: Trace Multi Domain
+  position: [1800, 600]
+  exposed: [lps]
+  params:
+    values: polarity
+    r0: {value: 1.0, unit: R_sun}
+    r1: {value: 236.0, unit: R_sun}
+    atol: {value: 1.0, unit: R_sun}
+- id: 23
+  type: Plot
+  title: Plot
+  position: [2100, 600]
+  params: {form: splines, fieldlines: true, axis: 1, polarity: true}
+- id: 24
+  type: Spacecraft
+  title: Earth
+  position: [900, 1200]
+  params: {spacecraft: earth, sampling: linspace, t0: '2024-03-29T14:00:00', t1: '2024-03-30T14:00:00', n: 25}
+- id: 25
+  type: Spacecraft Read
+  title: Spacecraft Read
+  position: [1200, 1200]
+- id: 26
+  type: Plot
+  title: Plot
+  position: [1500, 1200]
+  params: {form: points, point_size: 5.0, render_points_as_spheres: true}
+- id: 27
+  type: Stack Slice
+  title: Stack Slice
+  position: [1500, 1320]
+  exposed: [time]
+  params: {method: value}
+- id: 28
+  type: Plot
+  title: Plot
+  position: [1800, 1320]
+  params: {form: points, point_size: 10.0, render_points_as_spheres: true}
+- id: 29
+  type: Trace Multi Domain
+  title: Trace Multi Domain
+  position: [1800, 1200]
+  exposed: [lps]
+  params:
+    values: polarity
+    r0: {value: 1.0, unit: R_sun}
+    r1: {value: 236.0, unit: R_sun}
+    atol: {value: 1.0, unit: R_sun}
+- id: 30
+  type: Plot
+  title: Plot
+  position: [2100, 1200]
+  params: {form: splines, fieldlines: true, axis: 1, polarity: true}
+edges:
+- {src: 2, dst: 3, port: reader, component: rho}
+- {src: 1, dst: 3, port: time}
+- {src: 3, dst: 4, port: in}
+- {src: 4, dst: 0, port: scene}
+- {src: 2, dst: 5, port: br, component: br}
+- {src: 2, dst: 5, port: bt, component: bt}
+- {src: 2, dst: 5, port: bp, component: bp}
+- {src: 1, dst: 5, port: time}
+- {src: 6, dst: 9, port: br}
+- {src: 7, dst: 9, port: bt}
+- {src: 8, dst: 9, port: bp}
+- {src: 10, dst: 11, port: sc, component: ephemeris}
+- {src: 11, dst: 12, port: in}
+- {src: 12, dst: 0, port: scene}
+- {src: 11, dst: 13, port: x}
+- {src: 1, dst: 13, port: time}
+- {src: 13, dst: 14, port: in}
+- {src: 14, dst: 0, port: scene}
+- {src: 13, dst: 15, port: lps}
+- {src: 5, dst: 15, port: cor}
+- {src: 9, dst: 15, port: hel}
+- {src: 15, dst: 16, port: in}
+- {src: 16, dst: 0, port: scene}
+- {src: 17, dst: 18, port: sc, component: ephemeris}
+- {src: 18, dst: 19, port: in}
+- {src: 19, dst: 0, port: scene}
+- {src: 18, dst: 20, port: x}
+- {src: 1, dst: 20, port: time}
+- {src: 20, dst: 21, port: in}
+- {src: 21, dst: 0, port: scene}
+- {src: 20, dst: 22, port: lps}
+- {src: 5, dst: 22, port: cor}
+- {src: 9, dst: 22, port: hel}
+- {src: 22, dst: 23, port: in}
+- {src: 23, dst: 0, port: scene}
+- {src: 24, dst: 25, port: sc, component: ephemeris}
+- {src: 25, dst: 26, port: in}
+- {src: 26, dst: 0, port: scene}
+- {src: 25, dst: 27, port: x}
+- {src: 1, dst: 27, port: time}
+- {src: 27, dst: 28, port: in}
+- {src: 28, dst: 0, port: scene}
+- {src: 27, dst: 29, port: lps}
+- {src: 5, dst: 29, port: cor}
+- {src: 9, dst: 29, port: hel}
+- {src: 29, dst: 30, port: in}
+- {src: 30, dst: 0, port: scene}
+groups:
+- {id: 0, name: Eclipse Run, members: [2, 3, 4], collapsed: false, parent: null}
+- {id: 1, name: Coronal Tracer, members: [5], collapsed: false, parent: null}
+- {id: 2, name: Heliospheric Tracer, members: [6, 7, 8, 9], collapsed: true, parent: null}
+- {id: 3, name: PSP, members: [10, 11, 12, 13, 14, 15, 16], collapsed: false, parent: null}
+- {id: 4, name: Solar Orbiter, members: [17, 18, 19, 20, 21, 22, 23], collapsed: false, parent: null}
+- {id: 5, name: Earth, members: [24, 25, 26, 27, 28, 29, 30], collapsed: false, parent: null}
+notes:
+- id: 0
+  title: README
+  body: |-
+    Ephemeris Sync drives every time-dependent piece of this graph from one DateTime controller ("Time"): its exposed time port feeds the Context Read (the eclipse run's inner rho shell, method value, nearest-step snapping), the Coronal Tracer (time_mode value, also nearest), and each spacecraft's Stack Slice (method value, time_mode instant) -- move Time and every one of them snaps to the sequence closest to it.
+
+    The eclipse reader (source: directory) scans /path/to/eclipse_2024_subset1_psp for 25 hourly steps (sequences 2127-2151) using the run's own dump listing (mas_dumps_3d.txt, sequence_scale: table) -- the only one of the three Time-Dependent templates that demonstrates the table axis rather than a hand-entered linear one.
+
+    PSP, Solar Orbiter, and Earth (Groups > Spacecraft precedent) each sample a 25-point linspace ephemeris over the same 2024-03-29T14:00 - 2024-03-30T14:00 window; Stack Slice picks the one point nearest Time and launches an inter-domain trace (Trace Multi Domain, r0 1 / r1 236 / atol 1 R_sun, values: polarity) through the shared Coronal and Heliospheric Tracers.
+
+    Built from: no stock groups -- a hand-built directory-mode reader plus the Spacecraft/Tracing stock patterns, adapted for time-dependent playback on a local volume.
+  position: [0, -320]
+  collapsed: false
+- {id: 1, title: Eclipse Run, body: 'The eclipse-run directory reader (br/bt/bp/rho), plus a context Read of the inner rho shell driven by Time.', group: 0, collapsed: true}
+- {id: 2, title: Coronal Tracer, body: 'The coronal-domain Tracer, wired to the eclipse run''s br/bt/bp dots, time-driven by Time.', group: 1, collapsed: true}
+- {id: 3, title: Heliospheric Tracer, body: 'The heliospheric-domain Tracer, wired to br/bt/bp MAS heliosphere files (psi-data-utils).', group: 2, collapsed: true}
+- {id: 4, title: PSP, body: 'PSP''s ephemeris, sampled at the shared Time, seeds a coronal/heliospheric inter-domain trace at that instant.', group: 3, collapsed: true}
+- {id: 5, title: Solar Orbiter, body: 'Solar Orbiter''s ephemeris, sampled at the shared Time, seeds a coronal/heliospheric inter-domain trace at that instant.', group: 4, collapsed: true}
+- {id: 6, title: Earth, body: 'Earth''s ephemeris, sampled at the shared Time, seeds a coronal/heliospheric inter-domain trace at that instant.', group: 5, collapsed: true}
+camera: null
+plotter: 0

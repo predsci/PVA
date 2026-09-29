@@ -1,0 +1,543 @@
+/* PVA chrome stylesheet -- a TOKEN TEMPLATE, not a stylesheet you can
+ * tweak directly: every "at"-prefixed placeholder below is substituted
+ * at startup from the live [chrome]/[metrics]/[fonts]/
+ * [severity_colors]/[canvas_colors] tables (views/style.py's
+ * chrome_tokens() / render_qss()).  To change a color or a padding
+ * value, edit style.toml (or ~/.config/pva/style.toml) -- not this
+ * file.
+ *
+ * Applied app-wide, under the Fusion base style + a QPalette built
+ * from [chrome] (views/style.py's apply_chrome()); the canvas
+ * (QPainter graphics items) and the VTK viewport are unreachable by
+ * QSS and keep their own TOML tables.
+ */
+
+/* -- Windows / dialogs / tooltips / scroll areas ------------------- */
+
+QMainWindow, QDialog {
+    background-color: @window;
+    color: @text;
+}
+QMainWindow::separator {
+    background-color: @border;
+    width: @chrome_padding;
+    height: @chrome_padding;
+}
+QMainWindow::separator:hover {
+    background-color: @text_muted;
+}
+
+QToolTip {
+    background-color: @tooltip;
+    color: @tooltip_text;
+    border: @chrome_border_px solid @border;
+    padding: @chrome_padding;
+}
+
+QScrollArea {
+    border: none;
+}
+
+/* -- Labels (role-tagged: error hint / derived caption / muted) ---- */
+
+QLabel:disabled {
+    color: @text_disabled;
+}
+QLabel[role="error"] {
+    color: @severity_error;
+    font-size: @error_label_size;
+}
+QLabel[role="derived"] {
+    color: @derived_text;
+}
+QLabel[role="muted"] {
+    color: @text_muted;
+}
+
+/* -- Buttons -------------------------------------------------------- */
+
+QPushButton, QToolButton {
+    background-color: @surface_raised;
+    color: @text;
+    border: @chrome_border_px solid @border;
+    border-radius: @chrome_radius;
+    padding: @field_pad_v @button_pad_h;
+    min-height: @field_content_h;
+}
+QPushButton:hover, QToolButton:hover {
+    background-color: @surface_hover;
+}
+QPushButton:pressed, QToolButton:pressed {
+    background-color: @border;
+}
+QPushButton:checked, QToolButton:checked {
+    background-color: @highlight;
+    color: @highlight_text;
+    border-color: @highlight;
+}
+QPushButton:focus, QToolButton:focus {
+    border-color: @focus;
+}
+QPushButton:disabled, QToolButton:disabled {
+    color: @text_disabled;
+    background-color: @surface;
+    border-color: @border_subtle;
+}
+
+/* Dropdown tool buttons (InstantPopup, e.g. the Canvas pane's Actions):
+ * the base style parks its menu indicator in the bottom-right corner;
+ * this pins a token-tinted chevron on the right, vertically centered
+ * with the text, and reserves room for it past the label. */
+QToolButton[popupMode="2"] {
+    padding-right: @menu_button_pad_r;
+}
+QToolButton::menu-indicator {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    right: @button_pad_h;
+    image: @arrow_down;
+    width: @spin_arrow_w;
+    height: @spin_arrow_h;
+}
+
+/* Auto-raise tool buttons (the Advanced disclosure triangle): flat
+ * until hovered/checked -- Fusion's own checked-chevron rendering
+ * needs no border/background rule here. */
+QToolButton[autoRaise="true"] {
+    background-color: transparent;
+    border: none;
+    color: @text_secondary;
+    padding: @chrome_padding;
+}
+QToolButton[autoRaise="true"]:hover {
+    color: @text;
+    background-color: @surface_raised;
+}
+QToolButton[autoRaise="true"]:checked {
+    color: @text;
+    background-color: transparent;
+}
+
+/* Toolbar glyphs (reset "auto to default", the pick "target" button,
+ * and the range editor's width-lock toggle) -- tinted like a
+ * qtawesome icon, not a full button. */
+[role="glyph"] {
+    color: @icon;
+    padding: @field_pad_v @chrome_padding;
+}
+
+/* The COLOR editor's swatch button -- a plain icon frame, not a full
+ * button (the icon itself paints the fill/border indication). */
+/* The color swatch is a circular icon (style.py color_swatch_icon) that
+   carries its own outline -- the button paints no frame or fill of its
+   own, in any state, so the color reads as a bare circle. */
+QToolButton[role="swatch"],
+QToolButton[role="swatch"]:hover,
+QToolButton[role="swatch"]:pressed {
+    padding: 0px;
+    border: none;
+    background-color: transparent;
+}
+
+/* The Settings > Groups tab's two-step destructive Delete. */
+ConfirmButton[armed="true"] {
+    background-color: @severity_error;
+    border-color: @severity_error;
+    color: @text_inverse;
+}
+ConfirmButton[armed="true"]:hover {
+    border-color: @text;
+}
+
+/* -- Text / numeric / combo fields ----------------------------------- */
+
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit {
+    background-color: @surface;
+    color: @text;
+    border: @chrome_border_px solid @border_subtle;
+    border-radius: @chrome_radius;
+    padding: @field_pad_v @field_pad_h;
+    selection-background-color: @highlight;
+    selection-color: @highlight_text;
+}
+/* Single-line fields only -- QPlainTextEdit is multi-line. */
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    min-height: @field_content_h;
+}
+QLineEdit:hover, QSpinBox:hover, QDoubleSpinBox:hover,
+QComboBox:hover, QPlainTextEdit:hover {
+    border-color: @border;
+}
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus,
+QComboBox:focus, QPlainTextEdit:focus {
+    border-color: @focus;
+}
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
+QComboBox:disabled, QPlainTextEdit:disabled {
+    color: @text_disabled;
+    background-color: @window;
+    border-color: @border_subtle;
+}
+
+/* The terminal pane's log text -- severity coloring is per-line HTML
+ * (format_record_html), this is just its base/default color. */
+QPlainTextEdit[role="terminal"] {
+    color: @severity_info;
+}
+
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: @field_min_h;
+    border-left: @chrome_border_px solid @border_subtle;
+}
+/* ::drop-down is a styled sub-control (the rule above), so Qt draws no
+ * base-style arrow glyph inside it at all -- only an explicit
+ * ::down-arrow image rule paints anything.
+ */
+QComboBox::down-arrow {
+    image: @arrow_down;
+    width: @spin_arrow_w;
+    height: @spin_arrow_h;
+}
+QComboBox QAbstractItemView {
+    background-color: @surface_raised;
+    color: @text;
+    border: @chrome_border_px solid @border;
+    selection-background-color: @highlight;
+    selection-color: @highlight_text;
+    outline: none;
+}
+/* Every combo popup row shares one minimum height and side padding
+   (METRICS combo_row_h) -- the Macro editor's badge delegate clamps its
+   own sizeHint to the same value. */
+QComboBox QAbstractItemView::item {
+    min-height: @combo_row_h;
+    padding: 0 @field_pad_h;
+}
+
+QSpinBox::up-button, QSpinBox::down-button,
+QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    width: @indicator_size;
+    border-left: @chrome_border_px solid @border_subtle;
+    background-color: @surface_raised;
+}
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-position: top right;
+}
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-position: bottom right;
+}
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
+    background-color: @surface_hover;
+}
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
+QDoubleSpinBox::up-button:pressed, QDoubleSpinBox::down-button:pressed {
+    background-color: @border;
+}
+
+/* Styling ::up-button/::down-button above makes Qt stop drawing its own
+ * base-style arrow glyph inside them entirely -- only an explicit
+ * ::up-arrow/::down-arrow image rule paints anything (a CSS "border
+ * triangle" trick renders as bars here, not triangles, so a tiny
+ * token-tinted SVG is the only option). */
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    image: @arrow_up;
+    width: @spin_arrow_w;
+    height: @spin_arrow_h;
+}
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    image: @arrow_down;
+    width: @spin_arrow_w;
+    height: @spin_arrow_h;
+}
+
+/* -- Toggle switches (superqt QToggleSwitch -- every BOOL editor) ---- */
+
+QToggleSwitch {
+    color: @text;
+    qproperty-onColor: @switch_on;
+    qproperty-offColor: @border;
+    qproperty-handleColor: @text;
+}
+QToggleSwitch:disabled {
+    color: @text_disabled;
+}
+
+/* -- Menus ------------------------------------------------------------ */
+
+QMenuBar {
+    background-color: @window;
+    color: @text;
+}
+QMenuBar::item {
+    background-color: transparent;
+    padding: @menu_item_pad_v @chrome_padding_wide;
+}
+QMenuBar::item:selected {
+    background-color: @surface_hover;
+}
+QMenuBar::item:pressed {
+    background-color: @highlight;
+    color: @highlight_text;
+}
+
+QMenu {
+    background-color: @surface_raised;
+    color: @text;
+    border: @chrome_border_px solid @border;
+    padding: @chrome_padding 0;
+}
+QMenu::item {
+    padding: @menu_item_pad_v @menu_item_pad_h;
+}
+QMenu::item:selected {
+    background-color: @highlight;
+    color: @highlight_text;
+}
+QMenu::item:disabled {
+    color: @text_disabled;
+}
+QMenu::separator {
+    height: @chrome_border_px;
+    background-color: @border;
+    margin: @chrome_padding @chrome_padding_wide;
+}
+
+/* -- Tabs --------------------------------------------------------------- */
+
+QTabWidget::pane {
+    border: @chrome_border_px solid @border_subtle;
+    background-color: @window;
+}
+QTabBar::tab {
+    background-color: @surface;
+    color: @text_secondary;
+    border: @chrome_border_px solid @border_subtle;
+    padding: @chrome_padding @chrome_padding_wide;
+}
+QTabBar::tab:hover {
+    background-color: @surface_hover;
+    color: @text;
+}
+QTabBar::tab:selected {
+    background-color: @surface_raised;
+    color: @text;
+    border-color: @border;
+}
+QTabBar::tab:disabled {
+    color: @text_disabled;
+}
+
+/* -- Group boxes (the Settings > Groups tab's User/Stock boxes) -------- */
+
+QGroupBox {
+    border: @chrome_border_px solid @border_subtle;
+    border-radius: @chrome_radius;
+    margin-top: @chrome_padding_wide;
+    padding-top: @chrome_padding;
+    color: @text_secondary;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: @chrome_padding_wide;
+    padding: 0 @chrome_padding;
+}
+
+/* -- List widgets (the MULTICHOICE editor, Quick Add's result list) ---- */
+
+QListWidget {
+    background-color: @surface;
+    color: @text;
+    border: @chrome_border_px solid @border_subtle;
+    border-radius: @chrome_radius;
+    outline: none;
+}
+QListWidget::item {
+    padding: @chrome_padding @chrome_padding_wide;
+}
+QListWidget::item:hover {
+    background-color: @surface_hover;
+}
+QListWidget::item:selected {
+    background-color: @highlight;
+    color: @highlight_text;
+}
+QListWidget::item:disabled {
+    color: @text_disabled;
+}
+
+/* -- Scroll bars --------------------------------------------------------- */
+
+QScrollBar:vertical, QScrollBar:horizontal {
+    background-color: @surface;
+    width: @scrollbar_size;
+    height: @scrollbar_size;
+    border: none;
+    margin: 0;
+}
+QScrollBar::handle {
+    background-color: @border;
+    border-radius: @chrome_radius;
+    min-height: @field_min_h;
+    min-width: @field_min_h;
+    margin: @chrome_border_px;
+}
+QScrollBar::handle:hover {
+    background-color: @text_muted;
+}
+QScrollBar::handle:pressed {
+    background-color: @text_secondary;
+}
+QScrollBar::add-line, QScrollBar::sub-line {
+    width: 0;
+    height: 0;
+}
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: none;
+}
+
+/* -- Splitters / dock titles / the Quick Add popup ----------------------- */
+
+QSplitter::handle {
+    background-color: @border;
+}
+QSplitter::handle:hover {
+    background-color: @text_muted;
+}
+
+QDockWidget::title {
+    background-color: @surface_raised;
+    color: @text;
+    padding: @chrome_padding;
+    border-bottom: @chrome_border_px solid @border_subtle;
+}
+
+/* -- Pane title bars (dockable bottom panes) ----------------------------- */
+
+[role="pane_header"] {
+    background-color: @surface_raised;
+    color: @text;
+    border-bottom: @chrome_border_px solid @border_subtle;
+}
+QMainWindow > QTabBar::tab {
+    padding: @pane_header_pad;
+}
+
+QuickAddPalette {
+    background-color: @surface_raised;
+    border: @chrome_border_px solid @border;
+}
+
+/* -- Settings window's left-hand nav list --------------------------------- */
+
+QListWidget[role="settings_nav"] {
+    border: none;
+    border-right: @chrome_border_px solid @border_subtle;
+    background-color: @surface;
+}
+/* Row height comes from each item's sizeHint (METRICS settings_nav_row_h):
+   vertical QSS padding on ::item paints taller than the row the delegate
+   reserves, so neighboring boxes overlap -- pad horizontally only. */
+QListWidget[role="settings_nav"]::item {
+    padding: 0 @chrome_padding_wide;
+}
+QListWidget[role="settings_nav"]::item:selected {
+    background-color: @highlight;
+    color: @highlight_text;
+}
+
+/* -- Macro editor: cards + keycaps ---------------------------------------- */
+
+QScrollArea[role="macro_cards"] {
+    border: none;
+    background-color: @surface;
+}
+
+QFrame[role="macro_card"] {
+    background-color: @surface_raised;
+    border: @chrome_border_px solid @border_subtle;
+    border-radius: @chrome_radius;
+    padding: @macro_card_pad;
+}
+QFrame[role="macro_card"][selected="true"] {
+    border-color: @highlight;
+}
+
+QLabel[role="macro_card_title"] {
+    font-weight: bold;
+}
+
+QLabel[role="keycap"] {
+    background-color: @surface;
+    border: @chrome_border_px solid @border;
+    border-bottom-width: @keycap_shadow_px;
+    border-radius: @keycap_radius;
+    padding: @keycap_pad_v @keycap_pad_h;
+    font-size: @keycap_size;
+}
+
+/* -- Parameter pane: label-above-field cards (SCHEMA § parameter
+   ports) ------------------------------------------------------------- */
+
+QFrame[role="param_card"] {
+    background-color: @surface_raised;
+    border: @chrome_border_px solid @border_subtle;
+    border-radius: @chrome_radius;
+    padding: @param_card_pad;
+}
+
+/* A catalog port's card (SCHEMA § parameter ports) -- marks any card
+   whose catalog port is exposed, single-param or group, not only a
+   multi-param group: same padding as an ordinary param card, a
+   stronger border to read as "this whole box is one linkable port". */
+QFrame[role="param_port_card"] {
+    background-color: @surface_raised;
+    border: @chrome_border_px solid @border;
+    border-radius: @chrome_radius;
+    padding: @param_card_pad;
+}
+
+QLabel[role="param_card_title"] {
+    color: @text_muted;
+}
+
+/* A checkable-combo popup (Quantities picker, ``views/
+   checkable_combo.py``) -- the same surface/border pairing as
+   QuickAddPalette's own popup. */
+QFrame[role="popup"] {
+    background-color: @surface_raised;
+    border: @chrome_border_px solid @border;
+    border-radius: @chrome_radius;
+}
+
+/* -- Dataset value table window (SCHEMA § Node representation -- the
+   table icon pop-out) ---------------------------------------------- */
+
+QTableView {
+    background-color: @surface;
+    color: @text;
+    border: @chrome_border_px solid @border_subtle;
+    gridline-color: @border_subtle;
+    selection-background-color: @highlight;
+    selection-color: @highlight_text;
+}
+QHeaderView::section {
+    background-color: @surface_raised;
+    color: @text_muted;
+    border: @chrome_border_px solid @border_subtle;
+    padding: @field_pad_v @field_pad_h;
+}
+QTableCornerButton::section {
+    background-color: @surface_raised;
+    border: @chrome_border_px solid @border_subtle;
+}
+QLabel[role="table_info"] {
+    color: @text_muted;
+}
+QLabel[role="table_stale"] {
+    color: @severity_error;
+}

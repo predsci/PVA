@@ -1,0 +1,160 @@
+version: 0.1.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [1800, 300]
+- id: 1
+  type: MAS File
+  title: cor br file
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 2
+  type: MAS File
+  title: cor bt file
+  position: [0, 120]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- id: 3
+  type: MAS File
+  title: cor bp file
+  position: [0, 240]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- id: 4
+  type: MAS File
+  title: cor jr file
+  position: [0, 360]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: jr002
+- id: 5
+  type: MAS File
+  title: cor jt file
+  position: [0, 480]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: jt002
+- id: 6
+  type: MAS File
+  title: cor jp file
+  position: [0, 600]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: jp002
+- id: 7
+  type: Vector Field
+  title: B field
+  position: [300, 120]
+  ports: {inputs: left, outputs: right}
+- id: 8
+  type: Vector Field
+  title: J field
+  position: [300, 480]
+  ports: {inputs: left, outputs: right}
+- id: 9
+  type: Read
+  title: Shell
+  position: [600, 120]
+  ports: {inputs: left, outputs: right}
+  params:
+    method: index
+    r_index: [117, 117]
+  locks:
+  - r_index
+- id: 10
+  type: Read
+  title: Shell
+  position: [600, 480]
+  ports: {inputs: left, outputs: right}
+  params:
+    method: index
+    r_index: [117, 117]
+  locks:
+  - r_index
+- id: 11
+  type: Magnitude
+  title: Magnitude
+  position: [900, 120]
+  ports: {inputs: left, outputs: right}
+- id: 12
+  type: Magnitude
+  title: Magnitude
+  position: [900, 480]
+  ports: {inputs: left, outputs: right}
+- id: 13
+  type: Divide
+  title: J over B
+  position: [1200, 300]
+  ports: {inputs: left, outputs: right}
+  params:
+    rtol: 0.005
+- id: 14
+  type: Plot
+  title: Plot
+  position: [1500, 300]
+  params:
+    slice_type: slices
+    log_scale: true
+    cmap: viridis
+edges:
+- {src: 1, dst: 7, port: r}
+- {src: 2, dst: 7, port: t}
+- {src: 3, dst: 7, port: p}
+- {src: 4, dst: 8, port: r}
+- {src: 5, dst: 8, port: t}
+- {src: 6, dst: 8, port: p}
+- {src: 7, dst: 9, port: reader}
+- {src: 8, dst: 10, port: reader}
+- {src: 9, dst: 11, port: v}
+- {src: 10, dst: 12, port: v}
+- {src: 12, dst: 13, port: a}
+- {src: 11, dst: 13, port: b}
+- {src: 13, dst: 14, port: in}
+- {src: 14, dst: 0, port: scene}
+groups:
+- {id: 0, name: B field, members: [1, 2, 3, 7, 9, 11], collapsed: true, parent: null}
+- {id: 1, name: J field, members: [4, 5, 6, 8, 10, 12], collapsed: true, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    J over B shows where the current density is large relative to the magnetic field it flows through: two Vector Field nodes each merge three MAS corona readers (br/bt/bp, jr/jt/jp) into a vector field, Read pulls a single-index radial shell out of each, Magnitude reduces each shell to a scalar, and Divide takes the ratio.
+
+    The shell sits at index 117 of the corona grid, about 1.5 R_sun -- move both Read nodes' locked r_index window (in step) to look at another radius.
+
+    The B and J quantities are combined from independently-staggered MAS grids, so their two shells never land on exactly the same theta/phi points; Divide's own Alignment tolerance param is set to 0.005 (loosened from the default) so the ratio can still be taken. Leaving it blank would fall back to the global align.rtol setting, which is tight enough to reject this pair.
+
+    The ratio is unitless in MAS code units (the scalar bar reads MAS_j / MAS_b) -- neither field is converted to physical units before dividing.
+
+    Built from: Groups ▸ Stock ▸ Fields ▸ J over B.
+- id: 1
+  title: B field
+  body: The magnetic field, merged from br/bt/bp and reduced to a single-shell magnitude.
+  collapsed: true
+  group: 0
+- id: 2
+  title: J field
+  body: The current density, merged from jr/jt/jp and reduced to a single-shell magnitude.
+  collapsed: true
+  group: 1
+camera: null
+plotter: 0

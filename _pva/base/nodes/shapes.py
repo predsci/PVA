@@ -1,0 +1,719 @@
+"""Shape nodes: pyvista primitive-mesh constructors.
+
+SCHEMA (Datasets > Shapes): a menu of basic pyvista meshes -- Sphere,
+Cube, Plane, Rectangle, Line, Disc, Cylinder, Cone, Arrow -- plus a
+Thomson Sphere with an observer position, each carried through the
+graph as a faces-bearing ``dataset(surface)`` (`SurfaceDataset`,
+``base/dataset.py``) and rendered with its real faces (Leaves' Plot
+``mesh`` form, ``base/nodes/leaves.py``) -- **except Line**: a
+pyvista polyline has ``lines`` connectivity, not ``faces``, so it is
+not a Surface; `LineNode` returns a plain ``dataset(stack)`` instead
+(a 1-D plain stack already defaults the Plot node's Stack Form to
+``splines``, so it renders as a connected line with no manual form
+change).
+
+``_ShapeNode`` is the shared base: every position-like parameter
+(``center``, ``pointa`` / ``pointb`` / ``pointc``, ``start``,
+``observer``) gets an optional same-named input port shadowing it
+(``dataset(stack)`` / ``dataset(surface)`` / a flat 3-element
+``primitive(array)``; first point of a multi-point payload) -- a Shape
+otherwise merges no upstream primitives, unlike the Grid/Stack
+constructors -- one output kind (``dataset(surface)`` for every shape
+but Line), all registered under the shared ``('Datasets', 'Shapes')``
+menu path so they group under one submenu (the single-entry flattening
+gotcha). ``evaluate`` lazily imports
+``pyvista`` -- this module stays importable headless, like every other
+``base/`` module, and pyvista is only ever touched at evaluation time
+-- builds the native pyvista `~pyvista.PolyData` (``triangulate()`` is
+deliberately **not** applied; native faces are kept as-is), and
+converts its Cartesian ``points`` (R_sun) to (r, t, p) via
+``base/geometry.py`` (`_ShapeNode._points_rtp`, shared by the
+`SurfaceDataset` path and `LineNode`'s plain-stack override).
+
+Position-like parameters (``center``, ``pointa`` / ``pointb`` /
+``pointc``, ``start``, ``observer``) are pickable 3-component VECTOR
+parameters (r, θ, φ; R_sun, rad, rad) so the plotter's pick affordance
+can fill them in as three spinners, with a comma/space-separated
+``"r,t,p"`` string still accepted as legacy input
+(:meth:`~_pva.base.params.Parameter._validate_vector`); direction /
+normal parameters are plain Cartesian VECTOR (x, y, z; no units, not
+pickable) by default, or the
+local spherical basis (r̂ outward, θ̂ toward increasing colatitude, φ̂
+prograde) at the shape's own position -- Plane/Cylinder/Cone/Arrow
+``direction`` and Disc ``normal`` each carry a ``direction_frame``
+CHOICE (``'cartesian'`` | ``'spherical'``) and a ``<name>_sph`` VECTOR
+twin (:data:`~_pva.base.nodes._vectors._DIRECTION_SPH_VECTOR`); exactly
+one of the two rows shows at a time (:meth:`_ShapeNode.visible_params`)
+because a VECTOR row's ``component_labels`` are fixed at construction
+and the editor never re-reads them (``views/editors.py``) -- so the
+row can't be relabeled in place and two rows share the one slot
+instead, evaluated by :meth:`_ShapeNode._direction` via
+:func:`~_pva.base.geometry.spherical_basis_to_xyz`. Sizes are FLOAT
+seeded with ``unit="R_sun"`` but left free
+to change unit (no ``unit_choices`` constraint, matching Number's "any
+astropy unit" precedent) -- :meth:`_ShapeNode._float` converts through
+:func:`~_pva.base.quantity.to_unit` to R_sun before building, so a
+radius entered in km (say) is read correctly rather than as a bare
+R_sun number; resolutions are INT.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any, ClassVar
+
+import numpy as np
+from astropy import units as u
+
+from ..dataset import StackDataset, SurfaceDataset
+from ..errors import EvaluationError, ValidationError
+from ..geometry import (
+    points_from_payload,
+    rtp_to_xyz,
+    spherical_basis_to_xyz,
+    xyz_to_rtp,
+)
+from ..params import Parameter, ParameterSet, ParamKind
+from ..quantity import to_unit
+from ..registries import register_node
+from ._vectors import (
+    _direction_frame_param,
+    _direction_param,
+    _direction_sph_param,
+    _position_param,
+    _position_port,
+)
+from .abc import ConstructorNode, Kind, Port
+
+__all__ = [
+    "SphereNode",
+    "CubeNode",
+    "PlaneNode",
+    "RectangleNode",
+    "LineNode",
+    "DiscNode",
+    "CylinderNode",
+    "ConeNode",
+    "ArrowNode",
+    "ThomsonSphereNode",
+]
+
+#: The shared Nodes-menu path -- every Shape registers here so they group
+#: under one "Shapes" submenu (the single-entry flattening gotcha).
+_MENU_PATH: tuple[str, str] = ("Datasets", "Shapes")
+
+
+def _rtp_tuple(xyz: tuple[float, float, float]) -> tuple[float, float, float]:
+    """A default (r, t, p) VECTOR value computed from a Cartesian
+    default (so every position-like parameter's default matches
+    pyvista's own Cartesian default exactly, round-tripped through our
+    own conversion)."""
+    r, t, p = xyz_to_rtp(np.array(xyz, dtype=np.float64))
+    return (float(r), float(t), float(p))
+
+
+#: Position-parameter defaults, computed from the matching pyvista
+#: constructor's own Cartesian default.
+_ORIGIN = _rtp_tuple((0.0, 0.0, 0.0))
+_LINE_A = _rtp_tuple((-0.5, 0.0, 0.0))
+_LINE_B = _rtp_tuple((0.5, 0.0, 0.0))
+_RECT_A = _rtp_tuple((1.0, 0.0, 0.0))
+_RECT_B = _rtp_tuple((1.0, 1.0, 0.0))
+_RECT_C = _rtp_tuple((0.0, 1.0, 0.0))
+_THOMSON_OBSERVER = (215.0, 1.5708, 0.0)
+
+# ---------------------------------------------------------------------------
+# Shared base
+# ---------------------------------------------------------------------------
+
+
+class _ShapeNode(ConstructorNode):
+    """Shared machinery: one optional position port per position-like
+    parameter, one ``dataset(surface)`` output.
+
+    Subclasses declare their own parameters and override
+    :meth:`_build_mesh` to return the pyvista `~pyvista.PolyData`; a
+    subclass with position-like parameters sets :attr:`_POSITION_PORTS`
+    to their names to get a same-named optional port for each. A
+    subclass with a direction/normal parameter sets
+    :attr:`_DIRECTION_PARAMS` to its Cartesian name(s) and
+    :attr:`_DIRECTION_ANCHOR` to the position parameter its spherical
+    twin rotates at, to get the ``direction_frame`` toggle's
+    :meth:`visible_params` handling for free.
+    """
+
+    __slots__ = ()
+
+    #: Position-parameter names that get a same-named optional port
+    #: (``declare_ports``); empty for shapes with no position ports.
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ()
+
+    #: Cartesian direction/normal parameter name(s) that carry a
+    #: ``<name>_sph`` local-basis twin (module docstring); empty for a
+    #: shape with no direction/normal parameter.
+    _DIRECTION_PARAMS: ClassVar[tuple[str, ...]] = ()
+
+    #: The position parameter :meth:`_direction`'s spherical twin
+    #: rotates at (``center`` for Plane/Disc/Cylinder/Cone, ``start``
+    #: for Arrow); required whenever :attr:`_DIRECTION_PARAMS` is set.
+    _DIRECTION_ANCHOR: ClassVar[str | None] = None
+
+    def declare_ports(self) -> Iterable[Port]:
+        return tuple(_position_port(name) for name in self._POSITION_PORTS)
+
+    def output_kind(self) -> Kind:
+        return Kind("dataset", "surface")
+
+    def visible_params(self) -> tuple[str, ...] | None:
+        """Every declared parameter, minus whichever of a direction
+        row's two twins (``<name>`` / ``<name>_sph``) the
+        ``direction_frame`` CHOICE doesn't select -- the VECTOR
+        ``component_labels``-fixed-at-construction constraint means the
+        row itself can't be relabeled in place, so two rows share the
+        one slot instead (module docstring). ``None`` (every parameter
+        shown) for a shape with no direction/normal parameter."""
+        if not self._DIRECTION_PARAMS:
+            return None
+        hidden = {
+            f"{name}_sph" if self._direction_frame() == "cartesian" else name
+            for name in self._DIRECTION_PARAMS
+        }
+        return tuple(param.name for param in self.params if param.name not in hidden)
+
+    # -- parameter reading -------------------------------------------------
+
+    def _triple(self, name: str) -> tuple[float, float, float]:
+        """A VECTOR parameter's (a, b, c) tuple; blank fails clearly."""
+        value = self.params[name].value
+        if value is None:
+            self._fail(f"parameter {name!r} is blank")
+        return value
+
+    def _position_rtp(self, inputs: dict[str, object], name: str) -> np.ndarray:
+        """The (r, t, p) triple for a position-like parameter: the
+        port's payload (its first point) when connected, else the
+        typed parameter."""
+        payload = inputs.get(name)
+        if payload is not None:
+            try:
+                points = points_from_payload(payload)
+            except EvaluationError as exc:
+                self._fail(f"port {name!r}: {exc}", cause=exc)
+            return points[:, 0]
+        return np.asarray(self._triple(name), dtype=np.float64)
+
+    def _position(self, inputs: dict[str, object], name: str) -> np.ndarray:
+        """A pickable (r, t, p) position -- port or VECTOR parameter --
+        converted to Cartesian (x, y, z) in R_sun for the pyvista
+        constructor."""
+        return rtp_to_xyz(self._position_rtp(inputs, name))
+
+    def _direction_frame(self) -> str:
+        """The ``direction_frame`` CHOICE's value (``'cartesian'`` when
+        the shape declares no direction/normal parameter at all)."""
+        if "direction_frame" in self.params:
+            return self.params["direction_frame"].value or "cartesian"
+        return "cartesian"
+
+    def _direction(self, inputs: dict[str, object], name: str) -> np.ndarray:
+        """A direction/normal VECTOR, in Cartesian (x, y, z): the plain
+        ``name`` parameter while ``direction_frame`` is ``'cartesian'``;
+        otherwise ``name``'s local-basis ``<name>_sph`` twin, rotated to
+        Cartesian at :attr:`_DIRECTION_ANCHOR`'s (θ, φ)
+        (:func:`~_pva.base.geometry.spherical_basis_to_xyz`)."""
+        if self._direction_frame() == "spherical":
+            v = self._triple(f"{name}_sph")
+            rtp = self._position_rtp(inputs, self._DIRECTION_ANCHOR)
+            return spherical_basis_to_xyz(v, rtp[1], rtp[2])
+        return np.asarray(self._triple(name), dtype=np.float64)
+
+    def _float(self, name: str) -> float:
+        """A FLOAT parameter's value, converted to R_sun when it
+        carries a unit (reading ``.value`` raw ignored a
+        non-R_sun unit the user set)."""
+        param = self.params[name]
+        if param.value is None:
+            self._fail(f"parameter {name!r} is blank")
+        value = param.forwarded_value()
+        if isinstance(value, u.Quantity):
+            try:
+                value = to_unit(value, u.R_sun).value
+            except ValidationError as exc:
+                self._fail(f"parameter {name!r}: {exc}", cause=exc)
+        return float(value)
+
+    def _int(self, name: str) -> int:
+        value = self.params[name].value
+        if value is None:
+            self._fail(f"parameter {name!r} is blank")
+        return int(value)
+
+    def _bool(self, name: str) -> bool:
+        return bool(self.params[name].value)
+
+    # -- evaluation ----------------------------------------------------------
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        """Build the pyvista PolyData. Overridden per shape."""
+        raise NotImplementedError
+
+    def _points_rtp(self, mesh: Any) -> tuple[u.Quantity, u.Quantity, u.Quantity]:
+        """The built mesh's Cartesian ``points`` converted to (r, t, p)
+        Quantities (R_sun, rad, rad) -- shared by the `SurfaceDataset`
+        path here and `LineNode`'s plain-stack override."""
+        points = np.asarray(mesh.points, dtype=np.float64)
+        rtp = xyz_to_rtp(points.T)
+        return (
+            u.Quantity(rtp[0], u.R_sun),
+            u.Quantity(rtp[1], u.rad),
+            u.Quantity(rtp[2], u.rad),
+        )
+
+    def _run_build(self, inputs: dict[str, object]) -> Any:
+        """Lazily import pyvista and build the mesh, wrapping any
+        construction failure in a clear `EvaluationError`."""
+        import pyvista as pv
+
+        try:
+            return self._build_mesh(pv, inputs)
+        except EvaluationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- node boundary
+            self._fail(str(exc), cause=exc)
+
+    def evaluate(self, inputs: dict[str, object]) -> SurfaceDataset:
+        """Build the shape's PolyData and convert it to a `SurfaceDataset`.
+
+        Raises
+        ------
+        EvaluationError
+            On a malformed parameter or a pyvista construction failure.
+        """
+        mesh = self._run_build(inputs)
+        r, t, p = self._points_rtp(mesh)
+        faces = np.asarray(mesh.faces, dtype=np.int64)
+        try:
+            return SurfaceDataset(r, t, p, {}, faces=faces)
+        except ValidationError as exc:
+            self._fail(str(exc), cause=exc)
+
+
+# ---------------------------------------------------------------------------
+# Shapes
+# ---------------------------------------------------------------------------
+
+
+@register_node(
+    family="datasets",
+    icon="mdi6.sphere",
+    menu_path=_MENU_PATH,
+    name="Sphere",
+)
+class SphereNode(_ShapeNode):
+    """``[center?] -> dataset(surface)`` -- a UV sphere (`pyvista.Sphere`)."""
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("center",)
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                Parameter("radius", ParamKind.FLOAT, 1.0, unit="R_sun"),
+                _position_param("center", _ORIGIN),
+                Parameter("theta_resolution", ParamKind.INT, 30),
+                Parameter("phi_resolution", ParamKind.INT, 30),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Sphere(
+            radius=self._float("radius"),
+            center=self._position(inputs, "center"),
+            theta_resolution=self._int("theta_resolution"),
+            phi_resolution=self._int("phi_resolution"),
+        )
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.cube-outline",
+    menu_path=_MENU_PATH,
+    name="Cube",
+)
+class CubeNode(_ShapeNode):
+    """``[center?] -> dataset(surface)`` -- a rectangular box (`pyvista.Cube`)."""
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("center",)
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("center", _ORIGIN),
+                Parameter("x_length", ParamKind.FLOAT, 1.0, unit="R_sun"),
+                Parameter("y_length", ParamKind.FLOAT, 1.0, unit="R_sun"),
+                Parameter("z_length", ParamKind.FLOAT, 1.0, unit="R_sun"),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Cube(
+            center=self._position(inputs, "center"),
+            x_length=self._float("x_length"),
+            y_length=self._float("y_length"),
+            z_length=self._float("z_length"),
+        )
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.square-outline",
+    menu_path=_MENU_PATH,
+    name="Plane",
+)
+class PlaneNode(_ShapeNode):
+    """``[center?] -> dataset(surface)`` -- a flat quad-mesh patch
+    (`pyvista.Plane`); ``direction`` may be typed in the local
+    spherical basis at ``center`` instead of Cartesian
+    (``direction_frame``, module docstring)."""
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("center",)
+    _DIRECTION_PARAMS: ClassVar[tuple[str, ...]] = ("direction",)
+    _DIRECTION_ANCHOR: ClassVar[str | None] = "center"
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("center", _ORIGIN),
+                _direction_frame_param(),
+                _direction_param("direction", (0.0, 0.0, 1.0), port=False),
+                _direction_sph_param(
+                    "direction_sph", (1.0, 0.0, 0.0), label="Direction", port=False
+                ),
+                Parameter("i_size", ParamKind.FLOAT, 1.0, unit="R_sun"),
+                Parameter("j_size", ParamKind.FLOAT, 1.0, unit="R_sun"),
+                Parameter("i_resolution", ParamKind.INT, 10),
+                Parameter("j_resolution", ParamKind.INT, 10),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Plane(
+            center=self._position(inputs, "center"),
+            direction=self._direction(inputs, "direction"),
+            i_size=self._float("i_size"),
+            j_size=self._float("j_size"),
+            i_resolution=self._int("i_resolution"),
+            j_resolution=self._int("j_resolution"),
+        )
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.rectangle-outline",
+    menu_path=_MENU_PATH,
+    name="Rectangle",
+)
+class RectangleNode(_ShapeNode):
+    """``[pointa?, pointb?, pointc?] -> dataset(surface)`` -- a flat quad
+    through three corners (`pyvista.Rectangle`); the three corners must
+    define an orthogonal pair of edge vectors (pyvista's own
+    requirement)."""
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("pointa", "pointb", "pointc")
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("pointa", _RECT_A),
+                _position_param("pointb", _RECT_B),
+                _position_param("pointc", _RECT_C),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Rectangle(
+            points=[
+                self._position(inputs, "pointa"),
+                self._position(inputs, "pointb"),
+                self._position(inputs, "pointc"),
+            ]
+        )
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.vector-line",
+    menu_path=_MENU_PATH,
+    name="Line",
+)
+class LineNode(_ShapeNode):
+    """``[pointa?, pointb?] -> dataset(stack)`` -- a line segment
+    (`pyvista.Line`).
+
+    Not a Surface: a pyvista polyline carries ``lines`` connectivity,
+    not ``faces`` -- a `SurfaceDataset` with zero faces would render
+    nothing under the ``mesh`` form (its default for a Surface input),
+    an empty scene by default. Line therefore returns a plain point
+    stack instead; a 1-D plain stack already defaults the Plot node's
+    Stack Form to ``splines`` (`PlotNode.refresh_domains`), so it
+    renders as a connected line with no manual form change.
+    """
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("pointa", "pointb")
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("pointa", _LINE_A),
+                _position_param("pointb", _LINE_B),
+                Parameter("resolution", ParamKind.INT, 1),
+            )
+        )
+
+    def output_kind(self) -> Kind:
+        return Kind("dataset", "stack")
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Line(
+            pointa=self._position(inputs, "pointa"),
+            pointb=self._position(inputs, "pointb"),
+            resolution=self._int("resolution"),
+        )
+
+    def evaluate(self, inputs: dict[str, object]) -> StackDataset:
+        """Build the polyline and return it as a plain point stack.
+
+        Raises
+        ------
+        EvaluationError
+            On a malformed parameter or a pyvista construction failure.
+        """
+        mesh = self._run_build(inputs)
+        r, t, p = self._points_rtp(mesh)
+        try:
+            return StackDataset(r, t, p, {})
+        except ValidationError as exc:
+            self._fail(str(exc), cause=exc)
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.disc",
+    menu_path=_MENU_PATH,
+    name="Disc",
+)
+class DiscNode(_ShapeNode):
+    """``[center?] -> dataset(surface)`` -- an annular disc
+    (`pyvista.Disc`); ``normal`` may be typed in the local spherical
+    basis at ``center`` instead of Cartesian (``direction_frame``,
+    module docstring)."""
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("center",)
+    _DIRECTION_PARAMS: ClassVar[tuple[str, ...]] = ("normal",)
+    _DIRECTION_ANCHOR: ClassVar[str | None] = "center"
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("center", _ORIGIN),
+                Parameter("inner", ParamKind.FLOAT, 0.25, unit="R_sun"),
+                Parameter("outer", ParamKind.FLOAT, 0.5, unit="R_sun"),
+                _direction_frame_param(),
+                _direction_param("normal", (0.0, 0.0, 1.0), port=False),
+                _direction_sph_param(
+                    "normal_sph", (1.0, 0.0, 0.0), label="Normal", port=False
+                ),
+                Parameter(
+                    "r_res", ParamKind.INT, 1, label="R Resolution"
+                ),
+                Parameter(
+                    "c_res", ParamKind.INT, 6, label="C Resolution"
+                ),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Disc(
+            center=self._position(inputs, "center"),
+            inner=self._float("inner"),
+            outer=self._float("outer"),
+            normal=self._direction(inputs, "normal"),
+            r_res=self._int("r_res"),
+            c_res=self._int("c_res"),
+        )
+
+
+@register_node(
+    family="datasets",
+    icon="mdi6.cylinder",
+    menu_path=_MENU_PATH,
+    name="Cylinder",
+)
+class CylinderNode(_ShapeNode):
+    """``[center?] -> dataset(surface)`` -- a capped cylinder
+    (`pyvista.Cylinder`); ``direction`` may be typed in the local
+    spherical basis at ``center`` instead of Cartesian
+    (``direction_frame``, module docstring)."""
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("center",)
+    _DIRECTION_PARAMS: ClassVar[tuple[str, ...]] = ("direction",)
+    _DIRECTION_ANCHOR: ClassVar[str | None] = "center"
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("center", _ORIGIN),
+                _direction_frame_param(),
+                _direction_param("direction", (1.0, 0.0, 0.0), port=False),
+                _direction_sph_param(
+                    "direction_sph", (1.0, 0.0, 0.0), label="Direction", port=False
+                ),
+                Parameter("radius", ParamKind.FLOAT, 0.5, unit="R_sun"),
+                Parameter("height", ParamKind.FLOAT, 1.0, unit="R_sun"),
+                Parameter("resolution", ParamKind.INT, 100),
+                Parameter("capping", ParamKind.BOOL, True),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Cylinder(
+            center=self._position(inputs, "center"),
+            direction=self._direction(inputs, "direction"),
+            radius=self._float("radius"),
+            height=self._float("height"),
+            resolution=self._int("resolution"),
+            capping=self._bool("capping"),
+        )
+
+
+@register_node(
+    family="datasets",
+    icon="mdi6.cone",
+    menu_path=_MENU_PATH,
+    name="Cone",
+)
+class ConeNode(_ShapeNode):
+    """``[center?] -> dataset(surface)`` -- a capped cone
+    (`pyvista.Cone`); ``direction`` may be typed in the local
+    spherical basis at ``center`` instead of Cartesian
+    (``direction_frame``, module docstring)."""
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("center",)
+    _DIRECTION_PARAMS: ClassVar[tuple[str, ...]] = ("direction",)
+    _DIRECTION_ANCHOR: ClassVar[str | None] = "center"
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("center", _ORIGIN),
+                _direction_frame_param(),
+                _direction_param("direction", (1.0, 0.0, 0.0), port=False),
+                _direction_sph_param(
+                    "direction_sph", (1.0, 0.0, 0.0), label="Direction", port=False
+                ),
+                Parameter("height", ParamKind.FLOAT, 1.0, unit="R_sun"),
+                Parameter("radius", ParamKind.FLOAT, 0.5, unit="R_sun"),
+                Parameter("resolution", ParamKind.INT, 6),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Cone(
+            center=self._position(inputs, "center"),
+            direction=self._direction(inputs, "direction"),
+            height=self._float("height"),
+            radius=self._float("radius"),
+            resolution=self._int("resolution"),
+        )
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.arrow-top-right-thick",
+    menu_path=_MENU_PATH,
+    name="Arrow",
+)
+class ArrowNode(_ShapeNode):
+    """``[start?] -> dataset(surface)`` -- a shafted arrow glyph
+    (`pyvista.Arrow`); ``direction`` may be typed in the local
+    spherical basis at ``start`` instead of Cartesian
+    (``direction_frame``, module docstring)."""
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("start",)
+    _DIRECTION_PARAMS: ClassVar[tuple[str, ...]] = ("direction",)
+    _DIRECTION_ANCHOR: ClassVar[str | None] = "start"
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("start", _ORIGIN),
+                _direction_frame_param(),
+                _direction_param("direction", (1.0, 0.0, 0.0), port=False),
+                _direction_sph_param(
+                    "direction_sph", (1.0, 0.0, 0.0), label="Direction", port=False
+                ),
+                Parameter("tip_length", ParamKind.FLOAT, 0.25),
+                Parameter("tip_radius", ParamKind.FLOAT, 0.1),
+                Parameter("shaft_radius", ParamKind.FLOAT, 0.05),
+                Parameter("scale", ParamKind.FLOAT, 1.0, unit="R_sun"),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Arrow(
+            start=self._position(inputs, "start"),
+            direction=self._direction(inputs, "direction"),
+            tip_length=self._float("tip_length"),
+            tip_radius=self._float("tip_radius"),
+            shaft_radius=self._float("shaft_radius"),
+            scale=self._float("scale"),
+        )
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.weather-sunny",
+    menu_path=_MENU_PATH,
+    name="Thomson Sphere",
+)
+class ThomsonSphereNode(_ShapeNode):
+    """``[observer?] -> dataset(surface)`` -- the Thomson sphere for an
+    observer position (`pyvisual.core.mesh3d.build_thompson_sphere`):
+    radius ``|observer| / 2``, centerc ``observer / 2``.
+
+    The optional ``observer`` port shadows the ``observer`` parameter
+    (``Port``'s generic ``shadows``): while connected, the payload's
+    first point is used in place of the manual entry.
+    """
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("observer",)
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("observer", _THOMSON_OBSERVER),
+                Parameter("theta_resolution", ParamKind.INT, 180),
+                Parameter("phi_resolution", ParamKind.INT, 360),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        from pyvisual.core.mesh3d import build_thompson_sphere
+
+        x, y, z = rtp_to_xyz(self._position_rtp(inputs, "observer"))
+        return build_thompson_sphere(
+            float(x),
+            float(y),
+            float(z),
+            theta_resolution=self._int("theta_resolution"),
+            phi_resolution=self._int("phi_resolution"),
+        )

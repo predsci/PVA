@@ -1,0 +1,29 @@
+version: 0.1.0
+name: Geometry File Reader
+nodes:
+- type: Geometry File
+  title: Fieldline File
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: Examples
+    file: fieldline
+    geometry: Data
+    components: r,t,p
+- type: Read
+  title: Read All
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+- type: Plot
+  title: Plot
+  position: [600, 0]
+  params:
+    color_by: solid
+    form: splines
+    line_width: 3.0
+edges:
+- {src: 0, dst: 1, port: reader}
+- {src: 1, dst: 2, port: in}
+groups: []
+notes: []

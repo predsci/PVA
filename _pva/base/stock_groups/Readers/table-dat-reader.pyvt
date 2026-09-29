@@ -1,0 +1,29 @@
+version: 0.1.0
+name: Table DAT Reader
+nodes:
+- type: Table DAT
+  title: Table DAT Reader
+  position: [0, 0]
+  params:
+    source: path
+    path: ''
+- type: Read
+  title: Read All
+  position: [300, 0]
+- type: Plot
+  title: Plot
+  position: [600, 0]
+  params:
+    form: points
+    render_points_as_spheres: true
+    point_size: 5.0
+edges:
+- {src: 0, dst: 1, port: reader}
+- {src: 1, dst: 2, port: in}
+groups: []
+notes:
+- title: Set your file
+  body: |-
+    Set path to your own delimited point table (CSV or DAT): Frame and c1/c2/c3 pick which columns hold r/t/p or x/y/z, Time (optional) names an ISO or numeric time column, and Value Columns lists any other columns to carry along. Table Format chooses how the file itself is parsed -- auto reads a "|"-led file as fixed width and otherwise lets astropy guess, or pick basic/csv/fixed_width by hand for a layout that needs pinning down.
+  node: 0
+  collapsed: true

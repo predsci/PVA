@@ -1,0 +1,57 @@
+version: 0.1.0
+name: Null Points
+nodes:
+- type: MAS File
+  title: cor br file
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- type: MAS File
+  title: cor bt file
+  position: [0, 120]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- type: MAS File
+  title: cor bp file
+  position: [0, 240]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- type: Vector Field
+  title: B field
+  position: [300, 120]
+  ports: {inputs: left, outputs: right}
+- type: Read
+  title: Read All
+  position: [600, 120]
+  ports: {inputs: left, outputs: right}
+- type: Null Points
+  title: Null Points
+  position: [900, 120]
+  ports: {inputs: left, outputs: right}
+- type: Plot
+  title: Plot
+  position: [1200, 120]
+  params:
+    point_size: 10.0
+    render_points_as_spheres: true
+    cmap: coolwarm
+    clim: [-1.0, 1.0]
+edges:
+- {src: 0, dst: 3, port: r}
+- {src: 1, dst: 3, port: t}
+- {src: 2, dst: 3, port: p}
+- {src: 3, dst: 4, port: reader}
+- {src: 4, dst: 5, port: v}
+- {src: 5, dst: 6, port: in}
+groups:
+- {name: B readers, members: [0, 1, 2], collapsed: true, parent: null}
+notes: []

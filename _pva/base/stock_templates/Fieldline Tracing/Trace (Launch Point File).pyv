@@ -1,0 +1,130 @@
+version: 0.1.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [1200, 360]
+- id: 1
+  type: Table DAT
+  title: Launch Point File
+  position: [0, 0]
+  params:
+    source: path
+    path: ''
+    frame: rtp
+    c1: r
+    c2: t
+    c3: p
+    values: [R, G, B]
+- id: 2
+  type: Read
+  title: Read All
+  position: [300, 0]
+- id: 3
+  type: Plot
+  title: Plot
+  position: [600, 0]
+  params:
+    form: points
+    render_points_as_spheres: true
+    point_size: 5.0
+    color_by: rgba
+- id: 4
+  type: MAS File
+  title: cor br file
+  position: [0, 480]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 5
+  type: MAS File
+  title: cor bt file
+  position: [0, 600]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- id: 6
+  type: MAS File
+  title: cor bp file
+  position: [0, 720]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- id: 7
+  type: Tracer
+  title: Tracer
+  position: [300, 600]
+  ports: {inputs: left, outputs: right}
+- id: 8
+  type: Trace Forward & Backward
+  title: Trace Forward & Backward
+  position: [600, 600]
+  ports: {inputs: left, outputs: bottom}
+  exposed: [lps]
+  params:
+    values: none
+- id: 9
+  type: Plot
+  title: Plot
+  position: [600, 720]
+  ports: {inputs: top, outputs: right}
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    color_by: rgba
+edges:
+- {src: 1, dst: 2, port: reader}
+- {src: 2, dst: 3, port: in}
+- {src: 2, dst: 3, port: colors}
+- {src: 2, dst: 8, port: lps}
+- {src: 4, dst: 7, port: br}
+- {src: 5, dst: 7, port: bt}
+- {src: 6, dst: 7, port: bp}
+- {src: 7, dst: 8, port: tracer}
+- {src: 8, dst: 9, port: in}
+- {src: 2, dst: 9, port: colors}
+- {src: 3, dst: 0, port: scene}
+- {src: 9, dst: 0, port: scene}
+groups:
+- {id: 0, name: Launch Point File, members: [1, 2, 3], collapsed: false, parent: null}
+- {id: 1, name: Trace Forward & Backward, members: [8, 9], collapsed: false, parent: null}
+- {id: 2, name: Tracer, members: [4, 5, 6, 7], collapsed: true, parent: 1}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    Trace (Launch Point File) launches field lines from a table of points read straight off disk: Launch Point File (a Table DAT reader) is left with a blank path on purpose -- set it to your own file before evaluating -- with columns r, t, p (radians) and R, G, B (0-1 each), one launch point per row.
+
+    Read All turns the table into a point stack; that same stack drives both a plain points Plot, colored from the R/G/B columns via Plot's colors port, and Trace Forward & Backward's lps port, replacing its own n/r launch lattice while connected.
+
+    Trace Forward & Backward's own Line Values is set to none (rather than polarity) because these lines are colored from the file's own RGB columns instead -- the traced Plot's colors port is wired from the same Read All output as the launch points, so each line keeps the color of the point that launched it.
+
+    The column layout should match Visual's own launch point seeding file (r in R_sun, angles in radians, RGB in 0-1); point the reader at any other tab- or comma-delimited file with the same six columns.
+
+    Built from: Groups ▸ Stock ▸ Tracing ▸ Trace Forward & Backward.
+- id: 1
+  title: Launch Point File
+  body: One launch point and one RGB color per row, read from a blank-path Table DAT file.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Trace Forward & Backward
+  body: One forward-and-backward trace per launch point, colored by the file's own RGB columns.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Tracer
+  body: The mapfl subprocess, wired to br/bt/bp files, feeding the trace.
+  collapsed: true
+  group: 2
+camera: null
+plotter: 0
