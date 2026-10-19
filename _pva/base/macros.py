@@ -82,6 +82,7 @@ ACTIONS_BY_KIND: dict[ParamKind, tuple[MacroAction, ...]] = {
     ParamKind.RANGE: ("shift_up", "shift_down", "widen", "narrow"),
     ParamKind.INTRANGE: ("shift_up", "shift_down", "widen", "narrow"),
     ParamKind.VECTOR: ("increment", "decrement"),
+    ParamKind.INTVECTOR: ("increment", "decrement"),
     ParamKind.DATETIME: ("increment", "decrement"),
 }
 
@@ -111,18 +112,18 @@ def needs_amount(action: MacroAction) -> bool:
 
 def needs_component(kind: ParamKind) -> bool:
     """True when a macro targeting this kind requires a ``component``
-    (VECTOR only)."""
-    return kind is ParamKind.VECTOR
+    (VECTOR / INTVECTOR only)."""
+    return kind in (ParamKind.VECTOR, ParamKind.INTVECTOR)
 
 
 def default_amount(param: Parameter) -> float:
     """The builder's pre-filled amount for ``param``: its own
     :attr:`~.params.Parameter.step` when set, else ``1`` for INT /
-    INTRANGE, ``3600.0`` (seconds -- one hour) for DATETIME, else
+    INTRANGE / INTVECTOR, ``3600.0`` (seconds -- one hour) for DATETIME, else
     ``0.1``."""
     if param.step is not None:
         return float(param.step)
-    if param.kind in (ParamKind.INT, ParamKind.INTRANGE):
+    if param.kind in (ParamKind.INT, ParamKind.INTRANGE, ParamKind.INTVECTOR):
         return 1.0
     if param.kind is ParamKind.DATETIME:
         return 3600.0
@@ -172,9 +173,11 @@ def validate_macro(
             raise ValidationError(
                 f"macro: parameter {param!r}: {action} needs an amount"
             )
-        if target.kind in (ParamKind.INT, ParamKind.INTRANGE) and float(
-            amount
-        ) != int(amount):
+        if target.kind in (
+            ParamKind.INT,
+            ParamKind.INTRANGE,
+            ParamKind.INTVECTOR,
+        ) and float(amount) != int(amount):
             raise ValidationError(
                 f"macro: parameter {param!r}: amount must be an integer"
             )
@@ -183,7 +186,7 @@ def validate_macro(
     if needs_component(target.kind):
         if component is None:
             raise ValidationError(
-                f"macro: parameter {param!r}: a VECTOR macro needs a component"
+                f"macro: parameter {param!r}: a {target.kind.name} macro needs a component"
             )
         assert target.length is not None
         if not (0 <= component < target.length):
@@ -343,7 +346,10 @@ def _vector_step(param: Parameter, macro: Macro) -> tuple[float, ...]:
     assert amount is not None and component is not None
     values = list(param.effective)
     delta = amount if macro.action == "increment" else -amount
-    values[component] = _clamp(values[component] + delta, param.minimum, param.maximum)
+    stepped = _clamp(values[component] + delta, param.minimum, param.maximum)
+    values[component] = (
+        int(round(stepped)) if param.kind is ParamKind.INTVECTOR else stepped
+    )
     return tuple(values)
 
 
@@ -378,7 +384,7 @@ def apply_macro(param: Parameter, macro: Macro) -> Any:
         return _cycle_choice(param, action)
     if kind in (ParamKind.RANGE, ParamKind.INTRANGE):
         return _range_step(param, macro)
-    if kind is ParamKind.VECTOR:
+    if kind in (ParamKind.VECTOR, ParamKind.INTVECTOR):
         return _vector_step(param, macro)
     if kind is ParamKind.DATETIME:
         return _datetime_step(param, macro.amount, action)

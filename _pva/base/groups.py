@@ -139,16 +139,17 @@ def boundary_ports(graph: Graph, group: Group) -> BoundaryPorts:
     outputs: list[tuple[int, str | None]] = []
     for member_id in sorted(members):
         node = graph.node(member_id)
-        for port_name in node.inputs:
+        for port_name in graph.visible_inputs(member_id):
             producers = [
                 edge for edge in graph.producers(member_id) if edge.port == port_name
             ]
             if not producers:
                 # An unconnected, unexposed catalog port never appears
                 # here at all: it is simply absent from ``node.inputs``
-                # until the user presses ⊕. An *exposed* catalog port
-                # with no producer is included
-                # like any other unconnected fixed port -- the user
+                # until the user presses ⊕, and a quiet port stays out
+                # of ``visible_inputs`` until it is relevant or pinned.
+                # An *exposed* port with no producer is included like
+                # any other unconnected fixed port -- the user
                 # deliberately added it and may want to wire it from
                 # outside the group.
                 inputs.append((member_id, port_name))

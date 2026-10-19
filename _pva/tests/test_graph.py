@@ -6,7 +6,9 @@ import numpy as np
 import pytest
 
 from _pva.base.engines.abc import Engine
-from _pva.base import EngineError, TopologyError, ValidationError
+from astropy import units as u
+
+from _pva.base import Array, EngineError, StackDataset, Number, TopologyError, ValidationError
 from _pva.base import DataEdge, Graph, PassResult
 from _pva.base.nodes.abc import (
     EventPort,
@@ -22,6 +24,8 @@ from _pva.base.nodes.abc import (
 from _pva.base.params import Parameter, ParameterSet, ParamKind
 from _pva.base import get_settings
 from _pva.base.nodes.primitives import NumberNode
+
+from .helpers import make_grid, make_stack
 
 
 # ---------------------------------------------------------------------------
@@ -118,8 +122,13 @@ class Binary(FunctionNode):
 
     def declare_ports(self):
         return (
-            Port("a", (Kind("primitive"), Kind("dataset"))),
-            Port("b", (Kind("primitive"), Kind("dataset")), optional=True),
+            Port("a", (Kind("primitive"), Kind("dataset")), resolves_component=True),
+            Port(
+                "b",
+                (Kind("primitive"), Kind("dataset")),
+                optional=True,
+                resolves_component=True,
+            ),
         )
 
     def output_kind(self) -> Kind:
@@ -1386,6 +1395,91 @@ class TestPortShadowing:
         assert u.params["factor"].enabled
 
 
+class _Relevant(FunctionNode):
+    """Required ``a``, quiet ``q`` (relevant while ``mode == 'on'``),
+    and a second quiet ``r`` kept after it."""
+
+    __slots__ = ()
+
+    def declare_ports(self):
+        number = (Kind("primitive", "number"),)
+        return (
+            Port("a", number),
+            Port("q", number, optional=True),
+            Port("r", number, optional=True),
+        )
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            [Parameter("mode", ParamKind.CHOICE, "off", choices=["off", "on"])]
+        )
+
+    def visible_ports(self):
+        return ("q",) if self.params["mode"].value == "on" else None
+
+    def output_kind(self) -> Kind:
+        return Kind("primitive", "number")
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return inputs["a"]
+
+
+class TestVisibleInputs:
+    @staticmethod
+    def _graph():
+        graph = Graph()
+        src, node = NumberSource(), _Relevant()
+        graph.add_node(src)
+        graph.add_node(node)
+        return graph, src, node
+
+    def test_quiet_ports_are_hidden_by_default(self):
+        graph, _, node = self._graph()
+        assert graph.visible_inputs(node.id) == ("a",)
+        # presentation only: the port is still a real input
+        assert list(node.inputs) == ["a", "q", "r"]
+
+    def test_connected_quiet_port_is_shown(self):
+        graph, src, node = self._graph()
+        graph.connect(src.id, node.id, "r")
+        assert graph.visible_inputs(node.id) == ("a", "r")
+        graph.disconnect(node.id, "r")
+        assert graph.visible_inputs(node.id) == ("a",)
+
+    def test_relevant_quiet_port_is_shown(self):
+        graph, _, node = self._graph()
+        node.params.set("mode", "on")
+        assert graph.visible_inputs(node.id) == ("a", "q")
+        node.params.set("mode", "off")
+        assert graph.visible_inputs(node.id) == ("a",)
+
+    def test_connected_stays_visible_whatever_relevance_says(self):
+        graph, src, node = self._graph()
+        graph.connect(src.id, node.id, "q")
+        assert node.visible_ports() is None
+        assert graph.visible_inputs(node.id) == ("a", "q")
+
+    def test_pinned_quiet_port_is_shown(self):
+        graph, _, node = self._graph()
+        assert graph.expose_port(node.id, "r") is True
+        assert graph.visible_inputs(node.id) == ("a", "r")
+        assert graph.unexpose_port(node.id, "r") is True
+        assert graph.visible_inputs(node.id) == ("a",)
+
+    def test_unpinning_a_connected_quiet_port_requires_disconnecting(self):
+        graph, src, node = self._graph()
+        graph.expose_port(node.id, "r")
+        graph.connect(src.id, node.id, "r")
+        with pytest.raises(TopologyError):
+            graph.unexpose_port(node.id, "r")
+
+    def test_order_follows_inputs(self):
+        graph, src, node = self._graph()
+        graph.connect(src.id, node.id, "r")
+        node.params.set("mode", "on")
+        assert graph.visible_inputs(node.id) == ("a", "q", "r")
+
+
 # ---------------------------------------------------------------------------
 # Parameter ports end to end (SCHEMA § parameter ports)
 # ---------------------------------------------------------------------------
@@ -1599,6 +1693,60 @@ class TestOnPayload:
         outcome = graph.evaluate([leaf.id])
         assert outcome.evaluated == [s.id, u.id, leaf.id]
         assert outcome.summaries == {}
+
+
+# ---------------------------------------------------------------------------
+# on_node_start hook
+# ---------------------------------------------------------------------------
+
+
+class TestOnNodeStart:
+    def test_fires_in_evaluation_order_before_each_payload(self):
+        graph = Graph()
+        s, u, leaf = _chain(graph)
+        events: list[tuple[str, int]] = []
+        graph.evaluate(
+            [leaf.id],
+            on_payload=lambda nid, payload: events.append(("payload", nid)),
+            on_node_start=lambda nid: events.append(("start", nid)),
+        )
+        assert events == [
+            ("start", s.id),
+            ("payload", s.id),
+            ("start", u.id),
+            ("payload", u.id),
+            ("start", leaf.id),
+            ("payload", leaf.id),
+        ]
+
+    def test_not_fired_for_a_clean_cached_node(self):
+        graph = Graph()
+        s, u1, u2, bn, leaf = _diamond(graph)
+        s.cache_policy = "always"
+        graph.evaluate([leaf.id])  # s cached
+        started: list[int] = []
+        graph.evaluate([leaf.id], on_node_start=started.append)
+        assert s.id not in started
+        assert u1.id in started and u2.id in started
+
+    def test_not_fired_for_a_node_skipped_by_a_failed_upstream(self):
+        graph = Graph()
+        s, fail, mid, leaf1, u, leaf2 = _forked(graph)
+        started: list[int] = []
+        graph.evaluate([leaf1.id, leaf2.id], on_node_start=started.append)
+        assert fail.id in started  # it began computing, then failed
+        assert mid.id not in started
+        assert leaf1.id not in started
+
+    def test_exception_propagates_out_of_evaluate(self):
+        graph = Graph()
+        _s, _u, leaf = _chain(graph)
+
+        def boom(nid: int) -> None:
+            raise RuntimeError("hook failed")
+
+        with pytest.raises(RuntimeError, match="hook failed"):
+            graph.evaluate([leaf.id], on_node_start=boom)
 
 
 # ---------------------------------------------------------------------------
@@ -1887,7 +2035,7 @@ class TestOutputKinds:
 
     def test_rule1_still_rejects_when_no_candidate_matches(self):
         graph = Graph()
-        src, sink = Unary(), ArrayOnlySink()  # Unary offers only 'number'
+        src, sink = Gen(), ArrayOnlySink()  # a generator adapts to nothing
         graph.add_node(src)
         graph.add_node(sink)
         with pytest.raises(TopologyError):
@@ -2534,3 +2682,320 @@ class TestOnInputKinds:
         # Node.on_input_kinds default: no-op, never raises.
         node = Unary()
         node.on_input_kinds("x", (Kind("primitive", "number"),))
+
+
+# ---------------------------------------------------------------------------
+# Port adaptation and generic component edges
+# ---------------------------------------------------------------------------
+
+
+class PayloadSource(FunctionNode):
+    """Emits a fixed payload of a declared output kind."""
+
+    __slots__ = ("payload", "kind")
+
+    def __init__(self, payload: object, kind: Kind) -> None:
+        self.payload = payload
+        self.kind = kind
+        super().__init__()
+
+    def output_kind(self) -> Kind:
+        return self.kind
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return self.payload
+
+
+class Recorder(FunctionNode):
+    """One port of a chosen accepted-kind tuple; returns its input."""
+
+    __slots__ = ("accepted", "refreshed", "resolves")
+
+    def __init__(self, accepted, resolves: bool = False) -> None:
+        self.accepted = accepted
+        self.resolves = resolves
+        self.refreshed: list[object] = []
+        super().__init__()
+
+    def declare_ports(self):
+        return (Port("in", self.accepted, resolves_component=self.resolves),)
+
+    def output_kind(self) -> Kind:
+        return Kind("primitive", "array")
+
+    def refresh_domains(self, inputs: dict[str, object]) -> None:
+        self.refreshed.append(inputs.get("in"))
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return inputs["in"]
+
+
+ARRAY_KIND = Kind("primitive", "array")
+NUMBER_KIND = Kind("primitive", "number")
+DATASET_KIND = Kind("dataset")
+GENERIC_KINDS = (ARRAY_KIND, DATASET_KIND)
+
+
+def _grid_source() -> PayloadSource:
+    return PayloadSource(make_grid(), Kind("dataset", "grid"))
+
+
+def _stack_source(nvals: int = 1) -> PayloadSource:
+    return PayloadSource(make_stack(nvals=nvals), Kind("dataset", "stack"))
+
+
+def _array_source(n: int = 1) -> PayloadSource:
+    return PayloadSource(Array(u.Quantity(np.arange(float(n)))), ARRAY_KIND)
+
+
+class TestRule1Adaptation:
+    def test_number_into_array_port(self):
+        graph = Graph()
+        s, sink = NumberSource(), Recorder((ARRAY_KIND,))
+        graph.add_node(s)
+        graph.add_node(sink)
+        graph.check_connect(s.id, sink.id, "in")
+
+    def test_array_into_number_port(self):
+        graph = Graph()
+        src, sink = _array_source(), Recorder((NUMBER_KIND,))
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.check_connect(src.id, sink.id, "in")
+
+    def test_stack_into_array_port(self):
+        graph = Graph()
+        src, sink = _stack_source(), Recorder((ARRAY_KIND,))
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.check_connect(src.id, sink.id, "in")
+
+    def test_time_into_array_port_refused(self):
+        graph = Graph()
+        src = PayloadSource(None, Kind("primitive", "time"))
+        sink = Recorder((ARRAY_KIND,))
+        graph.add_node(src)
+        graph.add_node(sink)
+        with pytest.raises(TopologyError, match="kind mismatch"):
+            graph.check_connect(src.id, sink.id, "in")
+
+    def test_generator_into_dataset_port_refused(self):
+        graph = Graph()
+        gen, sink = Gen(), Recorder((DATASET_KIND,))
+        graph.add_node(gen)
+        graph.add_node(sink)
+        with pytest.raises(TopologyError, match="kind mismatch"):
+            graph.check_connect(gen.id, sink.id, "in")
+
+
+class TestGenericComponentEdges:
+    def test_grid_values_extracted(self):
+        graph = Graph()
+        src, sink = _grid_source(), Recorder(GENERIC_KINDS)
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in", component="values")
+        out = graph.evaluate([sink.id]).root_payloads[sink.id]
+        assert isinstance(out, Array)
+        np.testing.assert_array_equal(
+            out.quantity.value, src.payload.component("values").value
+        )
+
+    def test_stack_value_extracted(self):
+        graph = Graph()
+        src, sink = _stack_source(nvals=2), Recorder(GENERIC_KINDS)
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in", component="v1")
+        out = graph.evaluate([sink.id]).root_payloads[sink.id]
+        np.testing.assert_array_equal(out.quantity.value, src.payload.values["v1"].value)
+
+    def test_stack_points_extracted(self):
+        graph = Graph()
+        rtp = StackDataset(
+            np.linspace(1.0, 2.0, 5) * u.R_sun,
+            np.linspace(0.1, 1.0, 5) * u.rad,
+            np.linspace(0.0, 2.0, 5) * u.rad,
+        )
+        src = PayloadSource(rtp, Kind("dataset", "stack"))
+        sink = Recorder(GENERIC_KINDS)
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in", component="points")
+        out = graph.evaluate([sink.id]).root_payloads[sink.id]
+        assert isinstance(out, Array)
+        assert out.shape == (3, 5)
+        assert out.quantity.unit == u.dimensionless_unscaled
+
+    def test_component_edge_into_array_only_port_connects(self):
+        graph = Graph()
+        src, sink = _grid_source(), Recorder((ARRAY_KIND,))
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in", component="scale_r")
+
+    def test_component_edge_into_dataset_only_port_refused(self):
+        graph = Graph()
+        src, sink = _grid_source(), Recorder((DATASET_KIND,))
+        graph.add_node(src)
+        graph.add_node(sink)
+        with pytest.raises(TopologyError, match="kind mismatch"):
+            graph.check_connect(src.id, sink.id, "in", component="values")
+
+    def test_resolving_port_gets_whole_payload(self):
+        graph = Graph()
+        src, sink = _grid_source(), Recorder((DATASET_KIND,), resolves=True)
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in", component="values")
+        out = graph.evaluate([sink.id]).root_payloads[sink.id]
+        assert out is src.payload
+
+    def test_unknown_component_fails_node_not_pass(self):
+        graph = Graph()
+        src, sink = _grid_source(), Recorder(GENERIC_KINDS)
+        other = NumberSource()
+        for node in (src, sink, other):
+            graph.add_node(node)
+        graph.connect(src.id, sink.id, "in", component="nope")
+        result = graph.evaluate([sink.id, other.id])
+        assert "nope" in result.failed[sink.id]
+        assert other.id in result.root_payloads
+
+
+class TestComponentOccupancy:
+    def test_second_component_edge_into_generic_port_refused(self):
+        graph = Graph()
+        src, sink = _grid_source(), Recorder(GENERIC_KINDS)
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in", component="values")
+        with pytest.raises(TopologyError, match="occupied"):
+            graph.connect(src.id, sink.id, "in", component="scale_r")
+
+    def test_per_component_edges_allowed_on_resolving_port(self):
+        graph = Graph()
+        src, sink = _grid_source(), Recorder((DATASET_KIND,), resolves=True)
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in", component="values")
+        graph.connect(src.id, sink.id, "in", component="scale_r")
+
+
+class TestWholeDatasetAdaptation:
+    def test_scalar_grid_into_array_port_yields_values(self):
+        graph = Graph()
+        src, sink = _grid_source(), Recorder((ARRAY_KIND,))
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in")
+        out = graph.evaluate([sink.id]).root_payloads[sink.id]
+        np.testing.assert_array_equal(
+            out.quantity.value, src.payload.component("values").value
+        )
+
+    def test_single_element_array_into_number_port_yields_number(self):
+        graph = Graph()
+        src, sink = _array_source(1), Recorder((NUMBER_KIND,))
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in")
+        out = graph.evaluate([sink.id]).root_payloads[sink.id]
+        assert isinstance(out, Number)
+
+    def test_ambiguous_stack_fails_consumer_only(self):
+        graph = Graph()
+        src, sink = _stack_source(nvals=2), Recorder((ARRAY_KIND,))
+        other = NumberSource()
+        for node in (src, sink, other):
+            graph.add_node(node)
+        graph.connect(src.id, sink.id, "in")
+        result = graph.evaluate([sink.id, other.id])
+        assert "port 'in'" in result.failed[sink.id]
+        assert other.id in result.root_payloads
+
+    def test_try_refresh_domains_receives_adapted_inputs(self):
+        graph = Graph()
+        src, sink = _array_source(1), Recorder((NUMBER_KIND,))
+        graph.add_node(src)
+        graph.add_node(sink)
+        graph.connect(src.id, sink.id, "in")
+        src.cache_policy = "always"
+        graph.evaluate([src.id])
+        assert graph.try_refresh_domains(sink.id) is True
+        assert isinstance(sink.refreshed[-1], Number)
+
+
+class TestFilterArrayPortComponentEdge:
+    def test_scale_component_into_filter_x_delivers_scale_array(self):
+        from _pva.base.nodes.functions import FilterNode
+
+        graph = Graph()
+        src, flt = _grid_source(), FilterNode()
+        graph.add_node(src)
+        graph.add_node(flt)
+        graph.connect(src.id, flt.id, "x", component="scale_r")
+        seen, blocked = graph._gather_inputs(flt.id, lambda nid: (True, src.payload))
+        assert blocked is None
+        assert seen["x"].shape == (4, 1, 1)
+        np.testing.assert_array_equal(
+            seen["x"].quantity.value, src.payload.component("scale_r").value
+        )
+
+
+class TestEdgeRoutes:
+    @staticmethod
+    def _graph_with_edge():
+        from _pva.base.nodes.leaves import CameraNode
+        from _pva.base.nodes.primitives import ManualArrayNode
+
+        graph = Graph()
+        array = ManualArrayNode()
+        array.params.set("values", "1,2,3")
+        camera = CameraNode()
+        graph.add_node(array)
+        graph.add_node(camera)
+        graph.expose_port(camera.id, "pos")
+        edge = graph.connect(array.id, camera.id, "pos")
+        return graph, array, camera, edge
+
+    def test_set_and_get(self):
+        graph, _a, _c, edge = self._graph_with_edge()
+        assert graph.edge_route(edge) is None
+        graph.set_edge_route(edge, [(1, 2), (3.5, 4.5)])
+        assert graph.edge_route(edge) == ((1.0, 2.0), (3.5, 4.5))
+        graph.set_edge_route(edge, None)
+        assert graph.edge_route(edge) is None
+        graph.set_edge_route(edge, [(1.0, 2.0)])
+        graph.set_edge_route(edge, [])
+        assert graph.edge_route(edge) is None
+
+    def test_validation(self):
+        graph, array, camera, edge = self._graph_with_edge()
+        with pytest.raises(ValidationError):
+            graph.set_edge_route(DataEdge(array.id, camera.id, "nope"), [(0, 0)])
+        with pytest.raises(ValidationError):
+            graph.set_edge_route(edge, [(1.0, 2.0, 3.0)])
+        with pytest.raises(ValidationError):
+            graph.set_edge_route(edge, [1.0])
+        with pytest.raises(ValidationError):
+            graph.set_edge_route(edge, [(float("nan"), 0.0)])
+        with pytest.raises(ValidationError):
+            graph.set_edge_route(edge, [(0.0, float("inf"))])
+        with pytest.raises(ValidationError):
+            graph.set_edge_route(edge, [("a", 0.0)])
+        assert graph.edge_route(edge) is None
+
+    def test_cleared_on_disconnect(self):
+        graph, array, camera, edge = self._graph_with_edge()
+        graph.set_edge_route(edge, [(1.0, 2.0)])
+        graph.disconnect(camera.id, "pos")
+        assert graph.edge_route(edge) is None
+        again = graph.connect(array.id, camera.id, "pos")
+        assert graph.edge_route(again) is None
+
+    def test_cleared_on_remove_node(self):
+        graph, array, camera, edge = self._graph_with_edge()
+        graph.set_edge_route(edge, [(1.0, 2.0)])
+        graph.remove_node(array.id)
+        assert graph.edge_route(edge) is None

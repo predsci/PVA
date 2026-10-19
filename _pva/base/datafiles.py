@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..utils.typing import PathLike
 from .errors import PvaError, ValidationError
+from .patterns import pattern_var_regex
 
 if TYPE_CHECKING:
     from .settings import Settings
@@ -52,6 +53,11 @@ __all__ = [
     "data_directory",
     "FetchResult",
     "fetch_datafile",
+    "catalog_keys",
+    "DOWNLOAD_ALL_SIZE_HINT",
+    "FetchAllResult",
+    "fetch_all_datafiles",
+    "DownloadCanceled",
 ]
 
 
@@ -124,6 +130,70 @@ class Catalog:
             if entry.name == name:
                 return entry.key
         raise ValidationError(f"no such data file: dataset {dataset!r}, file {name!r}")
+
+    def run_datasets(self, pattern: str) -> tuple[str, ...]:
+        """The datasets that are a whole run of one model: every entry's
+        filename matches the directory-set ``pattern``
+        (:func:`~_pva.base.patterns.pattern_var_regex`), in
+        :attr:`datasets` order.  A dataset whose files carry no
+        sequence number (PFSS, Quantities, Examples) is excluded."""
+        regex = pattern_var_regex(pattern)
+        return tuple(
+            label
+            for label in self.datasets
+            if self.files.get(label)
+            and all(
+                regex.fullmatch(entry.key.rpartition("/")[2])
+                for entry in self.files[label]
+            )
+        )
+
+    def run_directory(self, dataset: str) -> str:
+        """The one registry-relative directory (``"<run>/cor/mhd"``)
+        holding every key of ``dataset``.
+
+        Raises
+        ------
+        ValidationError
+            If ``dataset`` is unknown or empty, or its keys span more
+            than one directory.
+        """
+        entries = self.files.get(dataset, ())
+        directories = {entry.key.rpartition("/")[0] for entry in entries}
+        if not directories:
+            raise ValidationError(f"no such dataset: {dataset!r}")
+        if len(directories) > 1:
+            raise ValidationError(
+                f"dataset {dataset!r} spans several directories: "
+                f"{', '.join(sorted(directories))}"
+            )
+        return directories.pop()
+
+    def run_variables(self, dataset: str, pattern: str) -> tuple[str, ...]:
+        """The sorted ``{var}`` captures of ``dataset``'s filenames under
+        ``pattern``; files that do not match are skipped."""
+        regex = pattern_var_regex(pattern)
+        found = set()
+        for entry in self.files.get(dataset, ()):
+            match = regex.fullmatch(entry.key.rpartition("/")[2])
+            if match:
+                found.add(match.group("var"))
+        return tuple(sorted(found))
+
+    def run_key(self, dataset: str, var: str, pattern: str) -> str:
+        """The registry key of ``var``'s file in ``dataset``.
+
+        Raises
+        ------
+        ValidationError
+            If no file of ``dataset`` carries ``var`` under ``pattern``.
+        """
+        regex = pattern_var_regex(pattern)
+        for entry in self.files.get(dataset, ()):
+            match = regex.fullmatch(entry.key.rpartition("/")[2])
+            if match and match.group("var") == var:
+                return entry.key
+        raise ValidationError(f"no such variable in dataset {dataset!r}: {var!r}")
 
 
 def build_catalog(keys: Iterable[str]) -> Catalog:
@@ -227,6 +297,36 @@ class FetchResult:
     downloaded: bool
 
 
+class DownloadCanceled(Exception):
+    """A download was stopped by its ``should_cancel`` callable.
+
+    Deliberately not a :class:`DataFilesError`: a cancellation is a
+    request being honored, not a failure."""
+
+
+class _CancelHook:
+    """Pooch's progress-object protocol (``total``, ``update``,
+    ``reset``, ``close``) used as a cancellation point: the downloader
+    calls :meth:`update` once per chunk, which raises
+    :class:`DownloadCanceled` as soon as ``should_cancel`` is true."""
+
+    def __init__(self, should_cancel: Callable[[], bool]) -> None:
+        self._should_cancel = should_cancel
+        self.total: int | None = None
+        self.n = 0
+
+    def update(self, n: int) -> None:
+        self.n += n
+        if self._should_cancel():
+            raise DownloadCanceled()
+
+    def reset(self) -> None:
+        self.n = 0
+
+    def close(self) -> None:
+        pass
+
+
 def _default_make_pooch(directory: PathLike, base_url: str, registry: dict[str, str]):
     import pooch
 
@@ -238,6 +338,7 @@ def fetch_datafile(
     *,
     directory: PathLike | None = None,
     make_pooch: Callable[[PathLike, str, dict[str, str]], Any] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> FetchResult:
     """Fetch one sample file by its full registry ``key``.
 
@@ -252,6 +353,12 @@ def fetch_datafile(
     make_pooch : callable, optional
         ``make_pooch(directory, base_url, registry) -> pooch.Pooch``;
         the test seam replacing :func:`pooch.create`.
+    should_cancel : callable, optional
+        Checked once per downloaded chunk; a true value aborts the
+        download with :class:`DownloadCanceled`.  Pooch downloads into
+        a temporary file and moves it into place only after a complete,
+        hash-verified download, so an interrupted file leaves nothing
+        behind under its real name.
 
     Returns
     -------
@@ -266,6 +373,8 @@ def fetch_datafile(
     DataFilesError
         If ``psi_data``/``pooch`` are not installed, or the download
         itself fails.
+    DownloadCanceled
+        If ``should_cancel`` turned true mid-download.
     """
     cat = catalog()
     if not any(key == entry.key for entries in cat.files.values() for entry in entries):
@@ -286,7 +395,112 @@ def fetch_datafile(
     target = dest / key
     try:
         cached = target.is_file() and pooch.file_hash(str(target)) == registry.get(key)
-        fetched = pup.fetch(key, downloader=pooch.HTTPDownloader(progressbar=False))
+        bar = _CancelHook(should_cancel) if should_cancel is not None else False
+        fetched = pup.fetch(key, downloader=pooch.HTTPDownloader(progressbar=bar))
     except (OSError, ValueError) as exc:
         raise DataFilesError(f"download failed for {key}: {exc}") from exc
     return FetchResult(Path(fetched), downloaded=not cached)
+
+
+def catalog_keys() -> tuple[str, ...]:
+    """Every catalog registry key, in catalog order (dataset order,
+    then file order within each dataset)."""
+    cat = catalog()
+    return tuple(
+        entry.key for label in cat.datasets for entry in cat.files.get(label, ())
+    )
+
+
+#: Approximate total size of every catalog file.  The registry records
+#: no sizes, so the figure was measured from the published files.
+DOWNLOAD_ALL_SIZE_HINT = "about 2.1 GB"
+
+
+@dataclass(frozen=True, slots=True)
+class FetchAllResult:
+    """One :func:`fetch_all_datafiles` outcome.
+
+    ``downloaded`` and ``cached`` are the keys fetched over the network
+    and the keys already present; ``failed`` pairs each failing key
+    with its error text; ``canceled`` is set when the run stopped early
+    on request; ``total`` is the number of catalog files."""
+
+    downloaded: tuple[str, ...]
+    cached: tuple[str, ...]
+    failed: tuple[tuple[str, str], ...]
+    canceled: bool
+    total: int
+
+
+def fetch_all_datafiles(
+    directory: PathLike | None = None,
+    *,
+    on_file: Callable[[int, int, str, FetchResult | None, str | None], None]
+    | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+    make_pooch: Callable[[PathLike, str, dict[str, str]], Any] | None = None,
+) -> FetchAllResult:
+    """Fetch every catalog file into ``directory``, one at a time.
+
+    Parameters
+    ----------
+    directory : path-like, optional
+        The destination directory; see :func:`fetch_datafile`.
+    on_file : callable, optional
+        ``on_file(index, total, key, result, error)`` after every file
+        (``index`` is 1-based); exactly one of ``result`` and ``error``
+        is not ``None``.
+    should_cancel : callable, optional
+        Checked before each file and, through :func:`fetch_datafile`,
+        at every chunk of the file in flight; a true value stops the
+        run.  The interrupted key appears in neither ``downloaded``
+        nor ``failed``.
+    make_pooch : callable, optional
+        Forwarded to :func:`fetch_datafile`.
+
+    Returns
+    -------
+    FetchAllResult
+
+    Raises
+    ------
+    DataFilesError
+        If the catalog itself is unavailable.  A single failing file
+        is recorded in :attr:`FetchAllResult.failed` and the run
+        continues.
+    """
+    problem = catalog().problem
+    if problem is not None:
+        raise DataFilesError(problem)
+    keys = catalog_keys()
+    total = len(keys)
+    downloaded: list[str] = []
+    cached: list[str] = []
+    failed: list[tuple[str, str]] = []
+    canceled = False
+    for index, key in enumerate(keys, start=1):
+        if should_cancel is not None and should_cancel():
+            canceled = True
+            break
+        result: FetchResult | None = None
+        error: str | None = None
+        try:
+            result = fetch_datafile(
+                key,
+                directory=directory,
+                make_pooch=make_pooch,
+                should_cancel=should_cancel,
+            )
+        except DownloadCanceled:
+            canceled = True
+            break
+        except DataFilesError as exc:
+            error = str(exc)
+            failed.append((key, error))
+        else:
+            (downloaded if result.downloaded else cached).append(key)
+        if on_file is not None:
+            on_file(index, total, key, result, error)
+    return FetchAllResult(
+        tuple(downloaded), tuple(cached), tuple(failed), canceled, total
+    )

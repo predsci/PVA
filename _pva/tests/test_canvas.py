@@ -25,6 +25,7 @@ from _pva.base.groups import BoundaryPorts, Group
 from _pva.models.payload import ComponentSummary, PayloadSummary
 from _pva.views import style
 from _pva.views.canvas.feedback import FeedbackStateMachine
+from _pva.views.style import FEEDBACK
 from _pva.views.canvas.grouping import (
     CardLayout,
     card_layout,
@@ -470,22 +471,133 @@ class TestGroupItemDetach:
         assert ref() is None
 
 
+class TestSceneItemLifetime:
+    """Guards against canvas items being torn down while Qt still
+    holds them: the scene keeps no spatial index (an item whose rect
+    follows model state cannot always announce a change ahead of
+    time), and a group's collapse control never destroys its own card
+    inside the click that triggered it."""
+
+    @staticmethod
+    def _one_node_scene():
+        from _pva.base import Graph
+        from _pva.base.nodes.abc import Kind, PrimitiveNode
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.scene import GraphScene
+
+        class _Leaf(PrimitiveNode):
+            def output_kind(self) -> Kind:
+                return Kind("primitive", "number")
+
+            def evaluate(self, inputs: dict[str, object]) -> object:
+                return None
+
+        gmodel = GraphModel(Graph())
+        node_id = gmodel.add_node(_Leaf())
+        return gmodel, node_id, GraphScene(gmodel)
+
+    def test_scene_keeps_no_spatial_index(self, offscreen_qapp) -> None:
+        from PySide6.QtWidgets import QGraphicsScene
+
+        _gmodel, _nid, scene = self._one_node_scene()
+        assert scene.itemIndexMethod() == QGraphicsScene.ItemIndexMethod.NoIndex
+
+    def test_expand_click_toggles_after_the_event_returns(self, offscreen_qapp) -> None:
+        gmodel, node_id, scene = self._one_node_scene()
+        gid = gmodel.add_group("G", [node_id], collapsed=True)
+        seen: list[tuple[int, bool]] = []
+        scene.groupCollapseToggled.connect(lambda g, c: seen.append((g, c)))
+        scene.group_card(gid).expandClicked.emit(gid)
+        assert seen == []  # nothing happens inside the click itself
+        offscreen_qapp.processEvents()
+        assert seen == [(gid, False)]
+
+    def test_collapse_click_toggles_after_the_event_returns(self, offscreen_qapp) -> None:
+        gmodel, node_id, scene = self._one_node_scene()
+        gid = gmodel.add_group("G", [node_id], collapsed=False)
+        seen: list[tuple[int, bool]] = []
+        scene.groupCollapseToggled.connect(lambda g, c: seen.append((g, c)))
+        scene.group_box(gid).collapseClicked.emit(gid)
+        assert seen == []
+        offscreen_qapp.processEvents()
+        assert seen == [(gid, True)]
+
+
 # -----------------------------------------------------------------------------
 # feedback: the state machine, driven manually (no timers)
 # -----------------------------------------------------------------------------
 
 
 class TestFeedbackStateMachine:
-    def test_begin_tick_complete(self):
+    def test_idle_tick_returns_none(self):
+        assert FeedbackStateMachine().tick(40.0) is None
+
+    def test_begin_tick_complete_fades_then_idles(self):
         sm = FeedbackStateMachine()
-        assert sm.tick(2.0) is None  # idle: no animation
         sm.begin(7)
-        assert sm.active == 7
-        assert sm.tick(2.0) == 2.0
-        assert sm.tick(2.0) == 4.0
-        assert sm.complete(7) is True  # flash
+        frame = sm.tick(40.0)
+        assert frame.active == 7
+        assert 0.0 < frame.progress < 1.0
+        assert frame.fades == {}
+        assert sm.complete(7) is True
         assert sm.active is None
-        assert sm.tick(2.0) is None
+        fade = float(FEEDBACK["flash_ms"])
+        frame = sm.tick(fade / 2)
+        assert frame.active is None
+        assert frame.fades == {7: pytest.approx(fade / 2)}
+        frame = sm.tick(fade)  # past the end of the fade
+        assert frame.fades == {}
+        assert sm.tick(40.0) is None
+
+    def test_handoff_moves_the_previous_node_into_fading(self):
+        sm = FeedbackStateMachine()
+        sm.begin(1)
+        sm.tick(100.0)
+        sm.begin(2)
+        assert sm.active == 2
+        assert sm.fading == {1: float(FEEDBACK["flash_ms"])}
+        assert sm.progress == 0.0
+        frame = sm.tick(10.0)
+        assert frame.active == 2 and 1 in frame.fades
+
+    def test_progress_wraps(self):
+        sm = FeedbackStateMachine()
+        sm.begin(1)
+        tick_ms = float(FEEDBACK["tick_ms"])
+        ticks = round(1.0 / float(FEEDBACK["dot_speed"])) + 3
+        for _ in range(ticks):
+            frame = sm.tick(tick_ms)
+        assert 0.0 <= frame.progress < 1.0
+        assert frame.progress == pytest.approx(3 * float(FEEDBACK["dot_speed"]))
+
+    def test_progress_follows_real_elapsed_time(self):
+        sm = FeedbackStateMachine()
+        sm.begin(1)
+        slow = sm.tick(80.0).progress
+        sm2 = FeedbackStateMachine()
+        sm2.begin(1)
+        fast = sm2.tick(40.0).progress
+        assert slow == pytest.approx(2 * fast)
+
+    def test_glow_level_pulses_between_floor_and_one(self):
+        sm = FeedbackStateMachine()
+        sm.begin(1)
+        floor = float(FEEDBACK["glow_floor"])
+        period = float(FEEDBACK["glow_period_ms"])
+        levels = [sm.tick(period / 40).glow_level for _ in range(40)]
+        assert min(levels) == pytest.approx(floor, abs=0.02)
+        assert max(levels) == pytest.approx(1.0, abs=0.02)
+        assert all(floor - 1e-9 <= lv <= 1.0 + 1e-9 for lv in levels)
+
+    def test_fail_drops_the_glow_without_a_fade(self):
+        sm = FeedbackStateMachine()
+        sm.begin(1)
+        sm.begin(2)  # 1 now fading
+        sm.fail(1)
+        assert 1 not in sm.fading
+        sm.fail(2)
+        assert sm.active is None and sm.fading == {}
+        assert sm.is_error(1) and sm.is_error(2)
 
     def test_complete_of_inactive_node_is_ignored(self):
         sm = FeedbackStateMachine()
@@ -509,13 +621,6 @@ class TestFeedbackStateMachine:
         sm.begin(7)  # next retry
         assert not sm.is_error(7)
         assert sm.active == 7
-
-    def test_offset_resets_per_begin(self):
-        sm = FeedbackStateMachine()
-        sm.begin(1)
-        sm.tick(5.0)
-        sm.begin(2)
-        assert sm.offset == 0.0
 
 
 # -----------------------------------------------------------------------------
@@ -612,8 +717,103 @@ class TestImports:
         quick_add = QuickAddPalette(NODE_REGISTRY)
         assert quick_add.list.count()
         quick_add.filter.setText("gridvec")
-        assert quick_add.list.count() == 1
-        assert quick_add.list.item(0).data(Qt.ItemDataRole.UserRole) == ("GridVector")
+        assert quick_add.list.count() == 2
+        header = quick_add.list.item(0)
+        assert header.flags() == Qt.ItemFlag.NoItemFlags
+        assert tuple(quick_add.list.item(1).data(Qt.ItemDataRole.UserRole)) == (
+            "node",
+            "GridVector",
+        )
+        assert quick_add.list.currentRow() == 1
+
+
+@pytest.mark.gui
+class TestQuickAddPaletteFavorites:
+    @staticmethod
+    def _palette(favorites=None, groups_provider=None):
+        from _pva.views.palette import QuickAddPalette
+
+        return QuickAddPalette(
+            NODE_REGISTRY, favorites=favorites, groups_provider=groups_provider
+        )
+
+    def test_favorited_row_is_starred(self, qapp):
+        from _pva.base.favorites import Favorites
+
+        favorites = Favorites([("node", "GridVector")], autosave=False)
+        palette = self._palette(favorites)
+        palette.filter.setText("gridvec")
+        texts = [palette.list.item(i).text() for i in range(palette.list.count())]
+        assert texts[0] == "Favorites"
+        assert texts[1].startswith("★ GridVector")
+        assert texts[2] == "Nodes"
+        assert texts[3].startswith("★ GridVector")
+
+    def test_ctrl_d_toggles_the_highlighted_row(self, qapp):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        from _pva.base.favorites import Favorites
+
+        favorites = Favorites(autosave=False)
+        palette = self._palette(favorites)
+        palette.filter.setText("gridvec")
+        QTest.keyClick(palette.filter, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+        assert ("node", "GridVector") in favorites
+        QTest.keyClick(palette.filter, Qt.Key.Key_D, Qt.KeyboardModifier.ControlModifier)
+        assert ("node", "GridVector") not in favorites
+
+    def test_row_menu_toggles_favorite(self, qapp):
+        from _pva.base.favorites import Favorites
+
+        favorites = Favorites(autosave=False)
+        palette = self._palette(favorites)
+        palette.filter.setText("gridvec")
+        menu = palette._row_menu(palette.list.item(1))
+        assert [a.text() for a in menu.actions()] == ["Add to Favorites"]
+        menu.actions()[0].trigger()
+        assert ("node", "GridVector") in favorites
+        row = next(
+            palette.list.item(i)
+            for i in range(palette.list.count())
+            if palette.list.item(i).text().startswith("★")
+        )
+        assert [a.text() for a in palette._row_menu(row).actions()] == [
+            "Remove from Favorites"
+        ]
+        assert palette._row_menu(palette.list.item(0)) is None
+
+    def test_accepted_emits_kind_and_key(self, qapp):
+        palette = self._palette()
+        palette.filter.setText("gridvec")
+        seen = []
+        palette.accepted.connect(lambda kind, key: seen.append((kind, key)))
+        palette.filter.returnPressed.emit()
+        assert seen == [("node", "GridVector")]
+
+    def test_header_row_is_not_accepted(self, qapp):
+        palette = self._palette()
+        seen = []
+        palette.accepted.connect(lambda kind, key: seen.append((kind, key)))
+        palette._accept_item(palette.list.item(0))
+        assert seen == []
+
+    def test_popup_at_calls_groups_provider(self, qapp):
+        from PySide6.QtCore import QPoint
+
+        from _pva.base.templates import TemplateTree
+
+        calls = []
+
+        def provider():
+            calls.append(1)
+            return TemplateTree(), TemplateTree()
+
+        palette = self._palette(groups_provider=provider)
+        before = len(calls)
+        palette.popup_at(QPoint(0, 0))
+        assert len(calls) > before
+        palette.close()
 
 
 # -----------------------------------------------------------------------------
@@ -1229,6 +1429,83 @@ class TestSpacecraftPayloadCurrency:
 
 
 @pytest.mark.gui
+class TestQuietPortCard:
+    """A quiet optional port is drawn only while relevant, wired or
+    pinned (``NodeModel.visible_inputs`` / ``refresh_ports``)."""
+
+    @staticmethod
+    def _make():
+        from _pva.base import Graph
+        from _pva.base.nodes.leaves import PlotNode
+        from _pva.base.nodes.primitives import ManualArrayNode
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.node_item import NodeItem
+
+        gm = GraphModel(Graph())
+        gm.subscribe()
+        plot_id = gm.add_node(PlotNode())
+        src_id = gm.add_node(ManualArrayNode())
+        model = gm.node_model(plot_id)
+        item = NodeItem(model)
+        fired: list[int] = []
+        model.portsChanged.connect(lambda: fired.append(1))
+        return gm, plot_id, src_id, item, fired
+
+    def test_dot_absent_by_default(self, qapp) -> None:
+        _gm, _pid, _sid, item, _fired = self._make()
+        assert "colors" not in item.in_ports
+        assert "in" in item.in_ports
+
+    def test_dot_appears_on_rgba_and_goes_with_it(self, qapp) -> None:
+        gm, pid, _sid, item, fired = self._make()
+        gm.base.node(pid).params.set("color_by", "rgba")
+        assert "colors" in item.in_ports
+        assert len(fired) == 1
+        gm.base.node(pid).params.set("color_by", "values")
+        assert "colors" not in item.in_ports
+        assert len(fired) == 2
+
+    def test_unchanged_visibility_does_not_fire(self, qapp) -> None:
+        gm, pid, _sid, item, fired = self._make()
+        gm.base.node(pid).params.set("show", False)
+        gm.base.node(pid).params.set("show", True)
+        assert fired == []
+        assert "colors" not in item.in_ports
+
+    def test_dot_appears_on_connect_and_disappears_on_disconnect(
+        self, qapp
+    ) -> None:
+        gm, pid, sid, item, fired = self._make()
+        gm.connect(sid, pid, "colors")
+        assert "colors" in item.in_ports
+        assert len(fired) == 1
+        gm.disconnect(pid, "colors")
+        assert "colors" not in item.in_ports
+        assert len(fired) == 2
+
+    def test_connected_dot_stays_whatever_relevance_says(self, qapp) -> None:
+        gm, pid, sid, item, _fired = self._make()
+        gm.base.node(pid).params.set("color_by", "rgba")
+        gm.connect(sid, pid, "colors")
+        gm.base.node(pid).params.set("color_by", "values")
+        assert "colors" in item.in_ports
+
+    def test_pinned_dot_stays_after_disconnect(self, qapp) -> None:
+        gm, pid, sid, item, fired = self._make()
+        assert gm.set_port_exposed(pid, "colors", True) is True
+        assert "colors" in item.in_ports
+        assert len(fired) == 1
+        gm.connect(sid, pid, "colors")
+        gm.disconnect(pid, "colors")
+        assert "colors" in item.in_ports
+        assert gm.set_port_exposed(pid, "colors", False) is True
+        assert "colors" not in item.in_ports
+
+    def test_input_anchor_falls_back_for_a_hidden_port(self, qapp) -> None:
+        _gm, _pid, _sid, item, _fired = self._make()
+        item.input_anchor("colors")  # must not raise
+
+
 class TestCatalogPortRebuild:
     @staticmethod
     def _make_item(gmodel=None):
@@ -2830,6 +3107,96 @@ class TestStackingOrder:
         _shortcut_for("view.reset").activated.emit()
         assert view.transform().m11() == 1.0
 
+    def test_view_shortcuts_install_nudge_with_canvas_focus_context(
+        self, offscreen_qapp
+    ) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QGraphicsScene
+
+        from _pva.base import Graph
+        from _pva.models.graph import GraphModel
+        from _pva.views import keymap
+        from _pva.views.canvas.scene import GraphScene, GraphView
+
+        scene = GraphScene(GraphModel(Graph()))
+        view = GraphView(scene)
+
+        def _shortcut_for(command: str):
+            texts = {s.toString() for s in keymap.key_sequences(command)}
+            return next(s for s in view._view_shortcuts if s.key().toString() in texts)
+
+        commands = [
+            f"graph.nudge_{d}{suffix}"
+            for suffix in ("", "_far")
+            for d in ("left", "right", "up", "down")
+        ]
+        for command in commands:
+            assert (
+                _shortcut_for(command).context()
+                == Qt.ShortcutContext.WidgetWithChildrenShortcut
+            )
+
+        seen: list[tuple[float, float]] = []
+        scene.nudgeRequested.connect(lambda dx, dy: seen.append((dx, dy)))
+        _shortcut_for("graph.nudge_left").activated.emit()
+        _shortcut_for("graph.nudge_up_far").activated.emit()
+        assert seen == [(-1.0, 0.0), (0.0, -10.0)]
+
+        view.setScene(QGraphicsScene())
+        _shortcut_for("graph.nudge_left").activated.emit()  # no error, no emit
+        assert len(seen) == 2
+
+    def test_port_side_shortcuts_emit_for_the_selected_port(
+        self, offscreen_qapp
+    ) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QGraphicsScene
+
+        from _pva.base import Graph
+        from _pva.models.graph import GraphModel
+        from _pva.views import keymap
+        from _pva.views.canvas.scene import GraphScene, GraphView
+
+        scene = GraphScene(GraphModel(Graph()))
+        view = GraphView(scene)
+
+        def _shortcut_for(command: str):
+            texts = {s.toString() for s in keymap.key_sequences(command)}
+            return next(s for s in view._view_shortcuts if s.key().toString() in texts)
+
+        for command in (
+            "graph.port_left",
+            "graph.port_right",
+            "graph.port_up",
+            "graph.port_down",
+        ):
+            assert (
+                _shortcut_for(command).context()
+                == Qt.ShortcutContext.WidgetWithChildrenShortcut
+            )
+
+        seen: list[tuple] = []
+        scene.portSideRequested.connect(lambda *args: seen.append(args))
+        _shortcut_for("graph.port_left").activated.emit()  # nothing selected
+        assert seen == []
+
+        scene.selected_port = (5, "input", "x")
+        _shortcut_for("graph.port_left").activated.emit()
+        scene.selected_port = (6, "output", "out")
+        _shortcut_for("graph.port_up").activated.emit()
+        _shortcut_for("graph.port_down").activated.emit()
+        _shortcut_for("graph.port_right").activated.emit()
+        assert seen == [
+            (5, "input", "x", "left"),
+            (6, "output", "out", "top"),
+            (6, "output", "out", "bottom"),
+            (6, "output", "out", "right"),
+        ]
+
+        view.setScene(QGraphicsScene())
+        _shortcut_for("graph.port_left").activated.emit()  # no error, no emit
+        assert len(seen) == 4
+
     def test_view_shortcuts_no_longer_cover_zoom_and_fit(self, offscreen_qapp) -> None:
         """zoom_in/zoom_out/fit_selection/fit_all are QActions on the
         View menu -- a QShortcut on the same sequence would be
@@ -3549,6 +3916,177 @@ class TestPortSidesEmitsMoved:
         assert moved_calls == [node_id]
 
 
+@pytest.mark.gui
+class TestPortSelection:
+    """Left-clicking an input dot (or releasing on an output dot without
+    dragging) selects that port for the Canvas tab's Port card."""
+
+    @staticmethod
+    def _scene():
+        from _pva.base import Graph
+        from _pva.base.nodes.constructors import GridScalarNode
+        from _pva.base.nodes.abc import FunctionNode
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.scene import GraphScene
+
+        class _TwoInputs(FunctionNode):
+            def declare_ports(self):
+                return (
+                    Port("x", (Kind("primitive"),)),
+                    Port("y", (Kind("primitive"),)),
+                )
+
+            def output_kind(self) -> Kind:
+                return Kind("primitive", "number")
+
+            def evaluate(self, inputs: dict[str, object]) -> object:
+                return None
+
+        gmodel = GraphModel(Graph())
+        gmodel.subscribe()
+        src_id = gmodel.add_node(GridScalarNode())
+        apply_id = gmodel.add_node(_TwoInputs())
+        scene = GraphScene(gmodel)
+        return gmodel, scene, src_id, apply_id
+
+    @staticmethod
+    def _event(kind, pos, button=None):
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtWidgets import QGraphicsSceneMouseEvent
+
+        button = Qt.MouseButton.LeftButton if button is None else button
+        name = {
+            "press": QEvent.Type.GraphicsSceneMousePress,
+            "release": QEvent.Type.GraphicsSceneMouseRelease,
+        }[kind]
+        event = QGraphicsSceneMouseEvent(name)
+        event.setScenePos(pos)
+        event.setButton(button)
+        event.setButtons(button if kind == "press" else Qt.MouseButton.NoButton)
+        return event
+
+    def test_press_on_input_dot_selects_it(self, qapp) -> None:
+        gmodel, scene, _src, apply_id = self._scene()
+        seen: list[object] = []
+        scene.portSelectionChanged.connect(seen.append)
+        dot = scene.node_item(apply_id).in_ports["x"]
+
+        scene.mousePressEvent(self._event("press", dot.scenePos()))
+
+        assert scene.selected_port == (apply_id, "input", "x")
+        assert seen == [(apply_id, "input", "x")]
+        assert dot.selected is True
+        assert gmodel.selection == (apply_id,)
+        assert scene._ghost is None  # no connect drag from an input
+
+    def test_ring_path_is_a_diamond_for_outputs_and_a_circle_for_inputs(
+        self, qapp
+    ) -> None:
+        _gmodel, scene, src_id, apply_id = self._scene()
+        out = scene.node_item(src_id).out_port
+        inp = scene.node_item(apply_id).in_ports["x"]
+
+        poly = out.ring_path().toSubpathPolygons()
+        assert len(poly) == 1 and len(poly[0]) - 1 == 4  # closed: 4 corners
+        corners = {(round(p.x(), 6), round(p.y(), 6)) for p in poly[0]}
+        assert len(corners) == 4
+        assert {abs(x) < 1e-6 or abs(y) < 1e-6 for x, y in corners} == {True}
+
+        ring = inp.ring_path()
+        assert ring.elementCount() > 5  # curve segments, not corners
+        rect = ring.boundingRect()
+        assert abs(rect.width() - rect.height()) < 1e-6
+
+    def test_selected_output_bounding_rect_contains_the_ring(self, qapp) -> None:
+        _gmodel, scene, src_id, apply_id = self._scene()
+        pen = float(style.METRICS["selection_border_width"])
+        for dot in (
+            scene.node_item(src_id).out_port,
+            scene.node_item(apply_id).in_ports["x"],
+        ):
+            dot.set_selected(True)
+            ring = dot.ring_path().boundingRect().adjusted(
+                -pen / 2, -pen / 2, pen / 2, pen / 2
+            )
+            assert dot.boundingRect().contains(ring)
+
+    def test_press_elsewhere_clears_the_selection(self, qapp) -> None:
+        from PySide6.QtCore import QPointF
+
+        _gmodel, scene, _src, apply_id = self._scene()
+        dot = scene.node_item(apply_id).in_ports["x"]
+        scene.mousePressEvent(self._event("press", dot.scenePos()))
+        seen: list[object] = []
+        scene.portSelectionChanged.connect(seen.append)
+
+        scene.mousePressEvent(self._event("press", QPointF(4000.0, 4000.0)))
+
+        assert scene.selected_port is None
+        assert seen == [None]
+        assert dot.selected is False
+
+    def test_selecting_another_port_moves_the_ring(self, qapp) -> None:
+        _gmodel, scene, _src, apply_id = self._scene()
+        ports = scene.node_item(apply_id).in_ports
+        scene.mousePressEvent(self._event("press", ports["x"].scenePos()))
+        scene.mousePressEvent(self._event("press", ports["y"].scenePos()))
+        assert scene.selected_port == (apply_id, "input", "y")
+        assert ports["x"].selected is False
+        assert ports["y"].selected is True
+
+    def test_node_selection_change_clears_the_port(self, qapp) -> None:
+        gmodel, scene, src_id, apply_id = self._scene()
+        dot = scene.node_item(apply_id).in_ports["x"]
+        scene.mousePressEvent(self._event("press", dot.scenePos()))
+        gmodel.select(src_id)
+        assert scene.selected_port is None
+
+    def test_removing_the_node_clears_the_port(self, qapp) -> None:
+        gmodel, scene, _src, apply_id = self._scene()
+        dot = scene.node_item(apply_id).in_ports["x"]
+        scene.mousePressEvent(self._event("press", dot.scenePos()))
+        gmodel.remove_node(apply_id)
+        assert scene.selected_port is None
+
+    def test_output_release_without_movement_selects_the_output(self, qapp) -> None:
+        _gmodel, scene, src_id, _apply = self._scene()
+        out = scene.node_item(src_id).out_port
+        scene.mousePressEvent(self._event("press", out.scenePos()))
+        assert scene._ghost is not None
+        scene.mouseReleaseEvent(self._event("release", out.scenePos()))
+        assert scene._ghost is None
+        assert scene.selected_port == (src_id, "output", out.name)
+        assert out.selected is True
+
+    def test_output_drag_to_an_input_still_connects(self, qapp) -> None:
+        _gmodel, scene, src_id, apply_id = self._scene()
+        out = scene.node_item(src_id).out_port
+        dst = scene.node_item(apply_id).in_ports["x"]
+        seen: list[tuple] = []
+        scene.connectRequested.connect(lambda *args: seen.append(args))
+
+        scene.mousePressEvent(self._event("press", out.scenePos()))
+        scene.mouseReleaseEvent(self._event("release", dst.scenePos()))
+
+        assert seen == [(src_id, apply_id, "x", None, None)]
+        assert scene.selected_port is None
+
+    def test_plotter_dots_are_not_selectable(self, qapp) -> None:
+        from _pva.base import Graph
+        from _pva.base.nodes.plotter import XYZPlotterNode
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.scene import GraphScene
+
+        gmodel = GraphModel(Graph())
+        gmodel.subscribe()
+        plotter_id = gmodel.add_node(XYZPlotterNode())
+        scene = GraphScene(gmodel)
+        item = scene.node_item(plotter_id)
+        dot = next(iter(item.in_ports.values()))
+        scene.mousePressEvent(self._event("press", dot.scenePos()))
+        assert scene.selected_port is None
+
+
 # ---------------------------------------------------------------------------
 # Acceptor menu on output/component dots (SCHEMA, "Canvas right-click menu")
 # ---------------------------------------------------------------------------
@@ -3773,3 +4311,787 @@ class TestAcceptorMenuScene:
         gmodel.add_group("G", [node_id], collapsed=True)
         gmodel.select(node_id)
         assert scene.open_acceptor_menu_for_selection(view) is False
+
+
+@pytest.mark.gui
+class TestSceneFavorites:
+    """The scene's context menus carry the favorites entries when a
+    store is injected.  ``build_*_menu`` are stubbed in the scene
+    module -- a real ``QMenu.exec()`` would block."""
+
+    @staticmethod
+    def _fire(scene, scene_pos):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QGraphicsSceneContextMenuEvent
+
+        event = QGraphicsSceneContextMenuEvent(QEvent.Type.GraphicsSceneContextMenu)
+        event.setScenePos(scene_pos)
+        event.setScreenPos(scene_pos.toPoint())
+        scene.contextMenuEvent(event)
+
+    @staticmethod
+    def _stub(monkeypatch, name):
+        import _pva.views.canvas.scene as scene_module
+
+        calls: list[tuple] = []
+
+        class _StubMenu:
+            def exec(self, *_a, **_k):
+                return None
+
+        def _build(*args, **kwargs):
+            calls.append((args, kwargs))
+            return _StubMenu()
+
+        monkeypatch.setattr(scene_module, name, _build)
+        return calls
+
+    def test_node_menu_offers_type_toggle(self, qapp, monkeypatch) -> None:
+        from _pva.base import Graph
+        from _pva.base.favorites import Favorites
+        from _pva.base.nodes.constructors import GridScalarNode
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.scene import GraphScene
+
+        gmodel = GraphModel(Graph())
+        gmodel.subscribe()
+        node_id = gmodel.add_node(GridScalarNode())
+        favorites = Favorites(autosave=False)
+        scene = GraphScene(gmodel, favorites=favorites)
+        calls = self._stub(monkeypatch, "build_actions_menu")
+        self._fire(scene, scene.node_item(node_id).sceneBoundingRect().center())
+        _args, kwargs = calls[-1]
+        assert kwargs["favorite_label"] == "Add to Favorites"
+        kwargs["on_favorite"]()
+        assert ("node", "GridScalar") in favorites
+
+    def test_node_menu_has_no_favorite_entry_without_store(
+        self, qapp, monkeypatch
+    ) -> None:
+        from _pva.base import Graph
+        from _pva.base.nodes.constructors import GridScalarNode
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.scene import GraphScene
+
+        gmodel = GraphModel(Graph())
+        gmodel.subscribe()
+        node_id = gmodel.add_node(GridScalarNode())
+        scene = GraphScene(gmodel)
+        calls = self._stub(monkeypatch, "build_actions_menu")
+        self._fire(scene, scene.node_item(node_id).sceneBoundingRect().center())
+        _args, kwargs = calls[-1]
+        assert "on_favorite" not in kwargs
+
+    def test_empty_canvas_menu_shows_favorites(self, qapp, monkeypatch) -> None:
+        from PySide6.QtCore import QPointF
+
+        from _pva.base import Graph
+        from _pva.base.favorites import Favorites
+        from _pva.base.templates import TemplateTree
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.scene import GraphScene
+
+        gmodel = GraphModel(Graph())
+        favorites = Favorites(
+            [("node", "Slice"), ("node", "NoSuchType")], autosave=False
+        )
+        scene = GraphScene(
+            gmodel,
+            templates_provider=lambda: (TemplateTree(), TemplateTree()),
+            favorites=favorites,
+        )
+        calls = self._stub(monkeypatch, "build_canvas_menu")
+        self._fire(scene, QPointF(5000.0, 5000.0))
+        _args, kwargs = calls[-1]
+        assert kwargs["favorites_shown"] is True
+        assert kwargs["favorite_nodes"] == ["Slice"]
+        assert kwargs["favorite_groups"] == []
+
+
+# -----------------------------------------------------------------------------
+# EvaluationFeedback over a fake scene, and NodeItem.set_glow
+# -----------------------------------------------------------------------------
+
+
+class _GlowItem:
+    def __init__(self) -> None:
+        self.glows: list[float] = []
+        self.error = False
+
+    def set_glow(self, level: float) -> None:
+        self.glows.append(level)
+
+    def set_error_outline(self, on: bool) -> None:
+        self.error = on
+
+
+class _FeedbackEdge:
+    def __init__(self) -> None:
+        self.calls: list[tuple[float | None, float]] = []
+
+    def set_feedback(self, progress, level: float = 1.0) -> None:
+        self.calls.append((progress, level))
+
+
+class _FeedbackScene:
+    def __init__(self, edges_by_node=None) -> None:
+        self.items: dict[int, _GlowItem] = {}
+        self.edges_by_node = edges_by_node or {}
+
+    def node_item(self, node_id: int):
+        return self.items.setdefault(node_id, _GlowItem())
+
+    def incoming_edge_items(self, node_id: int):
+        return self.edges_by_node.get(node_id, [])
+
+
+class TestEvaluationFeedback:
+    def test_timer_starts_with_no_incoming_edges_and_glows(self, offscreen_qapp):
+        from _pva.views.canvas.feedback import EvaluationFeedback
+
+        scene = _FeedbackScene()
+        fb = EvaluationFeedback(scene)
+        fb.begin_node(1)
+        assert fb._timer.isActive()
+        assert scene.items[1].glows and scene.items[1].glows[-1] > 0
+
+    def test_complete_fades_to_zero_and_stops_the_timer(self, offscreen_qapp):
+        from _pva.views.canvas.feedback import EvaluationFeedback
+
+        scene = _FeedbackScene()
+        fb = EvaluationFeedback(scene)
+        fb.begin_node(1)
+        fb.complete_node(1)
+        assert fb._timer.isActive()  # still fading
+        fade = float(FEEDBACK["flash_ms"])
+        fb._apply(fb.state.tick(fade / 2))
+        assert 0.0 < scene.items[1].glows[-1]
+        fb._apply(fb.state.tick(fade))
+        assert scene.items[1].glows[-1] == 0.0
+        assert not fb._timer.isActive()
+
+    def test_handoff_fades_the_previous_node_and_drives_edges(self, offscreen_qapp):
+        from _pva.views.canvas.feedback import EvaluationFeedback
+
+        edge = _FeedbackEdge()
+        scene = _FeedbackScene({2: [edge]})
+        fb = EvaluationFeedback(scene)
+        fb.begin_node(1)
+        fb.begin_node(2)
+        assert 1 in fb.state.fading
+        fb._apply(fb.state.tick(40.0))
+        assert edge.calls[-1][0] is not None
+        assert scene.items[1].glows[-1] < scene.items[2].glows[-1] + 1e-9
+        fb.complete_node(2)
+        assert edge.calls[-1][0] is None  # dot cleared on completion
+
+    def test_fail_drops_glow_and_marks_error(self, offscreen_qapp):
+        from _pva.views.canvas.feedback import EvaluationFeedback
+
+        scene = _FeedbackScene()
+        fb = EvaluationFeedback(scene)
+        fb.begin_node(1)
+        fb.fail_node(1)
+        assert scene.items[1].glows[-1] == 0.0
+        assert scene.items[1].error is True
+        assert not fb._timer.isActive()
+        fb.node_dirtied(1)
+        assert scene.items[1].error is False
+
+    def test_rebuilt_scene_items_are_guarded(self, offscreen_qapp, monkeypatch):
+        import _pva.views.canvas.feedback as mod
+        from _pva.views.canvas.feedback import EvaluationFeedback
+
+        edge = _FeedbackEdge()
+        scene = _FeedbackScene({1: [edge]})
+        fb = EvaluationFeedback(scene)
+        fb.begin_node(1)
+        glows_before = len(scene.items[1].glows)
+        edge_calls_before = len(edge.calls)
+        monkeypatch.setattr(mod.shiboken6, "isValid", lambda obj: False)
+        fb._apply(fb.state.tick(40.0))  # must not touch the dead items
+        fb.complete_node(1)
+        fb.fail_node(1)
+        assert len(scene.items[1].glows) == glows_before
+        assert len(edge.calls) == edge_calls_before
+        assert scene.items[1].error is False
+
+
+@pytest.mark.gui
+class TestNodeItemGlow:
+    @staticmethod
+    def _item():
+        return TestNodeItemPayload._make_node_item()
+
+    def test_set_glow_clamps_and_repaints_only_on_change(self, qapp):
+        item = self._item()
+        updates: list[int] = []
+        item.update = lambda *args: updates.append(1)
+        item.set_glow(0.5)
+        assert item._glow == 0.5
+        item.set_glow(0.5)
+        assert len(updates) == 1  # an unchanged level does not repaint
+        item.set_glow(7.0)
+        assert item._glow == 1.0
+        item.set_glow(-1.0)
+        assert item._glow == 0.0
+        assert len(updates) == 3
+
+    def test_bounding_rect_margin_covers_the_glow(self, qapp, restore_style):
+        FEEDBACK["glow_radius"] = 40.0
+        item = self._item()
+        assert item.boundingRect().left() <= -40.0
+        # the hit shape stays the card, never the halo
+        assert item.shape().boundingRect().left() > -40.0
+
+    def test_no_flash_api_remains(self, qapp):
+        item = self._item()
+        assert not hasattr(item, "set_flash")
+
+
+# ---------------------------------------------------------------------------
+# Cut Connections and angled-link routes (scene interactions)
+# ---------------------------------------------------------------------------
+
+
+class _RouteRig:
+    """One source wired to three sinks (and optionally a collapsed
+    group's internal edge), in an angled-style :class:`GraphScene`."""
+
+    def __init__(self, with_group: bool = False) -> None:
+        from _pva.base import Graph
+        from _pva.base.nodes.abc import FunctionNode, Kind, PrimitiveNode
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.scene import GraphScene
+
+        kind = Kind("primitive", "number")
+
+        class _Source(PrimitiveNode):
+            def output_kind(self) -> Kind:
+                return kind
+
+            def evaluate(self, inputs: dict[str, object]) -> object:
+                return None
+
+        class _Sink(FunctionNode):
+            def declare_ports(self):
+                return (Port("x", (kind,)),)
+
+            def output_kind(self) -> Kind | None:
+                return None
+
+            def evaluate(self, inputs: dict[str, object]) -> object:
+                return None
+
+        self.gmodel = GraphModel(Graph())
+        self.gmodel.subscribe()
+        self.src = self.gmodel.add_node(_Source())
+        self.sinks = [self.gmodel.add_node(_Sink()) for _ in range(3)]
+        self.gmodel.node_model(self.src).set_position(0.0, 300.0)
+        for i, sink in enumerate(self.sinks):
+            self.gmodel.node_model(sink).set_position(500.0, i * 250.0)
+            self.gmodel.connect(self.src, sink, "x")
+        self.hidden_key = None
+        if with_group:
+            a = self.gmodel.add_node(_Source())
+            b = self.gmodel.add_node(_Sink())
+            self.gmodel.node_model(a).set_position(0.0, 900.0)
+            self.gmodel.node_model(b).set_position(500.0, 900.0)
+            edge = self.gmodel.connect(a, b, "x")
+            self.hidden_key = (edge.src, edge.dst, edge.port, edge.component, edge.src_port)
+            self.gmodel.add_group("G", [a, b], collapsed=True)
+        self.scene = GraphScene(self.gmodel)
+        self.scene.set_edge_style("angled")
+
+    def items_by_dst(self):
+        return {
+            item.edge.dst: item
+            for item in self.scene._edge_items.values()
+            if item.edge.dst in self.sinks
+        }
+
+    @staticmethod
+    def event(kind, pos, button, modifiers=None):
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtWidgets import QGraphicsSceneMouseEvent
+
+        names = {
+            "press": QEvent.Type.GraphicsSceneMousePress,
+            "move": QEvent.Type.GraphicsSceneMouseMove,
+            "release": QEvent.Type.GraphicsSceneMouseRelease,
+            "double": QEvent.Type.GraphicsSceneMouseDoubleClick,
+        }
+        ev = QGraphicsSceneMouseEvent(names[kind])
+        ev.setScenePos(QPointF(*pos))
+        ev.setButton(button)
+        ev.setButtons(button if kind != "release" else Qt.MouseButton.NoButton)
+        ev.setModifiers(modifiers or Qt.KeyboardModifier.NoModifier)
+        return ev
+
+    def cut_line_across_first_two(self):
+        by_dst = self.items_by_dst()
+        ends = [by_dst[sink].cut_polyline[-1] for sink in self.sinks]
+        x = ends[0][0] - 12.0
+        return (x, ends[0][1] - 15.0), (x, ends[1][1] + 15.0)
+
+    def alt_right_drag(self, start, end, release=True):
+        from PySide6.QtCore import Qt
+
+        alt = Qt.KeyboardModifier.AltModifier
+        right = Qt.MouseButton.RightButton
+        self.scene.mousePressEvent(self.event("press", start, right, alt))
+        self.scene.mouseMoveEvent(self.event("move", end, right, alt))
+        if release:
+            self.scene.mouseReleaseEvent(self.event("release", end, right, alt))
+
+    def jog_midpoint(self, item):
+        """Scene position at the middle of an edge's vertical jog."""
+        from PySide6.QtCore import QPointF
+
+        from _pva.views.canvas.card_layout import interior_segments
+
+        route = item.geometry
+        index = next(i for i, o in interior_segments(route) if o == "v")
+        (x0, y0), (x1, y1) = route.points[index], route.points[index + 1]
+        return index, QPointF(x0, (y0 + y1) / 2.0)
+
+
+def _cut_items(scene):
+    from _pva.views.canvas.edge_item import CutLineItem
+
+    return [i for i in scene.items() if isinstance(i, CutLineItem)]
+
+
+class TestCutConnections:
+    def test_alt_right_drag_cuts_exactly_the_crossed_edges(self, offscreen_qapp) -> None:
+        rig = _RouteRig()
+        seen: list[tuple] = []
+        rig.scene.cutRequested.connect(seen.append)
+        start, end = rig.cut_line_across_first_two()
+        rig.alt_right_drag(start, end)
+        by_dst = rig.items_by_dst()
+        expected = {by_dst[rig.sinks[0]].key, by_dst[rig.sinks[1]].key}
+        assert len(seen) == 1
+        assert set(seen[0]) == expected
+        assert _cut_items(rig.scene) == []
+        assert not any(i._cut_preview for i in by_dst.values())
+
+    def test_preview_tints_crossed_edges_during_the_drag(self, offscreen_qapp) -> None:
+        rig = _RouteRig()
+        start, end = rig.cut_line_across_first_two()
+        rig.alt_right_drag(start, end, release=False)
+        by_dst = rig.items_by_dst()
+        assert by_dst[rig.sinks[0]]._cut_preview and by_dst[rig.sinks[1]]._cut_preview
+        assert not by_dst[rig.sinks[2]]._cut_preview
+        assert len(_cut_items(rig.scene)) == 1
+
+    def test_escape_cancels_and_clears_previews(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QKeyEvent
+
+        rig = _RouteRig()
+        seen: list[tuple] = []
+        rig.scene.cutRequested.connect(seen.append)
+        start, end = rig.cut_line_across_first_two()
+        rig.alt_right_drag(start, end, release=False)
+        esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        rig.scene.keyPressEvent(esc)
+        assert _cut_items(rig.scene) == []
+        assert not any(i._cut_preview for i in rig.items_by_dst().values())
+        rig.scene.mouseReleaseEvent(
+            rig.event("release", end, Qt.MouseButton.RightButton, Qt.KeyboardModifier.AltModifier)
+        )
+        assert seen == []
+
+    def test_hidden_collapsed_group_edge_is_not_cut(self, offscreen_qapp) -> None:
+        rig = _RouteRig(with_group=True)
+        hidden = rig.scene._edge_items[rig.hidden_key]
+        assert not hidden.isVisible()
+        seen: list[tuple] = []
+        rig.scene.cutRequested.connect(seen.append)
+        rig.alt_right_drag((-200.0, -200.0), (1200.0, 1500.0))
+        assert len(seen) == 1
+        assert rig.hidden_key not in seen[0]
+
+    def test_plain_right_drag_does_not_cut(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import Qt
+
+        rig = _RouteRig()
+        seen: list[tuple] = []
+        rig.scene.cutRequested.connect(seen.append)
+        start, end = rig.cut_line_across_first_two()
+        right = Qt.MouseButton.RightButton
+        rig.scene.mousePressEvent(rig.event("press", start, right))
+        rig.scene.mouseMoveEvent(rig.event("move", end, right))
+        rig.scene.mouseReleaseEvent(rig.event("release", end, right))
+        assert seen == [] and _cut_items(rig.scene) == []
+
+    def test_context_menu_does_not_open_with_alt_held(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import QEvent, QPoint, Qt
+        from PySide6.QtWidgets import QGraphicsSceneContextMenuEvent
+
+        rig = _RouteRig()
+        opened: list[bool] = []
+
+        class _StubMenu:
+            def exec(self, *_args):
+                opened.append(True)
+
+        rig.scene._edge_menu = lambda _item: _StubMenu()
+        item = rig.items_by_dst()[rig.sinks[0]]
+        _index, pos = rig.jog_midpoint(item)
+
+        def context(modifiers):
+            ev = QGraphicsSceneContextMenuEvent(QEvent.Type.GraphicsSceneContextMenu)
+            ev.setScenePos(pos)
+            ev.setScreenPos(QPoint(0, 0))
+            ev.setModifiers(modifiers)
+            return ev
+
+        rig.scene.contextMenuEvent(context(Qt.KeyboardModifier.AltModifier))
+        assert opened == []
+        rig.scene.contextMenuEvent(context(Qt.KeyboardModifier.NoModifier))
+        assert opened == [True]
+
+
+class TestAngledRouteEditing:
+    def test_segment_drag_updates_the_route_live(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import Qt
+
+        rig = _RouteRig()
+        item = rig.items_by_dst()[rig.sinks[0]]
+        edge = item.edge
+        log: list[str] = []
+        rig.scene.routeDragStarted.connect(lambda e: log.append(("start", e)))
+        rig.scene.routeDragMoved.connect(lambda: log.append("moved"))
+        rig.scene.routeDragEnded.connect(lambda: log.append("end"))
+        index, pos = rig.jog_midpoint(item)
+        before = [tuple(p) for p in item.geometry.points]
+        left = Qt.MouseButton.LeftButton
+        rig.scene.mousePressEvent(rig.event("press", (pos.x(), pos.y()), left))
+        assert rig.scene._route_drag is not None
+        rig.scene.mouseMoveEvent(rig.event("move", (pos.x() + 40.0, pos.y() + 5.0), left))
+        route = rig.gmodel.edge_route(edge)
+        assert route is not None
+        xs = {p[0] for p in route}
+        assert before[index][0] + 40.0 in xs
+        ys = {p[1] for p in route}
+        assert {q[1] for q in before} >= ys - {before[index][1]}  # no new y level
+        rig.scene.mouseMoveEvent(rig.event("move", (pos.x() + 60.0, pos.y()), left))
+        assert before[index][0] + 60.0 in {p[0] for p in rig.gmodel.edge_route(edge)}
+        rig.scene.mouseReleaseEvent(rig.event("release", (pos.x() + 60.0, pos.y()), left))
+        assert log == [("start", edge), "moved", "end"]
+        assert rig.scene._route_drag is None
+
+    def test_press_without_move_emits_start_and_end_only(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import Qt
+
+        rig = _RouteRig()
+        item = rig.items_by_dst()[rig.sinks[0]]
+        log: list[str] = []
+        rig.scene.routeDragStarted.connect(lambda e: log.append("start"))
+        rig.scene.routeDragMoved.connect(lambda: log.append("moved"))
+        rig.scene.routeDragEnded.connect(lambda: log.append("end"))
+        _index, pos = rig.jog_midpoint(item)
+        left = Qt.MouseButton.LeftButton
+        rig.scene.mousePressEvent(rig.event("press", (pos.x(), pos.y()), left))
+        rig.scene.mouseReleaseEvent(rig.event("release", (pos.x(), pos.y()), left))
+        assert log == ["start", "end"]
+        assert rig.gmodel.edge_route(item.edge) is None
+
+    def test_escape_restores_the_route_during_a_drag(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import QEvent, Qt
+        from PySide6.QtGui import QKeyEvent
+
+        rig = _RouteRig()
+        item = rig.items_by_dst()[rig.sinks[0]]
+        _index, pos = rig.jog_midpoint(item)
+        left = Qt.MouseButton.LeftButton
+        rig.scene.mousePressEvent(rig.event("press", (pos.x(), pos.y()), left))
+        rig.scene.mouseMoveEvent(rig.event("move", (pos.x() + 40.0, pos.y()), left))
+        assert rig.gmodel.edge_route(item.edge) is not None
+        rig.scene.keyPressEvent(
+            QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        )
+        assert rig.gmodel.edge_route(item.edge) is None
+        assert rig.scene._route_drag is None
+
+    def test_double_click_adds_then_removes_a_waypoint(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import QPointF, Qt
+
+        rig = _RouteRig()
+        item = rig.items_by_dst()[rig.sinks[0]]
+        edge = item.edge
+        requests: list[tuple] = []
+
+        def apply(e, waypoints):
+            requests.append((e, waypoints))
+            rig.gmodel.set_edge_route(e, waypoints)
+
+        rig.scene.routeEditRequested.connect(apply)
+        left = Qt.MouseButton.LeftButton
+        # the last horizontal leg is a draggable segment: split it
+        route = item.geometry
+        x0, y0 = route.points[route.a2 - 1]
+        x1, _y1 = route.points[route.a2]
+        target = QPointF((x0 + x1) / 2.0, y0)
+        rig.scene.mouseDoubleClickEvent(rig.event("double", (target.x(), target.y()), left))
+        assert len(requests) == 1
+        added = rig.gmodel.edge_route(edge)
+        assert added is not None
+        assert any(abs(p[0] - target.x()) < 1e-9 and abs(p[1] - y0) < 1e-9 for p in added)
+        # now double-click the new handle
+        handle_index = next(
+            i for i, p in enumerate(item.waypoints()) if abs(p[0] - target.x()) < 1e-9
+        )
+        hx, hy = item.waypoints()[handle_index]
+        rig.scene.mouseDoubleClickEvent(rig.event("double", (hx, hy), left))
+        assert len(requests) == 2
+        removed = rig.gmodel.edge_route(edge)
+        assert removed is not None
+        assert len(removed) == len(added) - 1
+        assert all(abs(p[0] - target.x()) > 1e-9 for p in removed)
+
+    def test_reset_path_entry_is_enabled_only_with_a_route(self, offscreen_qapp) -> None:
+        rig = _RouteRig()
+        item = rig.items_by_dst()[rig.sinks[0]]
+
+        def reset_enabled() -> bool:
+            menu = rig.scene._edge_menu(item)
+            labels = [a.text() for a in menu.actions()]
+            assert labels == ["Disconnect", "Reset path"]
+            return menu.actions()[1].isEnabled()
+
+        assert not reset_enabled()
+        rig.gmodel.set_edge_route(item.edge, [(250.0, 10.0)])
+        assert reset_enabled()
+
+    def test_curved_style_ignores_routes_and_paints_no_handles(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import Qt
+
+        rig = _RouteRig()
+        item = rig.items_by_dst()[rig.sinks[0]]
+        rig.gmodel.set_edge_route(item.edge, [(250.0, -100.0), (260.0, -100.0)])
+        angled_path = item.path()
+        rig.scene.set_edge_style("curved")
+        assert item.geometry is None
+        assert item.waypoints() == ()
+        item._hovered = True
+        assert not item._handles_visible()
+        assert item.path() != angled_path
+        curved_with_route = item.path()
+        rig.gmodel.set_edge_route(item.edge, None)
+        item.update_path()
+        assert item.path() == curved_with_route
+        # no segment drag starts on a curved edge
+        left = Qt.MouseButton.LeftButton
+        mid = item.path().pointAtPercent(0.5)
+        rig.scene.mousePressEvent(rig.event("press", (mid.x(), mid.y()), left))
+        assert rig.scene._route_drag is None
+
+    def test_route_survives_a_node_move_and_style_round_trip(self, offscreen_qapp) -> None:
+        rig = _RouteRig()
+        item = rig.items_by_dst()[rig.sinks[0]]
+        rig.gmodel.set_edge_route(item.edge, [(250.0, -100.0), (260.0, -100.0)])
+        assert (250.0, -100.0) in item.geometry.points
+        rig.scene.set_edge_style("curved")
+        rig.scene.set_edge_style("angled")
+        assert (250.0, -100.0) in item.geometry.points
+        rig.gmodel.node_model(rig.sinks[0]).set_position(520.0, 10.0)
+        assert (250.0, -100.0) in item.geometry.points
+        assert rig.gmodel.edge_route(item.edge) == ((250.0, -100.0), (260.0, -100.0))
+
+
+class TestGridSnapping:
+    """Snap nodes / links to the dot grid (``APP['snap_nodes']`` and
+    ``APP['snap_links']``, only while ``APP['show_grid']``)."""
+
+    @staticmethod
+    def _on(restore_style, *, nodes=False, links=False, grid=True) -> None:
+        style.APP["show_grid"] = grid
+        style.APP["snap_nodes"] = nodes
+        style.APP["snap_links"] = links
+
+    def test_node_drag_lands_on_grid_multiples(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        rig = _RouteRig()
+        item = rig.scene.node_item(rig.sinks[0])
+        self._on(restore_style, nodes=True)
+        item.setPos(517.0, 130.0)
+        assert (item.x(), item.y()) == (528.0, 120.0)
+        assert rig.gmodel.node_model(rig.sinks[0]).position == (528.0, 120.0)
+
+    def test_building_the_scene_never_rewrites_model_positions(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        from _pva.views.canvas.scene import GraphScene
+
+        self._on(restore_style, nodes=True, links=True)
+        rig = _RouteRig(with_group=True)
+        nodes = [n.id for n in rig.gmodel.base.nodes()]
+        positions = {}
+        for i, nid in enumerate(nodes):
+            positions[nid] = (5.0 + 7.0 * i, 907.0 + 3.0 * i)
+            rig.gmodel.node_model(nid).set_position(*positions[nid])
+        scene = GraphScene(rig.gmodel)
+        for nid, pos in positions.items():
+            assert rig.gmodel.node_model(nid).position == pos
+        assert scene.node_item(nodes[0]).pos().toTuple() == positions[nodes[0]]
+
+    def test_building_a_plotter_item_never_snaps(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        from _pva.base import Graph
+        from _pva.base.nodes.plotter import PlotterNode
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.scene import GraphScene
+
+        self._on(restore_style, nodes=True)
+        gmodel = GraphModel(Graph())
+        gmodel.subscribe()
+        pid = gmodel.add_node(PlotterNode())
+        gmodel.node_model(pid).set_position(5.0, 907.0)
+        GraphScene(gmodel)
+        assert gmodel.node_model(pid).position == (5.0, 907.0)
+
+    def test_node_drag_unchanged_with_snap_off_or_grid_hidden(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        rig = _RouteRig()
+        item = rig.scene.node_item(rig.sinks[0])
+        self._on(restore_style, nodes=False)
+        item.setPos(517.0, 130.0)
+        assert (item.x(), item.y()) == (517.0, 130.0)
+        self._on(restore_style, nodes=True, grid=False)
+        item.setPos(518.0, 131.0)
+        assert (item.x(), item.y()) == (518.0, 131.0)
+
+    def test_model_driven_moves_are_never_snapped(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        rig = _RouteRig()
+        self._on(restore_style, nodes=True)
+        rig.gmodel.node_model(rig.sinks[0]).set_position(517.0, 130.0)
+        item = rig.scene.node_item(rig.sinks[0])
+        assert (item.x(), item.y()) == (517.0, 130.0)
+
+    def test_collapsed_group_card_drag_snaps(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        rig = _RouteRig(with_group=True)
+        gid = rig.gmodel.base.group_of(rig.hidden_key[0]).id
+        card = rig.scene.group_card(gid)
+        members = [m.node_id for m in card.members]
+        before = {m: rig.gmodel.node_model(m).position for m in members}
+        self._on(restore_style, nodes=True)
+        card.setPos(card.x() + 13.0, card.y() + 7.0)
+        assert card.x() % 24.0 == 0.0 and card.y() % 24.0 == 0.0
+        dx = card.x() - (min(p[0] for p in before.values()))
+        dy = card.y() - (min(p[1] for p in before.values()))
+        for m, (x, y) in before.items():
+            assert rig.gmodel.node_model(m).position == (x + dx, y + dy)
+
+    def test_expanded_group_title_drag_uses_the_accumulated_delta(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        rig = _RouteRig()
+        gid = rig.gmodel.add_group("G", [rig.sinks[0], rig.sinks[1]])
+        a, b = rig.sinks[0], rig.sinks[1]
+        start = {m: rig.gmodel.node_model(m).position for m in (a, b)}
+        self._on(restore_style, nodes=True)
+        rig.scene._on_group_band_pressed(gid)
+        for _ in range(4):  # 4 * 7 = 28 accumulated
+            rig.scene._drag_group(gid, 7.0, 7.0)
+        rig.scene._end_drag()
+        for m, (x, y) in start.items():
+            px, py = rig.gmodel.node_model(m).position
+            assert px == round((x + 28.0) / 24.0) * 24.0
+            assert py == round((y + 28.0) / 24.0) * 24.0
+
+    def test_group_title_drag_is_incremental_without_snap(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        rig = _RouteRig()
+        gid = rig.gmodel.add_group("G", [rig.sinks[0]])
+        x, y = rig.gmodel.node_model(rig.sinks[0]).position
+        self._on(restore_style, nodes=False)
+        rig.scene._on_group_band_pressed(gid)
+        for _ in range(3):
+            rig.scene._drag_group(gid, 7.0, -2.0)
+        assert rig.gmodel.node_model(rig.sinks[0]).position == (x + 21.0, y - 6.0)
+
+    def test_nudge_step_follows_snapping(self, offscreen_qapp, restore_style) -> None:
+        from _pva.base import Graph
+        from _pva.models.graph import GraphModel
+        from _pva.views import keymap
+        from _pva.views.canvas.scene import GraphScene, GraphView
+
+        scene = GraphScene(GraphModel(Graph()))
+        view = GraphView(scene)
+
+        def _shortcut_for(command: str):
+            texts = {s.toString() for s in keymap.key_sequences(command)}
+            return next(s for s in view._view_shortcuts if s.key().toString() in texts)
+
+        seen: list[tuple[float, float]] = []
+        scene.nudgeRequested.connect(lambda dx, dy: seen.append((dx, dy)))
+        self._on(restore_style, nodes=True)
+        _shortcut_for("graph.nudge_right").activated.emit()
+        _shortcut_for("graph.nudge_up_far").activated.emit()
+        self._on(restore_style, nodes=False)
+        _shortcut_for("graph.nudge_right").activated.emit()
+        _shortcut_for("graph.nudge_up_far").activated.emit()
+        assert seen == [(24.0, 0.0), (0.0, -120.0), (1.0, 0.0), (0.0, -10.0)]
+
+    def test_drop_point_snaps_only_when_active(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        from PySide6.QtCore import QPointF
+
+        rig = _RouteRig()
+        self._on(restore_style, nodes=False)
+        assert rig.scene.drop_point(QPointF(13.0, 37.0)) == QPointF(13.0, 37.0)
+        self._on(restore_style, nodes=True)
+        assert rig.scene.drop_point(QPointF(13.0, 37.0)) == QPointF(24.0, 48.0)
+
+    def test_route_segment_drag_snaps_to_a_grid_line(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        from PySide6.QtCore import Qt
+
+        rig = _RouteRig()
+        item = rig.items_by_dst()[rig.sinks[0]]
+        index, pos = rig.jog_midpoint(item)
+        x0 = item.geometry.points[index][0]
+        self._on(restore_style, links=True)
+        left = Qt.MouseButton.LeftButton
+        rig.scene.mousePressEvent(rig.event("press", (pos.x(), pos.y()), left))
+        rig.scene.mouseMoveEvent(
+            rig.event("move", (pos.x() + 37.0, pos.y() + 3.0), left)
+        )
+        route = rig.gmodel.edge_route(item.edge)
+        expected = round((x0 + 37.0) / 24.0) * 24.0
+        assert expected in {p[0] for p in route}
+        rig.scene.mouseReleaseEvent(rig.event("release", (pos.x(), pos.y()), left))
+
+    def test_route_double_click_snaps_the_break_point_along_the_segment(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        from PySide6.QtCore import Qt
+
+        rig = _RouteRig()
+        item = rig.items_by_dst()[rig.sinks[0]]
+        route = item.geometry
+        x0, y0 = route.points[route.a2 - 1]
+        x1, _y1 = route.points[route.a2]
+        requests: list[tuple] = []
+        rig.scene.routeEditRequested.connect(lambda e, w: requests.append(w))
+        self._on(restore_style, links=True)
+        mid = (x0 + x1) / 2.0 + 5.0
+        rig.scene.mouseDoubleClickEvent(
+            rig.event("double", (mid, y0), Qt.MouseButton.LeftButton)
+        )
+        assert len(requests) == 1
+        snapped_x = round(mid / 24.0) * 24.0
+        assert any(abs(p[0] - snapped_x) < 1e-9 and abs(p[1] - y0) < 1e-9 for p in requests[0])

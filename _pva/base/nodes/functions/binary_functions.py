@@ -27,7 +27,9 @@ Units: the target is the reference — add/subtract (and the other
 convert-operand ops) convert the operand to the target's unit;
 multiply / divide / power derive the output unit; a ``primitive(number)``
 operand broadcasts as a scalar.  Alignment and singular-axis broadcasting
-follow ``base/align`` exactly, at a relative tolerance every Binary
+follow ``base/align`` exactly, at a relative tolerance (floored at that
+fraction of one grid spacing, so a remeshed axis starting a round-off
+away from zero still aligns with the main mesh) every Binary
 Function node carries as its own ``rtol`` param -- blank (the default)
 reads the ``align.rtol`` live policy, a set value overrides it for that
 node alone (SCHEMA: two independently-remeshed quantities, e.g. current
@@ -419,8 +421,15 @@ class BinaryFunctionNode(FunctionNode):
 
     def declare_ports(self) -> Iterable[Port]:
         return (
-            Port("a", BINARY_PORT_KINDS, doc="First operand"),
-            Port("b", BINARY_PORT_KINDS, doc="Second operand"),
+            Port(
+                "a", BINARY_PORT_KINDS, doc="First operand", resolves_component=True
+            ),
+            Port(
+                "b",
+                BINARY_PORT_KINDS,
+                doc="Second operand",
+                resolves_component=True,
+            ),
         )
 
     def declare_params(self) -> ParameterSet:
@@ -559,12 +568,15 @@ class _OptionalOperandBinary(BinaryFunctionNode):
 
     def declare_ports(self) -> Iterable[Port]:
         return (
-            Port("a", BINARY_PORT_KINDS, doc="First operand"),
+            Port(
+                "a", BINARY_PORT_KINDS, doc="First operand", resolves_component=True
+            ),
             Port(
                 "b",
                 BINARY_PORT_KINDS,
                 optional=True,
                 doc=f"Second operand; overrides the {self._PARAM} field when connected",
+                resolves_component=True,
             ),
         )
 

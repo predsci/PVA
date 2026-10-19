@@ -19,7 +19,7 @@ from _pva.base.layout import (
 
 class TestDefaultPath:
     def test_default_path_is_under_pva_home(self, pva_home: Path) -> None:
-        assert layout_path() == pva_home / LAYOUT_FILENAME
+        assert layout_path() == pva_home / "user-settings" / LAYOUT_FILENAME
 
 
 class TestLoadLayout:

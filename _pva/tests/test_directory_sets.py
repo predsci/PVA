@@ -1,8 +1,8 @@
 """Tests for the directory-set reader surface end to end:
-``base/nodes/readers.py``'s directory group, ``ReadNode``'s
-``time_index``/``time``/``time_interp``, ``TracerNode``'s
-``time_mode``/``time_index``/``time``, the DateTime controller, and
-Rule 3's generator-port occupancy exception.
+``base/nodes/readers.py``'s directory group (including the reader's
+``time_mode``/``time_index``/``time`` step rows), Read and Tracer
+consuming the sequence the reader selected, the DateTime controller,
+and Rule 3's generator-port occupancy exception.
 
 Everything here runs against a *synthetic* MAS directory
 (:func:`~_pva.tests.conftest.synthetic_mas_dir`, three ``br`` sequences
@@ -15,8 +15,8 @@ copied fixture of a few of its lines).
 Every reader offers a directory source:
 :data:`synthetic_table_dir` / :data:`synthetic_geometry_dir` are the
 Table/Geometry counterparts of :func:`~_pva.tests.conftest.
-synthetic_mas_dir` -- a stack fileset (one whole file read per step,
-nearest-only time interpolation) rather than a grid one.
+synthetic_mas_dir` -- a stack fileset (one whole file read per step)
+rather than a grid one.
 """
 
 from __future__ import annotations
@@ -121,7 +121,7 @@ def _geometry_directory_reader(directory) -> GeometryFileNode:
 class TestReaderDirectorySurface:
     def test_visibility_per_scale(self, synthetic_mas_dir):
         node = _directory_reader(synthetic_mas_dir)
-        base = {"directory", "pattern", "quantities", "first_sequence", "t0", "sequence_scale"}
+        base = {"directory", "pattern", "quantities", "t0", "sequence_scale"}
 
         node.params.set("sequence_scale", "linear")
         assert set(node.visible_params()) >= base | {"dt"}
@@ -151,7 +151,6 @@ class TestReaderDirectorySurface:
             ("directory", str(synthetic_mas_dir)),
             ("pattern", "{var}{seq:06d}.h5"),
             ("quantities", [{"name": "br"}]),
-            ("first_sequence", 1),
             ("t0", "2024-01-01T00:00:00"),
             ("sequence_scale", "geometric"),
             ("dt", 2.0),
@@ -164,6 +163,37 @@ class TestReaderDirectorySurface:
             node._identity_dirty = False  # reset the baseline `source` edit's flag
             node.params.set(name, value)
             assert node.identity_dirty, f"{name} did not mark identity dirty"
+
+    def test_step_params_are_not_identity_defining(self, synthetic_mas_dir):
+        for name, value in (
+            ("time_mode", "value"),
+            ("time_index", 2),
+            ("time", "2024-01-01T00:00:00"),
+        ):
+            node = _directory_reader(synthetic_mas_dir)
+            node._identity_dirty = False
+            node.params.set(name, value)
+            assert not node.identity_dirty, f"{name} marked identity dirty"
+
+    def test_time_mode_displays_by_sequence_and_by_time(self):
+        node = MASFileNode()
+        assert node.params["time_mode"].choice_labels == {
+            "index": "By Sequence",
+            "value": "By Time",
+        }
+        assert node.params["time_mode"].label == "Time Mode"
+
+    def test_step_rows_follow_time_mode(self, synthetic_mas_dir):
+        node = _directory_reader(synthetic_mas_dir)
+        names = node.visible_params()
+        assert "time_index" in names and "time" not in names
+        node.params.set("time_mode", "value")
+        names = node.visible_params()
+        assert "time" in names and "time_index" not in names
+
+    def test_catalog_is_exactly_the_two_step_ports(self):
+        node = MASFileNode()
+        assert set(node.port_catalog()) == {"time_index", "time"}
 
     def test_mas_dt_unit_choices_fnormt_first(self):
         node = MASFileNode()
@@ -185,65 +215,158 @@ class TestReadNodeDirectorySet:
         assert "target" not in node.params
         assert "component" not in node.params
 
-    def test_bounds_and_derived_on_refresh(self, synthetic_mas_dir):
+    @staticmethod
+    def _wired(reader, *, refresh=True, **read_params):
         graph = Graph()
-        reader = _directory_reader(synthetic_mas_dir)
-        read = ReadNode()
-        graph.add_node(reader)
-        graph.add_node(read)
-        graph.connect(reader.id, read.id, "reader")
-        # `refresh_domains` runs inside `evaluate()`'s own pass (stale
-        # domains -- `try_refresh_domains` only peeks an *already
-        # built* engine, which a never-evaluated reader has none of).
-        graph.evaluate([read.id])
-        assert read.params["time_index"].minimum == 0
-        assert read.params["time_index"].maximum == 2
-        assert read.params["time_index"].derived == 0
-        first_iso = read.params["time"].minimum
-        last_iso = read.params["time"].maximum
-        assert read.params["time"].derived == first_iso
-        assert mjd_from_iso(first_iso) < mjd_from_iso(last_iso)
-
-    def test_all_method_uses_time_index(self, synthetic_mas_dir):
-        graph = Graph()
-        reader = _directory_reader(synthetic_mas_dir)
         read = ReadNode()
         read.params.set("method", "all")
+        for key, value in read_params.items():
+            read.params.set(key, value)
         graph.add_node(reader)
         graph.add_node(read)
         graph.connect(reader.id, read.id, "reader")
-        graph.evaluate([read.id])  # warm up: builds the engine, refreshes domains
-        read.params.set("time_index", 2)  # third sequence, scale=3.0
-        result = graph.evaluate([read.id])
-        assert read.id not in result.failed
-        payload = result.root_payloads[read.id]
-        assert payload.values["br"].value[0, 0, 0] == pytest.approx(3.0)
+        if refresh:
+            graph.mark_dirty(reader.id)  # the controller's edit hook: domains stale
+        return graph, read
 
-    def test_value_method_nearest(self, synthetic_mas_dir):
-        graph = Graph()
+    def test_read_declares_no_time_rows(self):
+        node = ReadNode()
+        for name in ("time_index", "time", "time_interp"):
+            assert name not in node.params
+        assert not hasattr(node, "last_time_step")
+
+    def test_bounds_and_derived_on_refresh(self, synthetic_mas_dir):
         reader = _directory_reader(synthetic_mas_dir)
-        read = ReadNode()
-        read.params.set("method", "value")
-        read.params.set("time_interp", "nearest")
-        graph.add_node(reader)
-        graph.add_node(read)
-        graph.connect(reader.id, read.id, "reader")
+        graph, read = self._wired(reader)
+        # `refresh_domains` runs inside `evaluate()`'s own pass.
+        graph.evaluate([read.id])
+        assert reader.params["time_index"].minimum == 1
+        assert reader.params["time_index"].maximum == 3
+        assert reader.params["time_index"].derived == 1
+        first_iso = reader.params["time"].minimum
+        last_iso = reader.params["time"].maximum
+        assert reader.params["time"].derived == first_iso
+        assert mjd_from_iso(first_iso) < mjd_from_iso(last_iso)
+
+    def test_reader_time_index_selects_the_file(self, synthetic_mas_dir):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = self._wired(reader)
         graph.evaluate([read.id])  # warm up: builds the engine, refreshes domains
-        # The last sequence's own timestamp -> exact hit, nearest == it.
-        read.params.set("time", read.params["time"].maximum)
+        reader.params.set("time_index", 3)  # sequence 3, scale=3.0
         result = graph.evaluate([read.id])
         assert read.id not in result.failed
         payload = result.root_payloads[read.id]
         assert payload.values["br"].value[0, 0, 0] == pytest.approx(3.0)
 
     @staticmethod
+    def _gapped_read(synthetic_mas_dir):
+        """A reader + Read over sequences 1, 2 and 6 (sequence 3's file
+        moved to 6): a gap for ``time_index`` to snap across."""
+        (synthetic_mas_dir / "br000003.h5").rename(synthetic_mas_dir / "br000006.h5")
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = TestReadNodeDirectorySet._wired(reader)
+        graph.evaluate([read.id])  # warm up: builds the engine, refreshes domains
+        return graph, reader, read
+
+    def test_time_index_gap_snaps_to_nearest_and_ties_lower(self, synthetic_mas_dir):
+        graph, reader, read = self._gapped_read(synthetic_mas_dir)
+        assert reader.params["time_index"].maximum == 6
+        for index, scale, seq in ((3, 2.0, 2), (4, 2.0, 2), (5, 3.0, 6)):
+            reader.params.set("time_index", index)
+            result = graph.evaluate([read.id])
+            assert read.id not in result.failed
+            value = result.root_payloads[read.id].values["br"].value[0, 0, 0]
+            assert value == pytest.approx(scale)
+            assert reader.last_time_step.sequence == seq
+
+    def test_time_index_outside_range_fails_naming_range(self, synthetic_mas_dir):
+        graph, reader, read = self._gapped_read(synthetic_mas_dir)
+        for index in (0, 7):
+            reader.params["time_index"].set_bounds(None, None)
+            reader.params.set("time_index", index)
+            result = graph.evaluate([read.id])
+            assert reader.id in result.failed
+            assert "1..6" in str(result.failed[reader.id])
+
+    def test_blank_time_index_reads_first_sequence(self, synthetic_mas_dir):
+        graph, reader, read = self._gapped_read(synthetic_mas_dir)
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        assert reader.params["time_index"].value is None
+        assert reader.last_time_step.sequence == 1
+        assert result.root_payloads[read.id].values["br"].value[0, 0, 0] == pytest.approx(1.0)
+
+    def test_reader_sets_last_time_step(self, synthetic_mas_dir):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = self._wired(reader)
+        reader.params.set("time_index", 2)
+        graph.evaluate([read.id])
+        note = reader.last_time_step
+        assert note.files == ("br000002.h5",)
+        assert note.sequence == 2
+        assert note.iso
+        assert note.caption().startswith("br000002.h5 \u00b7 seq 2 \u00b7 ")
+        assert not hasattr(read, "last_time_step")
+
+    def test_note_names_a_file_for_every_quantity(self, synthetic_mas_dir):
+        import numpy as np
+        import psi_io
+
+        from _pva.tests.helpers import MAS_F, MAS_P, MAS_R, MAS_T
+
+        for seq in (1, 2, 3):
+            psi_io.wrhdf_3d(
+                str(synthetic_mas_dir / f"bt{seq:06d}.h5"),
+                MAS_R,
+                MAS_T,
+                MAS_P,
+                np.ascontiguousarray(np.transpose(MAS_F)),
+            )
+        reader = _directory_reader(synthetic_mas_dir)
+        reader.params.set("quantities", [{"name": "br"}, {"name": "bt"}])
+        graph, read = self._wired(reader)
+        read.inputs["reader"].component = "br"
+        reader.params.set("time_index", 2)
+        graph.evaluate([read.id])
+        assert reader.last_time_step.files == ("br000002.h5", "bt000002.h5")
+
+    def test_value_mode_reads_the_sequence_at_the_time(self, synthetic_mas_dir):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = self._wired(reader)
+        reader.params.set("time_mode", "value")
+        graph.evaluate([read.id])  # warm up: builds the engine, refreshes domains
+        # The last sequence's own timestamp -> exact hit.
+        reader.params.set("time", reader.params["time"].maximum)
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        payload = result.root_payloads[read.id]
+        assert payload.values["br"].value[0, 0, 0] == pytest.approx(3.0)
+
+    def test_value_mode_blank_time_fails(self, synthetic_mas_dir):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = self._wired(reader, refresh=False)
+        reader.params.set("time_mode", "value")
+        # No domain refresh ran, so `time` has no derived default.
+        graph._stale_domains.discard(reader.id)
+        result = graph.evaluate([read.id])
+        assert reader.id in result.failed
+        assert "time is blank" in str(result.failed[reader.id])
+
+    def test_value_mode_blank_time_with_derived_default_reads_first(
+        self, synthetic_mas_dir
+    ):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = self._wired(reader)
+        reader.params.set("time_mode", "value")
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        assert reader.params["time"].is_blank
+        assert reader.last_time_step.sequence == 1
+
+    @staticmethod
     def _spy_reader_calls(monkeypatch) -> list[tuple[str, dict]]:
-        """Wrap ``ReaderEngine.call`` to count/record every actual read
-        -- the one point-in-time signal that distinguishes a genuine
-        blend (two reads) from the nearest short-circuit (exactly
-        one), since both can otherwise report the same *values* when
-        reading either neighbor happens to differ only per this
-        fixture's per-sequence ``scale``."""
+        """Wrap ``ReaderEngine.call`` to count/record every actual
+        read."""
         from _pva.base.engines.reader import ReaderEngine
 
         calls: list[tuple[str, dict]] = []
@@ -256,56 +379,31 @@ class TestReadNodeDirectorySet:
         monkeypatch.setattr(ReaderEngine, "call", spy_call)
         return calls
 
-    def test_value_method_linear_blends_off_knot_reads_both(
+    def test_value_mode_off_knot_reads_exactly_one_nearer_file(
         self, synthetic_mas_dir, monkeypatch
     ):
         calls = self._spy_reader_calls(monkeypatch)
-        graph = Graph()
         reader = _directory_reader(synthetic_mas_dir)
-        read = ReadNode()
-        read.params.set("method", "value")
-        read.params.set("time_interp", "linear")
-        graph.add_node(reader)
-        graph.add_node(read)
-        graph.connect(reader.id, read.id, "reader")
-        graph.evaluate([read.id])  # warm up: builds the engine, refreshes domains
-        lo = mjd_from_iso(read.params["time"].minimum)
-        hi = mjd_from_iso(read.params["time"].maximum)
-        # Strictly between seq 1 (scale=1.0) and seq 2 (scale=2.0) --
-        # *not* the midpoint knot hit: w = 0.25 -> linear 1.25.
-        read.params.set("time", iso_from_mjd(lo + 0.125 * (hi - lo)))
-        calls.clear()
-        result = graph.evaluate([read.id])
-        assert read.id not in result.failed
-        payload = result.root_payloads[read.id]
-        assert payload.values["br"].value[0, 0, 0] == pytest.approx(1.25, rel=1e-3)
-        assert len(calls) == 2  # both bracketing sequences actually read
-
-    def test_value_method_nearest_off_knot_reads_exactly_one(
-        self, synthetic_mas_dir, monkeypatch
-    ):
-        # Nearest never opens the other bracketing sequence at all,
-        # blend or not.
-        calls = self._spy_reader_calls(monkeypatch)
-        graph = Graph()
-        reader = _directory_reader(synthetic_mas_dir)
-        read = ReadNode()
-        read.params.set("method", "value")
-        read.params.set("time_interp", "nearest")
-        graph.add_node(reader)
-        graph.add_node(read)
-        graph.connect(reader.id, read.id, "reader")
+        graph, read = self._wired(reader)
+        reader.params.set("time_mode", "value")
         graph.evaluate([read.id])  # warm up
-        lo = mjd_from_iso(read.params["time"].minimum)
-        hi = mjd_from_iso(read.params["time"].maximum)
-        # Same off-knot point as the linear test above: w = 0.25 <=
-        # 0.5 -> nearest is seq 1 (scale=1.0), unblended.
-        read.params.set("time", iso_from_mjd(lo + 0.125 * (hi - lo)))
+        lo = mjd_from_iso(reader.params["time"].minimum)
+        hi = mjd_from_iso(reader.params["time"].maximum)
+        # 0.125 of the span: nearer sequence 1 (scale 1.0) than 2.
+        reader.params.set("time", iso_from_mjd(lo + 0.125 * (hi - lo)))
         calls.clear()
         result = graph.evaluate([read.id])
         assert read.id not in result.failed
         payload = result.root_payloads[read.id]
         assert payload.values["br"].value[0, 0, 0] == pytest.approx(1.0, rel=1e-3)
+        assert len(calls) == 1
+        assert reader.last_time_step.sequence == 1
+        # 0.375 of the span: nearer sequence 2 (scale 2.0).
+        reader.params.set("time", iso_from_mjd(lo + 0.375 * (hi - lo)))
+        calls.clear()
+        result = graph.evaluate([read.id])
+        payload = result.root_payloads[read.id]
+        assert payload.values["br"].value[0, 0, 0] == pytest.approx(2.0, rel=1e-3)
         assert len(calls) == 1
 
     def test_ambiguous_quantity_without_component_fails(self, tmp_path, synthetic_mas_dir):
@@ -359,7 +457,7 @@ class TestReadNodeDirectorySet:
         # never carries a component here).
         read.inputs["reader"].component = "bt"
         graph.evaluate([read.id])  # warm up: builds the engine, refreshes domains
-        read.params.set("time_index", 0)
+        reader.params.set("time_index", 1)
         result = graph.evaluate([read.id])
         assert read.id not in result.failed
         payload = result.root_payloads[read.id]
@@ -393,16 +491,19 @@ class TestTracerDirectorySet:
         assert tracer.id in result.failed
         assert "'br'" in str(result.failed[tracer.id])
 
-    def test_time_mode_visible_only_with_fileset_input(self, synthetic_mas_dir, fake_tracer):
+    def test_tracer_declares_no_time_rows(self, synthetic_mas_dir, fake_tracer):
         graph = Graph()
         reader = _directory_reader(synthetic_mas_dir)
         tracer = TracerNode()
         graph.add_node(reader)
         graph.add_node(tracer)
         assert tracer.visible_params() == ()
+        for name in ("time_mode", "time_index", "time"):
+            assert name not in tracer.params
+        assert not hasattr(tracer, "last_time_step")
         graph.connect(reader.id, tracer.id, "br")
-        graph.evaluate([tracer.id])  # warm up (fails on missing bt/bp; refresh still ran)
-        assert "time_mode" in tracer.visible_params()
+        graph.evaluate([tracer.id])  # warm up (fails on missing bt/bp)
+        assert tracer.visible_params() == ()
 
     @staticmethod
     def _write_triplet_dir(directory) -> None:
@@ -422,7 +523,7 @@ class TestTracerDirectorySet:
                     np.ascontiguousarray(np.transpose(MAS_F * scale)),
                 )
 
-    def test_time_index_swap_avoids_restart_but_source_change_does_not(
+    def test_reader_step_swap_avoids_restart_but_source_change_does_not(
         self, tmp_path, fake_tracer
     ):
         directory = tmp_path / "mas_dir"
@@ -447,13 +548,15 @@ class TestTracerDirectorySet:
         (inst,) = fake_tracer.instances
         assert inst.load_calls == []
 
-        # A same-source time-step change: no identity dirty, no
-        # subprocess restart, but the live handle receives the new
-        # paths via `load_fields`.
-        tracer.params.set("time_index", 1)
+        # A same-source step change on the reader: neither node goes
+        # identity dirty, no subprocess restart, but the live handle
+        # receives the new paths via `load_fields`.
+        reader.params.set("time_index", 2)
+        assert reader.identity_dirty is False
         assert tracer.identity_dirty is False
         result = graph.evaluate([tracer.id])
         assert tracer.id not in result.failed
+        assert reader.identity_dirty is False
         assert tracer.identity_dirty is False
         assert len(fake_tracer.instances) == 1  # no restart
         assert len(inst.load_calls) == 1
@@ -468,6 +571,65 @@ class TestTracerDirectorySet:
         result = graph.evaluate([tracer.id])
         assert tracer.id not in result.failed
         assert len(fake_tracer.instances) == 2  # restarted
+
+    def _triplet_tracer(self, tmp_path, *, refresh=True):
+        directory = tmp_path / "mas_dir"
+        self._write_triplet_dir(directory)
+        graph = Graph()
+        reader = MASFileNode()
+        reader.params.set("source", "directory")
+        reader.params.set("directory", str(directory))
+        reader.params.set("pattern", "{var}{seq:06d}.h5")
+        reader.params.set("quantities", [{"name": "br"}, {"name": "bt"}, {"name": "bp"}])
+        tracer = TracerNode()
+        graph.add_node(reader)
+        graph.add_node(tracer)
+        for port in ("br", "bt", "bp"):
+            graph.connect(reader.id, tracer.id, port, port)
+            tracer.inputs[port].component = port
+        if refresh:
+            graph.mark_dirty(reader.id)  # the controller's edit hook: domains stale
+        return graph, reader, tracer
+
+    def test_reader_step_bounds_after_tracer_evaluation(self, tmp_path, fake_tracer):
+        graph, reader, tracer = self._triplet_tracer(tmp_path)
+        result = graph.evaluate([tracer.id])
+        assert tracer.id not in result.failed
+        index = reader.params["time_index"]
+        assert (index.minimum, index.maximum, index.derived) == (1, 3, 1)
+        time = reader.params["time"]
+        assert time.derived == time.minimum
+        assert reader.params["time_index"].label == "Sequence"
+        assert reader.params["time"].label == "Time (nearest file)"
+
+    def test_reader_time_index_is_a_sequence_number(self, tmp_path, fake_tracer):
+        graph, reader, tracer = self._triplet_tracer(tmp_path)
+        graph.evaluate([tracer.id])
+        reader.params.set("time_index", 3)
+        result = graph.evaluate([tracer.id])
+        assert tracer.id not in result.failed
+        (inst,) = fake_tracer.instances
+        assert all("000003" in path for path in inst.load_calls[-1])
+
+    def test_value_mode_blank_time_fails(self, tmp_path, fake_tracer):
+        graph, reader, tracer = self._triplet_tracer(tmp_path, refresh=False)
+        reader.params.set("time_mode", "value")
+        # No domain refresh ran, so `time` has no derived default.
+        graph._stale_domains.discard(reader.id)
+        result = graph.evaluate([tracer.id])
+        assert reader.id in result.failed
+        assert "time is blank" in str(result.failed[reader.id])
+
+    def test_value_mode_time_at_a_knot_loads_that_sequence(self, tmp_path, fake_tracer):
+        graph, reader, tracer = self._triplet_tracer(tmp_path)
+        graph.evaluate([tracer.id])
+        reader.params.set("time_mode", "value")
+        reader.params.set("time", reader.params["time"].maximum)
+        result = graph.evaluate([tracer.id])
+        assert tracer.id not in result.failed
+        (inst,) = fake_tracer.instances
+        assert all("000003" in path for path in inst.load_calls[-1])
+        assert len(inst.load_calls[-1]) == 3
 
 
 # ---------------------------------------------------------------------------
@@ -537,9 +699,9 @@ class TestDateTimeNode:
 
 
 class TestDirectoryModeParamOrder:
-    """Design decision 6: ``source, directory, pattern, first_sequence,
-    t0, sequence_scale, [dt|ratio|deltas|table_path], quantities,
-    target, <remaining extras>``."""
+    """Design decision 6: ``source, directory, pattern,
+    t0, sequence_scale, [dt|ratio|deltas|table_path],
+    time_mode, time_index|time, quantities, target, <remaining extras>``."""
 
     def test_mas_directory_visible_order(self, synthetic_mas_dir):
         node = _directory_reader(synthetic_mas_dir)
@@ -547,10 +709,27 @@ class TestDirectoryModeParamOrder:
             "source",
             "directory",
             "pattern",
-            "first_sequence",
             "t0",
             "sequence_scale",
             "dt",
+            "time_mode",
+            "time_index",
+            "quantities",
+            "target",
+        )
+
+    def test_mas_directory_visible_order_by_time(self, synthetic_mas_dir):
+        node = _directory_reader(synthetic_mas_dir)
+        node.params.set("time_mode", "value")
+        assert node.visible_params() == (
+            "source",
+            "directory",
+            "pattern",
+            "t0",
+            "sequence_scale",
+            "dt",
+            "time_mode",
+            "time",
             "quantities",
             "target",
         )
@@ -564,10 +743,11 @@ class TestDirectoryModeParamOrder:
             "source",
             "directory",
             "pattern",
-            "first_sequence",
             "t0",
             "sequence_scale",
             "dt",
+            "time_mode",
+            "time_index",
             "quantities",
             "target",
             "scalar",
@@ -628,6 +808,58 @@ class TestQuantitiesRescan:
         assert node.params["quantities"].value == (
             {"name": "stale", "quantity": "", "unit": "", "mesh": ""},
         )
+
+
+class TestQuantitiesDerived:
+    def test_refresh_sets_per_entry_derived(self, synthetic_mas_dir):
+        node = _directory_reader(synthetic_mas_dir)
+        node.refresh_domains({})
+        quantities = node.params["quantities"]
+        assert quantities.derived == (
+            {"name": "br", "quantity": "br", "unit": "MAS_b", "mesh": "HMM"},
+        )
+        assert quantities.value == (
+            {"name": "br", "quantity": "", "unit": "", "mesh": ""},
+        )
+
+    def test_entry_override_reflected_in_derived(self, synthetic_mas_dir):
+        node = _directory_reader(synthetic_mas_dir)
+        node.params.set("quantities", [{"name": "br", "quantity": "vr"}])
+        node.refresh_domains({})
+        entry = node.params["quantities"].derived[0]
+        assert entry["quantity"] == "vr"
+        assert entry["unit"] == "MAS_v"
+
+    def test_refresh_failure_clears_quantities_derived(
+        self, synthetic_mas_dir, tmp_path
+    ):
+        node = _directory_reader(synthetic_mas_dir)
+        node.refresh_domains({})
+        assert node.params["quantities"].derived is not None
+        node.params.set("directory", str(tmp_path / "nowhere"))
+        node.refresh_domains({})
+        assert node.params["quantities"].derived is None
+
+    def test_shared_params_not_derived_in_directory_mode(self, synthetic_mas_dir):
+        node = _directory_reader(synthetic_mas_dir)
+        node.refresh_domains({})
+        for name in ("variable", "unit", "mesh"):
+            assert node.params[name].derived is None
+
+    def test_custom3d_raw_directory_derived_unit_dimensionless(
+        self, synthetic_mas_dir
+    ):
+        node = Custom3DFileNode()
+        node.params.set("source", "directory")
+        node.params.set("directory", str(synthetic_mas_dir))
+        node.params.set("pattern", "{var}{seq:06d}.h5")
+        node.params.set("axes", "r,t,p")
+        node.params.set("quantities", [{"name": "br"}])
+        assert node._engine_mode() == "raw"
+        node.refresh_domains({})
+        entry = node.params["quantities"].derived[0]
+        assert entry["unit"] == "dimensionless"
+        assert entry["mesh"] == ""
 
 
 class TestPerEntryEngineKwargs:
@@ -801,7 +1033,7 @@ class TestOldQuantitiesShapeRefused:
 
 # ---------------------------------------------------------------------------
 # Stack (Table/Geometry) directory sets: one whole file per step,
-# nearest-only time interpolation.
+# the reader's step rows choose the file.
 # ---------------------------------------------------------------------------
 
 
@@ -816,7 +1048,7 @@ class TestTableDirectorySet:
         graph.add_node(read)
         graph.connect(reader.id, read.id, "reader")
         graph.evaluate([read.id])  # warm up: builds the engine, refreshes domains
-        read.params.set("time_index", 2)
+        reader.params.set("time_index", 3)
         result = graph.evaluate([read.id])
         assert read.id not in result.failed
         payload = result.root_payloads[read.id]
@@ -830,37 +1062,40 @@ class TestTableDirectorySet:
         graph.add_node(reader)
         graph.add_node(read)
         graph.connect(reader.id, read.id, "reader")
+        reader.params.set("time_mode", "value")
         graph.evaluate([read.id])  # warm up
-        # The last sequence's own timestamp -> exact hit, nearest == it.
-        read.params.set("time", read.params["time"].maximum)
+        # The last sequence's own timestamp -> exact hit.
+        reader.params.set("time", reader.params["time"].maximum)
         result = graph.evaluate([read.id])
         assert read.id not in result.failed
         payload = result.root_payloads[read.id]
         assert payload.r.value == pytest.approx([3.0])
 
         # Strictly between seq 1 (r=1.0) and seq 2 (r=2.0), off knot --
-        # w = 0.25 <= 0.5 -> nearest rounds down to seq 1, unblended.
-        lo = mjd_from_iso(read.params["time"].minimum)
-        hi = mjd_from_iso(read.params["time"].maximum)
-        read.params.set("time", iso_from_mjd(lo + 0.125 * (hi - lo)))
+        # nearer seq 1.
+        lo = mjd_from_iso(reader.params["time"].minimum)
+        hi = mjd_from_iso(reader.params["time"].maximum)
+        reader.params.set("time", iso_from_mjd(lo + 0.125 * (hi - lo)))
         result = graph.evaluate([read.id])
         assert read.id not in result.failed
         payload = result.root_payloads[read.id]
         assert payload.r.value == pytest.approx([1.0])
+        assert reader.last_time_step.sequence == 1
 
-    def test_table_directory_linear_interp_refused(self, synthetic_table_dir):
+    def test_reader_sets_last_time_step_for_stack_fileset(self, synthetic_table_dir):
         graph = Graph()
         reader = _table_directory_reader(synthetic_table_dir)
         read = ReadNode()
         graph.add_node(reader)
         graph.add_node(read)
         graph.connect(reader.id, read.id, "reader")
-        graph.evaluate([read.id])  # warm up
-        read.params.set("time", read.params["time"].maximum)
-        read.params.set("time_interp", "linear")
-        result = graph.evaluate([read.id])
-        assert read.id in result.failed
-        assert "linear interpolation is not available" in str(result.failed[read.id])
+        reader.params.set("time_index", 2)
+        graph.evaluate([read.id])
+        assert reader.last_time_step.files == ("pos000002.csv",)
+        reader.params.set("time_mode", "value")
+        reader.params.set("time", reader.params["time"].maximum)
+        graph.evaluate([read.id])
+        assert reader.last_time_step.sequence == 3
 
     def test_table_directory_method_index_refused(self, synthetic_table_dir):
         graph = Graph()
@@ -880,7 +1115,7 @@ class TestTableDirectorySet:
         (component,) = summary.components
         assert component.name == "pos"
 
-    def test_read_refresh_shows_time_rows_for_stack_fileset(self, synthetic_table_dir):
+    def test_read_over_stack_fileset_shows_no_time_rows(self, synthetic_table_dir):
         graph = Graph()
         reader = _table_directory_reader(synthetic_table_dir)
         read = ReadNode()
@@ -888,13 +1123,13 @@ class TestTableDirectorySet:
         graph.add_node(read)
         graph.connect(reader.id, read.id, "reader")
         graph.evaluate([read.id])  # warm up: builds the engine, refreshes domains
-        names = read.visible_params()
-        assert "time_index" in names
-        assert "time" in names
-        assert "time_interp" in names
-        assert "r_index" not in names
-        assert "remesh" not in names
-        assert "scales" not in names
+        assert read.visible_params() == ("method",)
+
+    def test_table_reader_time_column_is_the_column_picker(self, synthetic_table_dir):
+        reader = _table_directory_reader(synthetic_table_dir)
+        assert "time_column" in reader.params
+        assert reader.params["time_column"].label == "Time Column (optional)"
+        assert reader.params["time"].label == "Time (nearest file)"
 
     def test_table_directory_narrows_column_pickers_from_first_step(
         self, synthetic_table_dir
@@ -944,9 +1179,161 @@ class TestGeometryDirectorySet:
         graph.add_node(read)
         graph.connect(reader.id, read.id, "reader")
         graph.evaluate([read.id])  # warm up
-        read.params.set("time_index", 1)
+        reader.params.set("time_index", 2)
         result = graph.evaluate([read.id])
         assert read.id not in result.failed
         payload = result.root_payloads[read.id]
-        # seq index 1 -> the second sequence file, offset 1.0.
+        # sequence 2 -> the second sequence file, offset 1.0.
         np.testing.assert_allclose(payload.r.value, [11.0, 21.0, 31.0, 41.0])
+
+    def test_geometry_directory_value_mode_picks_nearest_file(
+        self, synthetic_geometry_dir
+    ):
+        graph = Graph()
+        reader = _geometry_directory_reader(synthetic_geometry_dir)
+        read = ReadNode()
+        graph.add_node(reader)
+        graph.add_node(read)
+        graph.connect(reader.id, read.id, "reader")
+        reader.params.set("time_mode", "value")
+        graph.evaluate([read.id])  # warm up
+        lo = mjd_from_iso(reader.params["time"].minimum)
+        hi = mjd_from_iso(reader.params["time"].maximum)
+        reader.params.set("time", iso_from_mjd(lo + 0.125 * (hi - lo)))
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        np.testing.assert_allclose(
+            result.root_payloads[read.id].r.value, [10.0, 20.0, 30.0, 40.0]
+        )
+        assert reader.last_time_step.sequence == 1
+
+
+class TestUsedFiles:
+    """``used_files()`` after evaluation names the selected sequence's
+    files, absolute."""
+
+    def test_reader_is_empty_before_evaluation(self, synthetic_mas_dir):
+        assert _directory_reader(synthetic_mas_dir).used_files() == ()
+
+    def test_reader_names_the_selected_sequence_file(self, synthetic_mas_dir):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = TestReadNodeDirectorySet._wired(reader)
+        graph.evaluate([read.id])
+        reader.params.set("time_index", 3)
+        graph.evaluate([read.id])
+        assert reader.used_files() == (
+            ("br", str(synthetic_mas_dir / "br000003.h5")),
+        )
+
+    def test_read_is_empty_before_evaluation_and_names_the_file_after(
+        self, synthetic_mas_dir
+    ):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = TestReadNodeDirectorySet._wired(reader)
+        assert read.used_files() == ()
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        assert read.used_files() == (("br", str(synthetic_mas_dir / "br000001.h5")),)
+
+    def test_read_with_a_component_names_that_quantity_only(self, tmp_path):
+        TestTracerDirectorySet._write_triplet_dir(tmp_path)
+        reader = MASFileNode()
+        reader.params.set("source", "directory")
+        reader.params.set("directory", str(tmp_path))
+        reader.params.set("pattern", "{var}{seq:06d}.h5")
+        reader.params.set("quantities", [{"name": "br"}, {"name": "bt"}])
+        graph, read = TestReadNodeDirectorySet._wired(reader)
+        read.inputs["reader"].component = "bt"
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        assert read.used_files() == (("bt", str(tmp_path / "bt000001.h5")),)
+
+    def test_tracer_names_the_triplet_for_the_selected_sequence(
+        self, tmp_path, fake_tracer
+    ):
+        directory = tmp_path / "mas_dir"
+        TestTracerDirectorySet._write_triplet_dir(directory)
+        graph = Graph()
+        reader = MASFileNode()
+        reader.params.set("source", "directory")
+        reader.params.set("directory", str(directory))
+        reader.params.set("pattern", "{var}{seq:06d}.h5")
+        reader.params.set(
+            "quantities", [{"name": "br"}, {"name": "bt"}, {"name": "bp"}]
+        )
+        tracer = TracerNode()
+        graph.add_node(reader)
+        graph.add_node(tracer)
+        for port in ("br", "bt", "bp"):
+            graph.connect(reader.id, tracer.id, port, port)
+            tracer.inputs[port].component = port
+        reader.params.set("time_index", 2)
+        result = graph.evaluate([tracer.id])
+        assert tracer.id not in result.failed
+        assert tracer.used_files() == tuple(
+            (q, str(directory / f"{q}000002.h5")) for q in ("br", "bt", "bp")
+        )
+
+    def test_vector_field_names_the_member_files(self, tmp_path):
+        directory = tmp_path / "mas_dir"
+        TestTracerDirectorySet._write_triplet_dir(directory)
+        graph = Graph()
+        reader = MASFileNode()
+        reader.params.set("source", "directory")
+        reader.params.set("directory", str(directory))
+        reader.params.set("pattern", "{var}{seq:06d}.h5")
+        reader.params.set("quantities", [{"name": "br"}])
+        vf = VectorFieldNode()
+        graph.add_node(reader)
+        graph.add_node(vf)
+        for port in ("r", "t", "p"):
+            graph.connect(reader.id, vf.id, port)
+            vf.inputs[port].component = "br"
+        graph.evaluate([vf.id])
+        assert vf.used_files() == tuple(
+            (slot, str(directory / "br000001.h5")) for slot in ("r", "t", "p")
+        )
+
+    def test_table_reader_names_its_file(self, synthetic_table_dir):
+        reader = _table_directory_reader(synthetic_table_dir)
+        graph, read = TestReadNodeDirectorySet._wired(reader)
+        reader.params.set("time_index", 2)
+        graph.evaluate([read.id])
+        assert reader.used_files() == (
+            ("pos", str(synthetic_table_dir / "pos000002.csv")),
+        )
+
+    def test_trace_nodes_name_the_tracer_files(self, tmp_path, fake_tracer):
+        from _pva.base.nodes.materializers import (
+            TraceForwardNode,
+            TraceMultiDomainNode,
+        )
+
+        directory = tmp_path / "mas_dir"
+        TestTracerDirectorySet._write_triplet_dir(directory)
+        graph = Graph()
+        reader = MASFileNode()
+        reader.params.set("source", "directory")
+        reader.params.set("directory", str(directory))
+        reader.params.set("pattern", "{var}{seq:06d}.h5")
+        reader.params.set(
+            "quantities", [{"name": "br"}, {"name": "bt"}, {"name": "bp"}]
+        )
+        tracer = TracerNode()
+        trace = TraceForwardNode()
+        multi = TraceMultiDomainNode()
+        for node in (reader, tracer, trace, multi):
+            graph.add_node(node)
+        for port in ("br", "bt", "bp"):
+            graph.connect(reader.id, tracer.id, port, port)
+            tracer.inputs[port].component = port
+        graph.connect(tracer.id, trace.id, "tracer")
+        graph.connect(tracer.id, multi.id, "cor")
+        graph.connect(tracer.id, multi.id, "hel")
+        assert trace.used_files() == ()
+        graph.evaluate([trace.id, multi.id])  # outcome irrelevant: files are read first
+        expected = tuple((q, str(directory / f"{q}000001.h5")) for q in ("br", "bt", "bp"))
+        assert trace.used_files() == expected
+        assert multi.used_files() == tuple(
+            (f"{dom} {q}", path) for dom in ("cor", "hel") for q, path in expected
+        )

@@ -38,7 +38,7 @@ reach into a sibling layer's storage, done nowhere else.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -83,6 +83,9 @@ class ParamRow:
         choices-ordered list, RANGE as a ``(lo, hi)`` tuple).
     choices : tuple or None
         Legal values for CHOICE / MULTICHOICE.
+    choice_labels : tuple of (value, text) pairs or None
+        CHOICE display text per choice (from :attr:`~_pva.base.params.
+        Parameter.choice_labels`); ``None`` when unset.
     minimum, maximum, step : int or float or None
         Editor constraints for numeric kinds.
     label : str
@@ -119,7 +122,8 @@ class ParamRow:
     derived : object or None
         The presentation-only derived default (SCHEMA, derived
         defaults), kind-shaped like ``value``; None when no default has
-        been derived.
+        been derived.  For a QUANTITIES row it is a tuple of per-card
+        dicts (``name`` plus the card's fields) parallel to ``value``.
     is_auto : bool
         True while ``value`` is blank and ``derived`` is not None —
         the editor shows ``derived`` with an "auto" caption.
@@ -136,16 +140,29 @@ class ParamRow:
     component_units : tuple of str or None
         VECTOR only: one display-unit suffix per component, when
         declared (entries may themselves be None).
+    framed : bool
+        VECTOR only: True for a position row whose display frame is
+        switchable (:attr:`~_pva.base.params.Parameter.framed`).
+    frame : str
+        The display frame of a framed row (``"rtp"`` / ``"xyz"`` /
+        ``"latlon"``); ``"rtp"`` otherwise.
+    display_units : tuple of str or None, or None
+        A framed row's per-component display-unit overrides (``None``
+        entries keep the frame default), or ``None`` when there are none.
     fields : tuple of FieldSpec or None
         QUANTITIES only: the per-entry card field templates (from
         :attr:`~_pva.base.params.Parameter.fields`); ``None`` for every
         other kind.
+    editor : str or None
+        The specialized editor the form offers beside the generic one
+        (:attr:`~_pva.base.params.Parameter.editor`).
     """
 
     name: str
     kind: str
     value: Any
     choices: tuple[Any, ...] | None
+    choice_labels: tuple[tuple[Any, str], ...] | None
     minimum: int | float | None
     maximum: int | float | None
     step: int | float | None
@@ -164,7 +181,11 @@ class ParamRow:
     length: int | None
     component_labels: tuple[str, ...] | None
     component_units: tuple[str | None, ...] | None
+    framed: bool
+    frame: str
+    display_units: tuple[str | None, ...] | None
     fields: tuple[FieldSpec, ...] | None
+    editor: str | None = None
 
 
 class ParameterSetModel(BaseModel):
@@ -184,6 +205,10 @@ class ParameterSetModel(BaseModel):
         bound method (or an equivalent zero-arg callable); ``None``
         (default, a base object with no owning node) means no ⊕/⊖
         affordance -- :meth:`port_groups` then returns ``()``.
+    quiet_port_groups : callable, optional
+        The owning node's
+        :meth:`~_pva.base.nodes.abc.Node.quiet_port_groups` bound
+        method; ``None`` (default) means no "Optional ports" cards.
     parent : QObject, optional
         The usual Qt ownership parent.
     """
@@ -204,13 +229,16 @@ class ParameterSetModel(BaseModel):
         visible_params: Callable[[], tuple[str, ...] | None] | None = None,
         port_groups: Callable[[], tuple[PortGroup, ...]] | None = None,
         parent: QObject | None = None,
+        *,
+        quiet_port_groups: Callable[[], tuple[PortGroup, ...]] | None = None,
     ) -> None:
         super().__init__(params, parent)
         self._visible_params_hook = visible_params
         self._port_groups_hook = port_groups
+        self._quiet_groups_hook = quiet_port_groups
         self._last_visible = self._visible_set()
         self._last_enabled = self._enabled_set()
-        self._last_groups = self.port_groups()
+        self._last_groups = (self.port_groups(), self.quiet_port_groups())
         #: The last row descriptor emitted for each parameter --
         #: :meth:`_emit_changed_rows`'s per-row change detector.
         self._last_rows: dict[str, ParamRow] = {
@@ -255,6 +283,14 @@ class ParameterSetModel(BaseModel):
             return ()
         return self._port_groups_hook()
 
+    def quiet_port_groups(self) -> tuple[PortGroup, ...]:
+        """The owning node's quiet-port groups (the pane's "Optional
+        ports" cards), or ``()`` when this model has no
+        ``quiet_port_groups`` hook."""
+        if self._quiet_groups_hook is None:
+            return ()
+        return self._quiet_groups_hook()
+
     # -- projection ----------------------------------------------------------
 
     def rows(self) -> list[ParamRow]:
@@ -297,7 +333,12 @@ class ParameterSetModel(BaseModel):
         if param.kind is ParamKind.MULTICHOICE and value is not None:
             # Choices-ordered plain list (sets are unordered and mutable).
             value = [c for c in param.choices if c in value]
-        elif param.kind in (ParamKind.RANGE, ParamKind.INTRANGE, ParamKind.VECTOR):
+        elif param.kind in (
+            ParamKind.RANGE,
+            ParamKind.INTRANGE,
+            ParamKind.VECTOR,
+            ParamKind.INTVECTOR,
+        ):
             if value is not None:
                 value = tuple(value)
             if derived is not None:
@@ -306,6 +347,8 @@ class ParameterSetModel(BaseModel):
             # Copied, not shared -- the row must not alias the base
             # Parameter's own stored dicts.
             value = tuple(dict(entry) for entry in value)
+        if param.kind is ParamKind.QUANTITIES and derived is not None:
+            derived = tuple(dict(entry) for entry in derived)
         fields = (
             tuple(
                 FieldSpec(
@@ -324,6 +367,11 @@ class ParameterSetModel(BaseModel):
             kind=param.kind.name,
             value=value,
             choices=tuple(param.choices) if param.choices is not None else None,
+            choice_labels=(
+                tuple(param.choice_labels.items())
+                if param.choice_labels is not None
+                else None
+            ),
             minimum=param.minimum,
             maximum=param.maximum,
             step=param.step,
@@ -344,7 +392,11 @@ class ParameterSetModel(BaseModel):
             length=param.length,
             component_labels=param.component_labels,
             component_units=param.component_units,
+            framed=param.framed,
+            frame=param.frame,
+            display_units=param.display_units,
             fields=fields,
+            editor=param.editor,
         )
 
     # -- editing (delegation only) --------------------------------------------
@@ -375,6 +427,32 @@ class ParameterSetModel(BaseModel):
         except ValidationError:
             self._after_failed_edit()
             raise
+
+    def set_frame(self, name: str, frame: str) -> None:
+        """Change a framed VECTOR's display frame via base (same error
+        contract as :meth:`set_value`).  The base setter does not fire
+        the node's change hook (display state only), so the row is
+        re-announced here for the editor."""
+        self._before_edit(name)
+        try:
+            self.base[name].set_frame(frame)
+        except ValidationError:
+            self._after_failed_edit()
+            raise
+        self.refresh_structure(always=(name,))
+
+    def set_display_units(
+        self, name: str, units: Sequence[str | None] | None
+    ) -> None:
+        """Change a framed VECTOR's per-component display units via
+        base (same contract as :meth:`set_frame`)."""
+        self._before_edit(name)
+        try:
+            self.base[name].set_display_units(units)
+        except ValidationError:
+            self._after_failed_edit()
+            raise
+        self.refresh_structure(always=(name,))
 
     def set_lock(self, name: str, flag: bool) -> None:
         """Toggle parameter ``name``'s width lock via base (same error
@@ -448,7 +526,7 @@ class ParameterSetModel(BaseModel):
         """
         visible = self._visible_set()
         enabled = self._enabled_set()
-        groups = self.port_groups()
+        groups = (self.port_groups(), self.quiet_port_groups())
         if (
             visible != self._last_visible
             or enabled != self._last_enabled

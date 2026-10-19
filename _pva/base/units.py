@@ -157,7 +157,7 @@ def seed_units(params: ParameterSet) -> None:
     Slice windows, point-cloud widths, and the like default to the
     setting instead of the registry's own first choice) -- a non-blank
     value is converted into the new unit along with the switch, so the
-    physical default is unchanged (Spherical Grid's ``dt``/``dp`` seed
+    physical default is unchanged (Spherical Wedge's ``dt``/``dp`` seed
     at 5 degrees however the preferred unit reads, e.g. ``~0.08727``
     under ``units.angle="rad"``, never silently relabeled); a blank
     value stays blank, and a RANGE's endpoints both convert.

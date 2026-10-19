@@ -272,6 +272,23 @@ class Port:
         (the common case) humanizes :attr:`name` instead
         (``name.replace("_", " ").title()``); meaningless on a fixed
         (never-catalog) port. Default "".
+    resolves_component : bool, optional
+        True when the node reads this port's component selection itself
+        (:attr:`component`, a MULTICHOICE ``target`` or a CHOICE
+        ``component`` parameter) and must therefore receive the whole
+        upstream payload.  On any other non-``multi`` port a component
+        edge is extracted by the Graph before the node sees it.  Rejected
+        together with ``multi`` (a ``multi`` port's per-edge selection is
+        :attr:`components`).  Default False.
+    quiet : bool or None, optional
+        True when the port stays off the card, the group boundary and
+        the pane's connection dots until it is relevant, connected or
+        pinned (:meth:`Node.visible_ports`,
+        :meth:`~_pva.base.graph.Graph.visible_inputs`).  Presentation
+        only: a quiet port is an ordinary member of ``Node.inputs``.
+        ``None`` (the default) resolves at construction to
+        ``optional and not shadows and drives is None``; pass ``False``
+        to keep an optional port always visible.
 
     Notes
     -----
@@ -288,6 +305,8 @@ class Port:
     drives: str | None = None
     components: tuple[str | None, ...] = field(default_factory=tuple)
     label: str = ""
+    resolves_component: bool = False
+    quiet: bool | None = None
 
     def __post_init__(self) -> None:
         self.accepted = tuple(self.accepted)
@@ -295,6 +314,11 @@ class Port:
         self.components = tuple(self.components)
         if not self.accepted:
             raise ValidationError(f"port {self.name!r} must accept at least one kind")
+        if self.resolves_component and self.multi:
+            raise ValidationError(
+                f"port {self.name!r}: a multi port cannot resolve components "
+                "itself (its per-edge selection is `components`)"
+            )
         if self.drives is not None:
             if self.multi:
                 raise ValidationError(
@@ -308,21 +332,38 @@ class Port:
                     f"port {self.name!r}: drives={self.drives!r} must be a "
                     f"member of shadows {self.shadows!r}"
                 )
+        if self.quiet is None:
+            self.quiet = bool(
+                self.optional and not self.shadows and self.drives is None
+            )
 
     def accepts(self, payload_kind: Kind) -> bool:
         """True iff any accepted kind matches ``payload_kind`` (Rule 1)."""
         return any(kind.matches(payload_kind) for kind in self.accepted)
+
+    def admits(self, payload_kind: Kind) -> bool:
+        """True iff ``payload_kind`` matches an accepted kind directly or
+        after an adaptation (:func:`~_pva.base.adapters.admits`)."""
+        from ..adapters import admits
+
+        return admits(self.accepted, payload_kind)
 
 
 def _param_port_kinds(kind: ParamKind) -> tuple[Kind, ...]:
     """The accepted :class:`Kind`\\ s for a numeric parameter's
     auto-generated drive port (SCHEMA § parameter ports): INT/FLOAT
     accept a bare number, RANGE/INTRANGE/VECTOR a bare array, DATETIME
-    a `TimeStamp` -- never a dataset (an explicit port keeps
-    first-point-from-dataset semantics, drive ports do not)."""
+    a `TimeStamp`.  The port still declares a bare primitive; the
+    adapter step (:mod:`~_pva.base.adapters`) is what lets a dataset or
+    a one-element array reach it."""
     if kind in (ParamKind.INT, ParamKind.FLOAT):
         return (Kind("primitive", "number"),)
-    if kind in (ParamKind.RANGE, ParamKind.INTRANGE, ParamKind.VECTOR):
+    if kind in (
+        ParamKind.RANGE,
+        ParamKind.INTRANGE,
+        ParamKind.VECTOR,
+        ParamKind.INTVECTOR,
+    ):
         return (Kind("primitive", "array"),)
     if kind is ParamKind.DATETIME:
         return (Kind("primitive", "time"),)
@@ -351,9 +392,12 @@ class PortGroup:
     params : tuple of str
         ``port``'s ``shadows``, narrowed to names this node actually
         declares (:attr:`~_pva.base.params.ParameterSet.declared`) --
-        never empty (every catalog port has non-empty ``shadows``).
+        non-empty for a catalog port (every catalog port has non-empty
+        ``shadows``) and empty for a quiet port, which shadows nothing.
     exposed : bool
-        True iff ``port`` is currently present in ``Node.inputs``.
+        True iff ``port`` is currently present in ``Node.inputs``; for
+        a quiet port (:meth:`Node.quiet_port_groups`), which is always
+        present, True iff it is pinned visible.
     connected : bool
         True iff ``port`` is exposed *and* an edge is actually feeding
         it (SCHEMA § parameter ports, "port"/"linked"
@@ -404,14 +448,27 @@ class EventPort:
     kind : Kind
         The kind of payload this event fires — an event edge's Rule 1
         check uses this instead of the owning node's ``output_kind()``.
+        For a polymorphic event this stays the broadest kind (port
+        coloring, Rule 2 currency checks).
     doc : str, optional
         A short description shown in the event dot's hover tooltip
         (see :class:`Port`'s ``doc``).  Default "".
+    kinds : tuple of Kind, optional
+        Every payload kind the event may fire, mirroring
+        :meth:`Node.output_kinds`: Rule 1 accepts an event edge when
+        *any* of them matches the destination port.  Default ``None``
+        (the event fires exactly ``kind``).
     """
 
     name: str
     kind: Kind
     doc: str = ""
+    kinds: tuple[Kind, ...] | None = None
+
+    def candidates(self) -> tuple[Kind, ...]:
+        """Every kind this event may fire: ``kinds`` when given, else
+        ``(kind,)``."""
+        return self.kinds or (self.kind,)
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +542,7 @@ class Node(ABC):
         "title",
         "inputs",
         "_catalog",
+        "_pinned",
         "events",
         "params",
         "_dirty",
@@ -497,6 +555,7 @@ class Node(ABC):
         "position",
         "input_side",
         "output_side",
+        "port_sides",
     )
 
     #: The node type as shown in the Nodes menu; set by ``register_node``
@@ -579,6 +638,7 @@ class Node(ABC):
                 inputs[port.name] = port
         self.inputs = inputs
         self._catalog = catalog
+        self._pinned: set[str] = set()
         events: dict[str, EventPort] = {}
         for event in self.declare_events():
             if event.name in events:
@@ -607,6 +667,10 @@ class Node(ABC):
         #: (:func:`~_pva.base.session.node_recipe`'s ``ports`` key).
         self.input_side: str = "left"
         self.output_side: str = "right"
+        #: Per-input side overrides (input port name -> side); an input
+        #: not named here sits on :attr:`input_side`.  Stored in the
+        #: session file's ``port_sides`` node key.
+        self.port_sides: dict[str, str] = {}
 
     # -- identity ----------------------------------------------------------
 
@@ -648,7 +712,8 @@ class Node(ABC):
     def set_port_sides(self, input_side: str, output_side: str) -> None:
         """Set :attr:`input_side` / :attr:`output_side` (display-only;
         the canvas bar's Inputs/Outputs combos, session/template
-        restore, and the GUI add-node default all call this).
+        restore, and the GUI add-node default all call this).  Clears
+        every per-port override (:attr:`port_sides`).
 
         Raises
         ------
@@ -666,6 +731,44 @@ class Node(ABC):
             )
         self.input_side = input_side
         self.output_side = output_side
+        self.port_sides = {}
+
+    def effective_input_side(self, name: str) -> str:
+        """The side input ``name`` sits on: its per-port override, else
+        :attr:`input_side`."""
+        return self.port_sides.get(name, self.input_side)
+
+    def set_port_side(self, name: str, side: str) -> None:
+        """Place input ``name`` on ``side`` regardless of
+        :attr:`input_side` (display-only).  :meth:`set_port_sides`
+        clears every such override.
+
+        Raises
+        ------
+        ValueError
+            If ``side`` is not one of :data:`INPUT_SIDES`, ``name`` is
+            neither an input nor a catalog port, or this node type does
+            not support port sides (:attr:`supports_port_sides`).
+        """
+        self.validate_port_side(name, side)
+        self.port_sides[name] = side
+
+    def validate_port_side(self, name: str, side: str) -> None:
+        """The checks :meth:`set_port_side` applies, without storing
+        anything -- so a caller that would otherwise skip a redundant
+        request can still refuse a bad one.
+
+        Raises
+        ------
+        ValueError
+            As for :meth:`set_port_side`.
+        """
+        if not self.supports_port_sides:
+            raise ValueError(f"{self.type_name} does not support port sides")
+        if side not in INPUT_SIDES:
+            raise ValueError(f"side must be one of {INPUT_SIDES}; got {side!r}")
+        if name not in self.inputs and name not in self._catalog:
+            raise ValueError(f"{self.type_name} has no input port {name!r}")
 
     # -- declaration hooks -------------------------------------------------
 
@@ -969,8 +1072,10 @@ class Node(ABC):
         by ``_SNAPSHOT_TYPES``).
 
         Called exactly once by :meth:`~_pva.base.graph.Graph.evaluate`,
-        immediately before ``refresh_domains`` / ``evaluate`` see the
-        same, already-coerced ``inputs``.
+        immediately before the adapter step
+        (:func:`~_pva.base.adapters.adapt_inputs`), after which
+        ``refresh_domains`` / ``evaluate`` see the same, already-coerced
+        and adapted ``inputs``.
 
         Parameters
         ----------
@@ -1071,14 +1176,55 @@ class Node(ABC):
     @property
     def exposed_ports(self) -> tuple[str, ...]:
         """The catalog port names currently exposed (present in
-        :attr:`inputs`), in catalog declaration order."""
-        return tuple(name for name in self._catalog if name in self.inputs)
+        :attr:`inputs`), in catalog declaration order, followed by the
+        pinned quiet ports in declaration order."""
+        exposed = [name for name in self._catalog if name in self.inputs]
+        exposed += [name for name in self.inputs if name in self._pinned]
+        return tuple(exposed)
 
     def is_exposed(self, port: str) -> bool:
         """True iff ``port`` names a catalog port currently present in
-        :attr:`inputs`.  False for an unknown name and for a fixed
-        (never-catalog) port alike."""
+        :attr:`inputs`, or a quiet port pinned visible.  False for an
+        unknown name and for a fixed (never-catalog, non-quiet) port
+        alike."""
+        if port in self._pinned:
+            return True
         return port in self._catalog and port in self.inputs
+
+    # -- quiet ports -----------------------------------------------------------
+
+    def visible_ports(self) -> tuple[str, ...] | None:
+        """The quiet ports that are relevant under the current
+        parameter values (``None`` when none is).  A relevant quiet
+        port is drawn on the card without being pinned; override in a
+        node whose quiet port only matters for some parameter state."""
+        return None
+
+    def quiet_ports(self) -> tuple[str, ...]:
+        """The names of this node's quiet inputs, in declaration
+        order."""
+        return tuple(name for name, port in self.inputs.items() if port.quiet)
+
+    def quiet_port_groups(self) -> tuple[PortGroup, ...]:
+        """One :class:`PortGroup` per quiet port, in declaration order
+        -- the pane's "Optional ports" cards.  ``params`` is empty (a
+        quiet port shadows nothing), ``exposed`` means pinned visible,
+        and ``connected`` is always False (the node does not know its
+        producers)."""
+        groups = []
+        for name in self.quiet_ports():
+            port_obj = self.inputs[name]
+            groups.append(
+                PortGroup(
+                    port=name,
+                    params=(),
+                    exposed=name in self._pinned,
+                    connected=False,
+                    label=port_obj.label or name.replace("_", " ").title(),
+                    doc=port_obj.doc,
+                )
+            )
+        return tuple(groups)
 
     def _rebuild_inputs_order(self) -> None:
         """Rebuild :attr:`inputs` in place (``clear()`` + ``update()``
@@ -1094,7 +1240,8 @@ class Node(ABC):
 
     def expose_port(self, port: str) -> bool:
         """Add catalog port ``port`` to :attr:`inputs` (the ⊕
-        affordance, ``views/panes.py``).
+        affordance, ``views/panes.py``), or pin quiet port ``port``
+        visible (it never leaves :attr:`inputs`).
 
         Idempotent: exposing an already-exposed port is a no-op.
 
@@ -1109,6 +1256,11 @@ class Node(ABC):
         ValidationError
             If ``port`` is not a member of :meth:`port_catalog`.
         """
+        if port in self.inputs and self.inputs[port].quiet:
+            if port in self._pinned:
+                return False
+            self._pinned.add(port)
+            return True
         if port not in self._catalog:
             raise ValidationError(
                 f"{type(self).__name__}: unknown port {port!r} "
@@ -1122,7 +1274,8 @@ class Node(ABC):
 
     def unexpose_port(self, port: str) -> bool:
         """Remove catalog port ``port`` from :attr:`inputs` (the ⊖
-        affordance).
+        affordance), or unpin quiet port ``port`` (it stays in
+        :attr:`inputs`).
 
         The caller (:class:`~_pva.base.graph.Graph`) must have
         disconnected any edge into ``port`` first -- this touches only
@@ -1147,6 +1300,11 @@ class Node(ABC):
         ValidationError
             If ``port`` is not a member of :meth:`port_catalog`.
         """
+        if port in self.inputs and self.inputs[port].quiet:
+            if port not in self._pinned:
+                return False
+            self._pinned.discard(port)
+            return True
         if port not in self._catalog:
             raise ValidationError(
                 f"{type(self).__name__}: unknown port {port!r} "

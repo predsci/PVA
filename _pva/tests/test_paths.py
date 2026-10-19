@@ -13,6 +13,7 @@ from pathlib import Path
 
 from _pva.base import paths as paths_mod
 from _pva.base.paths import (
+    USER_SETTINGS_DIRNAME,
     cache_dir,
     config_dir,
     ensure_dir,
@@ -21,7 +22,6 @@ from _pva.base.paths import (
     screenshots_dir,
     sessions_dir,
     templates_dir,
-    tmp_dir,
 )
 
 
@@ -72,15 +72,16 @@ class TestPlatformDefaults:
 
 
 class TestSubdirs:
-    def test_config_dir_is_home(self):
-        assert config_dir() == pva_home()
+    def test_config_dir_is_user_settings_subfolder(self):
+        assert config_dir() == pva_home() / "user-settings"
+        assert config_dir() == pva_home() / USER_SETTINGS_DIRNAME
 
     def test_subdir_names(self):
         home = pva_home()
         assert groups_dir() == home / "groups"
         assert templates_dir() == home / "templates"
         assert sessions_dir() == home / "sessions"
-        assert tmp_dir() == home / "tmp"
+        assert not hasattr(paths_mod, "tmp_dir")
         assert cache_dir() == home / "cache"
         assert screenshots_dir() == home / "screenshots"
 
@@ -99,15 +100,25 @@ class TestSubdirs:
 
 
 class TestDownstreamPaths:
-    def test_settings_path_under_home(self):
+    def test_settings_path_under_user_settings(self):
         from _pva.base.settings import Settings
 
-        assert Settings().path == pva_home() / "settings.yaml"
+        assert Settings().path == config_dir() / "settings.yaml"
+        assert Settings().path.parent.parent == pva_home()
 
-    def test_stylesheet_path_under_home(self):
+    def test_stylesheet_path_under_user_settings(self):
         from _pva.views.style import stylesheet_path
 
-        assert stylesheet_path() == pva_home() / "style.toml"
+        assert stylesheet_path() == config_dir() / "style.toml"
+
+    def test_other_config_files_under_user_settings(self):
+        from _pva.base.favorites import favorites_path
+        from _pva.base.layout import layout_path
+        from _pva.base.plotter_theme import plotter_theme_path
+        from _pva.base.recents import recents_path
+
+        for path in (favorites_path(), layout_path(), plotter_theme_path(), recents_path()):
+            assert path.parent == pva_home() / "user-settings"
 
     def test_spacecraft_cache_under_home(self):
         from _pva.base.engines.spacecraft import default_cache_dir

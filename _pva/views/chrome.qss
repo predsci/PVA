@@ -100,6 +100,23 @@ QToolButton::menu-indicator {
     height: @spin_arrow_h;
 }
 
+/* Unit buttons (a framed vector component's click-to-change unit
+ * label): muted text like a QLabel[role="muted"], no chrome, no
+ * menu indicator. */
+QToolButton[role="unit"] {
+    background-color: transparent;
+    border: none;
+    color: @text_muted;
+    padding: @field_pad_v @chrome_padding;
+}
+QToolButton[role="unit"]:hover {
+    color: @text;
+}
+QToolButton[role="unit"]::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
 /* Auto-raise tool buttons (the Advanced disclosure triangle): flat
  * until hovered/checked -- Fusion's own checked-chevron rendering
  * needs no border/background rule here. */
@@ -116,6 +133,11 @@ QToolButton[autoRaise="true"]:hover {
 QToolButton[autoRaise="true"]:checked {
     color: @text;
     background-color: transparent;
+}
+/* The flat Actions dropdown keeps room for its menu chevron (the
+ * shorthand padding above would otherwise override the popup rule). */
+QToolButton[autoRaise="true"][popupMode="2"] {
+    padding-right: @menu_button_pad_r;
 }
 
 /* Toolbar glyphs (reset "auto to default", the pick "target" button,
@@ -171,6 +193,10 @@ QComboBox:hover, QPlainTextEdit:hover {
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus,
 QComboBox:focus, QPlainTextEdit:focus {
     border-color: @focus;
+}
+/* A combo showing its derived default as the placeholder. */
+QComboBox[derived="true"] {
+    color: @derived_text;
 }
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
 QComboBox:disabled, QPlainTextEdit:disabled {
@@ -284,11 +310,15 @@ QMenuBar::item:pressed {
     color: @highlight_text;
 }
 
+/* A popup is translucent (menu_corners.py), so the corners outside the
+   curve are clear; the all-round padding keeps a highlighted first or
+   last item inside the curve. */
 QMenu {
     background-color: @surface_raised;
     color: @text;
     border: @chrome_border_px solid @border;
-    padding: @chrome_padding 0;
+    border-radius: @menu_radius;
+    padding: @chrome_padding;
 }
 QMenu::item {
     padding: @menu_item_pad_v @menu_item_pad_h;
@@ -478,6 +508,31 @@ QLabel[role="keycap"] {
     border-radius: @keycap_radius;
     padding: @keycap_pad_v @keycap_pad_h;
     font-size: @keycap_size;
+}
+
+/* Terminal unread-count badges, one circle per severity
+   (``PaneHeader.set_badges`` fixes the height and minimum width to
+   ``unread_badge_diameter``; a count wider than one digit grows into a
+   pill with the same end radius). */
+QLabel[role="badge"] {
+    border-radius: @unread_badge_radius;
+    padding: 0 @badge_pad_v;
+    font-size: @keycap_size;
+}
+
+QLabel[role="badge"][severity="error"] {
+    background-color: @severity_error;
+    color: @text_inverse;
+}
+
+QLabel[role="badge"][severity="warning"] {
+    background-color: @severity_warning;
+    color: @text_inverse;
+}
+
+QLabel[role="badge"][severity="info"] {
+    background-color: @surface_hover;
+    color: @text;
 }
 
 /* -- Parameter pane: label-above-field cards (SCHEMA § parameter

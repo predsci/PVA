@@ -34,9 +34,10 @@ unaffected.  :class:`TabDragWatch` (installed on the same tab bars by
 changed which docks are floating -- a plain click or a tab reorder
 does not -- into a deferred :func:`relayout_after_drag`, which re-applies the
 window's own dock state (``restoreState(saveState())`` -- the one
-public call that discards the stale saved state) and lays the docks
-out once more whenever a dock is left floating, once no dropped dock
-is still animating into place."""
+public call that discards the stale saved state; Qt-version gated,
+see ``_QT_ARMS_DRAG_STATE``) and lays the docks out once more whenever
+a dock is left floating, once no dropped dock is still animating into
+place."""
 
 from __future__ import annotations
 
@@ -44,9 +45,18 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, QPropertyAnimation, Qt, QTimer
-from PySide6.QtWidgets import QMainWindow, QTabBar
+from PySide6.QtCore import (
+    QEvent,
+    QLibraryInfo,
+    QObject,
+    QPropertyAnimation,
+    Qt,
+    QTimer,
+    QVersionNumber,
+)
+from PySide6.QtWidgets import QMainWindow, QTabBar, QWidget
 
+from .floating import is_tool_window, make_independent
 from .style import canvas_font
 
 __all__ = [
@@ -57,11 +67,19 @@ __all__ = [
     "watch_tab_bars",
     "relayout_after_drag",
     "drag_animation_running",
+    "free_floating_docks",
 ]
 
 #: Dynamic property stamped on a tab bar once a :class:`TabDragWatch`
 #: is installed on it, so repeated polish passes never double-install.
 _WATCHED_PROPERTY = "pva_tab_drag_watched"
+
+#: Whether this Qt leaves the tab drag's saved layout state armed after a
+#: drag-out, so only the ``restoreState(saveState())`` reset un-sticks the
+#: window. Qt 6.11 does; Qt 6.9 lays out normally after the same drag, and
+#: calling the reset there crashes. 6.10 is the boundary between the two
+#: Qt lines that ship.
+_QT_ARMS_DRAG_STATE: bool = QLibraryInfo.version() >= QVersionNumber(6, 10)
 
 #: Retry period while a dropped dock is still animating into its slot.
 _ANIMATION_RETRY_MS = 50
@@ -86,6 +104,51 @@ def polish_tab_bars(
         watch_tab_bars(window, watch)
     sync_title_bars(window, docks)
     sync_header_heights(window, docks)
+    free_floating_docks(docks)
+
+
+def free_floating_docks(docks: Mapping[Any, Any]) -> None:
+    """Make every floating dock an ordinary top-level window
+    (``views/floating.py``) so it can go behind the main window.  Qt
+    re-creates ``Qt::Tool`` on each float, layout restore and drag
+    re-layout, so every polish pass re-applies this; a dock exposing
+    ``detach_widget`` / ``reattach_widget`` (a viewport dock) has its
+    content parked outside the window while the flags change, since the
+    change destroys the dock's native window and a render surface must
+    not be inside it.  Docks sharing a Tool group window have the group
+    window freed instead."""
+    groups: dict[QWidget, list[Any]] = {}
+    for dock in docks.values():
+        parent = dock.parentWidget()
+        if (
+            parent is not None
+            and parent.isWindow()
+            and not isinstance(parent, QMainWindow)
+            and is_tool_window(parent)
+        ):
+            # Two floating docks dropped onto each other share a private
+            # group window that keeps the Tool flag for the pair.
+            groups.setdefault(parent, []).append(dock)
+        elif dock.isFloating():
+            make_independent(
+                dock,
+                before=getattr(dock, "detach_widget", None),
+                after=getattr(dock, "reattach_widget", None),
+            )
+    for group, members in groups.items():
+        make_independent(
+            group,
+            before=lambda ms=members: _call_each(ms, "detach_widget"),
+            after=lambda ms=members: _call_each(ms, "reattach_widget"),
+        )
+
+
+def _call_each(docks: list[Any], name: str) -> None:
+    """Call ``name()`` on every dock that defines it."""
+    for dock in docks:
+        method = getattr(dock, name, None)
+        if method is not None:
+            method()
 
 
 def sync_title_bars(window: QMainWindow, docks: Mapping[Any, Any]) -> None:
@@ -197,19 +260,27 @@ def drag_animation_running(docks: Mapping[Any, Any]) -> bool:
     Qt parents a dock's geometry animation to the dock itself and
     keeps a dropped dock floating until that animation lands, so a
     running one on a *floating* dock means a drop is mid-flight; the
-    docked docks animate on every ordinary relayout and are ignored."""
+    docked docks animate on every ordinary relayout and are ignored.
+    Only an animation whose target is the dock itself counts: animations
+    inside the dock's widgets (a toggle switch's handle, for one) are
+    unrelated to the drop and must not hold the relayout."""
     for dock in docks.values():
         if not dock.isFloating():
             continue
         for anim in dock.findChildren(QPropertyAnimation):
-            if anim.state() == QPropertyAnimation.State.Running:
+            if anim.state() == QPropertyAnimation.State.Running and (
+                anim.targetObject() is dock
+            ):
                 return True
     return False
 
 
 def relayout_after_drag(window: QMainWindow, docks: Mapping[Any, Any]) -> bool:
     """Re-apply ``window``'s dock state after a tab drag left a dock
-    floating (module docstring); returns whether it did.  A release
+    floating (module docstring); returns whether it did.  The
+    ``restoreState(saveState())`` reset runs only where the Qt in use
+    arms the stale drag state (``_QT_ARMS_DRAG_STATE``); the nudge below
+    runs on every version.  A release
     that left nothing floating (a click, a reorder, a drop back into a
     dock area) needs nothing and changes nothing.
 
@@ -221,9 +292,11 @@ def relayout_after_drag(window: QMainWindow, docks: Mapping[Any, Any]) -> bool:
     redistribute the space before anything is painted."""
     if not any(dock.isFloating() for dock in docks.values()):
         return False
-    window.restoreState(window.saveState())
+    if _QT_ARMS_DRAG_STATE:
+        window.restoreState(window.saveState())
     layout = window.layout()
     rect = layout.geometry()
     layout.setGeometry(rect.adjusted(0, 0, 0, 1))
     layout.setGeometry(rect)
+    free_floating_docks(docks)
     return True

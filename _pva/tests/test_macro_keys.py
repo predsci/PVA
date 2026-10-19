@@ -197,6 +197,16 @@ class TestReservedMacroKeys:
         assert message is not None
         assert "chorded picking" in message
 
+    def test_bare_digits_are_reserved_for_view_recall(self, offscreen_qapp):
+        for digit in ("1", "9"):
+            message = mk.reserved_macro_keys(digit)
+            assert message is not None
+            assert "camera view" in message
+
+    def test_zero_and_modified_digits_are_free(self, offscreen_qapp):
+        assert mk.reserved_macro_keys("0") is None
+        assert mk.reserved_macro_keys("Shift+1") is None
+
     def test_plotter_binding_up_refused(self, offscreen_qapp):
         message = mk.reserved_macro_keys("Up")
         assert message is not None
@@ -240,6 +250,10 @@ class TestReservedMacroKeys:
 class TestMacroProblem:
     def test_reserved_macro_flagged(self, offscreen_qapp):
         macro = Macro(0, 1, "opacity", "increment", "Up", amount=0.1)
+        assert mk.macro_problem(macro) is not None
+
+    def test_bare_digit_macro_flagged(self, offscreen_qapp):
+        macro = Macro(0, 1, "opacity", "increment", "3", amount=0.1)
         assert mk.macro_problem(macro) is not None
 
     def test_clean_macro_is_fine(self, offscreen_qapp):

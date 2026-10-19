@@ -19,9 +19,12 @@ recurring VECTOR shape instead of two hand-kept copies:
   Plane / Slice Plane / Ray Trace ``normal``/``direction`` while in
   Cartesian space) gets a ``<name>_sph`` row built from this shape plus
   a shared ``direction_frame`` CHOICE picking which of the two rows is
-  shown (the VECTOR ``component_labels``-fixed-at-construction
-  constraint, ``views/editors.py`` -- so the established two-rows-one-
+  shown (a non-framed VECTOR's ``component_labels`` are fixed at
+  construction, ``views/editors.py`` -- so the established two-rows-one-
   shown ``visible_params`` idiom applies, not a live-relabeled row).
+  A *framed* position row (:data:`_POSITION_VECTOR`) is the exception:
+  its display frame is switchable, so its labels and units are
+  re-read on every editor update.
   ``_direction_sph_param`` always takes the *same* ``label`` as the
   Cartesian twin it replaces (``"Direction"`` / ``"Normal"``, never the
   auto-derived ``"Direction Sph"``/``"Normal Sph"``), so flipping
@@ -33,7 +36,12 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
+from astropy import units as u
+
+from ..errors import EvaluationError
 from ..params import Parameter, ParamKind
+from ..primitives import Array
 from .abc import Kind, Port
 
 __all__ = [
@@ -46,6 +54,8 @@ __all__ = [
     "_direction_sph_param",
     "_direction_frame_param",
     "_position_port",
+    "_direction_port",
+    "_triple_from_payload",
 ]
 
 #: Shared VECTOR kwargs for a pickable r/θ/φ position parameter.
@@ -54,6 +64,7 @@ _POSITION_VECTOR: dict[str, Any] = {
     "component_labels": ("r", "θ", "φ"),
     "component_units": ("R_sun", "rad", "rad"),
     "pickable": True,
+    "framed": True,
 }
 
 #: Shared VECTOR kwargs for a plain Cartesian x/y/z direction/normal
@@ -88,15 +99,12 @@ def _direction_param(
     """A plain Cartesian x/y/z VECTOR parameter (a shape's
     ``direction`` / ``normal``).
 
-    ``port`` forwards to :class:`Parameter` (default: auto) -- a caller
-    with no plausible use for driving this row from a numeric port
-    (Shapes: only one of the direction/direction_sph twins is ever
-    forwarded, so a wired twin is meaningless while hidden) passes
-    ``port=False``.  This is the sole surviving use of ``port=False``
-    in the node registry: every other opt-out was removed
-    when opt-in catalog ports replaced always-on drive ports, but a
-    twin's opted-out half would still be an unusable, never-forwarded
-    port.
+    ``port`` forwards to :class:`Parameter` (default: auto).  A node
+    with a ``direction_frame`` toggle passes ``port=False`` for both
+    twins and declares one explicit :func:`_direction_port` instead: the
+    twins share one row label, so a drive port on each would show two
+    same-named dots, and the explicit port follows whichever frame is
+    selected.
     """
     return Parameter(name, ParamKind.VECTOR, default, port=port, **_DIRECTION_VECTOR)
 
@@ -163,3 +171,51 @@ def _position_port(name: str) -> Port:
         label=name.replace("_", " ").title(),
         doc=f"{name} position; overrides the {name} parameter while connected",
     )
+
+
+def _direction_port(name: str, label: str) -> Port:
+    """The optional frame-following port of a direction/normal row: one
+    3-element ``primitive(array)`` shadowing both the Cartesian ``name``
+    row and its ``<name>_sph`` twin, but not ``direction_frame``.  The
+    wired triple is read as the visible row would be (Cartesian x/y/z,
+    or local r/θ/φ under the spherical frame)."""
+    return Port(
+        name,
+        (Kind("primitive", "array"),),
+        optional=True,
+        shadows=(name, f"{name}_sph"),
+        label=label,
+        doc=(
+            f"{label} as a 3-element array, read in the current direction "
+            f"frame; overrides the {label} row while connected"
+        ),
+    )
+
+
+def _triple_from_payload(payload: object, name: str) -> tuple[float, float, float]:
+    """The (a, b, c) triple of a wired direction/normal payload: a
+    dimensionless array of exactly three elements.
+
+    Raises
+    ------
+    EvaluationError
+        If the payload is not an array, does not hold three elements,
+        or carries a unit.
+    """
+    if not isinstance(payload, Array):
+        raise EvaluationError(
+            f"port {name!r}: expected a 3-element array; got "
+            f"{type(payload).__name__}"
+        )
+    q = payload.quantity
+    if q.size != 3:
+        raise EvaluationError(
+            f"port {name!r}: expected 3 elements; got array of shape "
+            f"{tuple(q.shape)}"
+        )
+    if not q.unit.is_equivalent(u.dimensionless_unscaled):
+        raise EvaluationError(
+            f"port {name!r}: a direction must be dimensionless; got unit {q.unit}"
+        )
+    values = np.asarray(q.to_value(u.dimensionless_unscaled)).ravel()
+    return (float(values[0]), float(values[1]), float(values[2]))

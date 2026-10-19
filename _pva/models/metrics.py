@@ -21,6 +21,9 @@ Feeding
   :meth:`record_cache_hit` — the individual feeds :meth:`ingest_pass`
   composes; each still emits on its own and remains public for callers
   that only have one piece of the picture.
+- :meth:`refresh` — re-measures memory and emits; wired to node
+  dirtying and to viewport commits so the pane tracks cache clears and
+  new actors between passes.
 - :meth:`set_selection` — fed by ``GraphEditingController._on_selection``
   (the id when exactly one node is selected, else ``None``).
 
@@ -30,8 +33,8 @@ Every feed emits ``metricsChanged``; the pane re-reads
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Any, NamedTuple
 
 from PySide6.QtCore import QObject, Signal
 
@@ -39,7 +42,17 @@ from ..base.graph import Graph, PassResult
 from .abc import BaseModel
 from .payload import payload_summary
 
-__all__ = ["MetricsModel"]
+__all__ = ["MetricsModel", "SceneEntry"]
+
+
+class SceneEntry(NamedTuple):
+    """One Plot's dataset as it sits in one Plotter's scene."""
+
+    plotter_id: int
+    n_points: int
+    n_cells: int
+    arrays: tuple[str, ...]
+    nbytes: int
 
 
 class MetricsModel(BaseModel):
@@ -65,6 +78,13 @@ class MetricsModel(BaseModel):
         self._memory_per_node: dict[int, int] = {}
         self._memory_total: int = 0
         self._cache_hits: dict[int, int] = {}
+        self._last_summaries: dict[int, Any] = {}
+        self._last_files: dict[int, tuple] = {}
+        #: ``probe(node_id)`` -> the node's per-Plotter scene entries;
+        #: injected by the app layer (models cannot import views).
+        self.scene_probe: Callable[[int], tuple[SceneEntry, ...]] | None = None
+        #: ``probe()`` -> bytes held by every actor in every viewport.
+        self.scene_bytes_probe: Callable[[], int] | None = None
 
     # -- feeds ---------------------------------------------------------------
 
@@ -91,6 +111,9 @@ class MetricsModel(BaseModel):
         """
         self._ingest_timings(result)
         self._ingest_memory(graph)
+        self._last_summaries.update(result.summaries)
+        self._last_files.update(result.files)
+        self._prune_summaries(graph)
         for node_id in cache_hit_ids:
             self._ingest_cache_hit(node_id)
         self._emit("metricsChanged")
@@ -119,6 +142,14 @@ class MetricsModel(BaseModel):
             The graph to measure; defaults to the wrapped base graph.
         """
         self._ingest_memory(self.base if graph is None else graph)
+        self._emit("metricsChanged")
+
+    def refresh(self, *_args: object) -> None:
+        """Re-measure payload memory and emit ``metricsChanged`` -- the
+        hook for events that change what the pane shows without a pass
+        (a node dirtied, a cache cleared, an actor committed)."""
+        self._ingest_memory(self.base)
+        self._prune_summaries(self.base)
         self._emit("metricsChanged")
 
     def record_cache_hit(self, node_id: int) -> None:
@@ -153,6 +184,12 @@ class MetricsModel(BaseModel):
         self._memory_per_node = per_node
         self._memory_total = sum(per_node.values())
 
+    def _prune_summaries(self, graph: Graph) -> None:
+        for node_id in [n for n in self._last_summaries if n not in graph]:
+            del self._last_summaries[node_id]
+        for node_id in [n for n in self._last_files if n not in graph]:
+            del self._last_files[node_id]
+
     def _ingest_cache_hit(self, node_id: int) -> None:
         self._cache_hits[node_id] = self._cache_hits.get(node_id, 0) + 1
 
@@ -175,23 +212,37 @@ class MetricsModel(BaseModel):
             :class:`~_pva.models.payload.PayloadSummary`, the
             string sentinel ``"dirty"``, or ``None`` -- **present only**
             for a single valid selection; absent for no/multi
-            selection), ``memory_total`` (int bytes),
+            selection), ``selected_files`` (the selected node's files in
+            use from its last evaluation, a tuple of ``(label,
+            absolute path)`` pairs, empty when none -- present with
+            ``selected_payload``), ``memory_total`` (int bytes),
             ``memory_per_node`` (dict id -> bytes),
             ``last_pass_duration`` (float seconds, or None before any
             pass), ``timings`` (dict id -> seconds), ``failed`` /
             ``skipped`` (ints, last pass), ``cache_hits``
-            (dict id -> count).
+            (dict id -> count).  A selected node also carries
+            ``selected_payload_source`` (``"cached"``, ``"last pass"``
+            when only the last pass's summary survives, else ``None``),
+            and -- with the probes injected -- ``scene_memory`` (int
+            bytes) and ``scene_entries`` (the selected node's
+            :class:`SceneEntry` tuple).
         """
         selected_id = self._selection
         selected_type: str | None = None
         has_selection = selected_id is not None and selected_id in self.base
         selected_payload: object = None
+        source: str | None = None
         if has_selection:
             node = self.base.node(selected_id)
             selected_type = type(node).type_name
-            selected_payload = (
-                payload_summary(node.cached_payload) if node.has_cache else "dirty"
-            )
+            if node.has_cache:
+                selected_payload = payload_summary(node.cached_payload)
+                source = "cached"
+            elif selected_id in self._last_summaries:
+                selected_payload = self._last_summaries[selected_id]
+                source = "last pass"
+            else:
+                selected_payload = "dirty"
         else:
             selected_id = None  # a removed selection reads as none
         snapshot: dict[str, Any] = {
@@ -208,4 +259,22 @@ class MetricsModel(BaseModel):
         }
         if has_selection:
             snapshot["selected_payload"] = selected_payload
+            snapshot["selected_payload_source"] = source
+            snapshot["selected_files"] = self._last_files.get(selected_id, ())
+        if self.scene_bytes_probe is not None:
+            snapshot["scene_memory"] = self._probe_scene_bytes()
+        if has_selection and self.scene_probe is not None:
+            snapshot["scene_entries"] = self._probe_scene(selected_id)
         return snapshot
+
+    def _probe_scene_bytes(self) -> int:
+        try:
+            return int(self.scene_bytes_probe())
+        except Exception:  # noqa: BLE001 -- a viewport fault must not break the pane
+            return 0
+
+    def _probe_scene(self, node_id: int) -> tuple[SceneEntry, ...]:
+        try:
+            return tuple(self.scene_probe(node_id))
+        except Exception:  # noqa: BLE001 -- a viewport fault must not break the pane
+            return ()

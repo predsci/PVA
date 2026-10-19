@@ -19,8 +19,8 @@ Models touched on the GUI thread only
 --------------------------------------
 :class:`EvaluationScheduler` never imports or calls a model method: it
 reports **plain data** through its hooks (``on_node_state`` gets
-``(node_id, action)`` where ``action`` is ``'pending'`` / ``'clear'`` /
-``'refresh'``; ``on_log`` gets a :class:`~_pva.models.terminal.
+``(node_id, action)`` where ``action`` is ``'pending'`` / ``'started'`` /
+``'clear'`` / ``'refresh'``; ``on_log`` gets a :class:`~_pva.models.terminal.
 LogRecord`; ``on_metrics`` gets ``(PassResult, Graph, cache_hit_ids)``;
 ``on_pass_completed`` gets ``(PassResult, roots)``).  What used to be
 the scheduler's own ``_apply``-time model mutation
@@ -54,16 +54,16 @@ every other caller (tests, ``evaluate_now`` / ``evaluate_many``,
 mid-pass supersede requests) omits it and always runs, unchanged from
 before.
 
-Node runtime states (the chosen seam, reported honestly)
---------------------------------------------------------
-Base ``Graph.evaluate`` is synchronous and offers no per-node "about to
-evaluate" callback; the zero-argument ``cancel`` callable it polls
-between nodes cannot identify *which* node is next, so a true per-node
-``'evaluating'`` badge cannot be derived from the base seam without
-guessing.  Rather than a dishonest approximation, the scheduler uses
-**pending marks**: at pass start every dirty node in the demanded
-closure (roots + their ancestors) is marked ``'pending'`` (reported as
-the ``'pending'`` action); marks are cleared as the pass result is
+Node runtime states
+-------------------
+Base ``Graph.evaluate`` reports each node that is about to compute
+through its ``on_node_start`` hook; the scheduler relays that as the
+``'started'`` action (a node's computation began -- relayed like
+``'pending'``, and followed by ``'clear'`` / ``'refresh'`` as the result
+is applied).  Separately the scheduler uses **pending marks**: at pass
+start every dirty node in the demanded closure (roots + their
+ancestors) is marked ``'pending'`` (reported as the ``'pending'``
+action); marks are cleared as the pass result is
 applied, leaving clean / error badges per base flags.  A visible Plot
 root that a superseded (or failed-upstream) pass did not commit keeps a
 ``'pending'`` mark — its actor awaits recommit — unless it errored.
@@ -112,6 +112,7 @@ be concurrently replacing it for the next pass.  A small
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 from collections.abc import Callable, Iterable
 
@@ -154,7 +155,8 @@ class EvaluationScheduler:
         completed (progressive per-root commits, SCHEMA).
     evaluate : callable, optional
         Test seam: replaces ``graph.evaluate``; same signature
-        ``evaluate(roots, cancel=..., on_payload=...) -> PassResult``.
+        ``evaluate(roots, cancel=..., on_payload=..., on_node_start=...) ->
+        PassResult``.
 
     Attributes
     ----------
@@ -166,7 +168,8 @@ class EvaluationScheduler:
     on_node_state : callable or None
         Plain hook ``(node_id, action)`` fired whenever the scheduler
         wants a node's displayed state changed; ``action`` is
-        ``'pending'`` (install the runtime override), ``'clear'``
+        ``'pending'`` (install the runtime override), ``'started'``
+        (the node's computation began), ``'clear'``
         (drop it, falling back to the derived base state), or
         ``'refresh'`` (re-derive the badge, override untouched).
     on_log : callable or None
@@ -446,6 +449,7 @@ class EvaluationScheduler:
                 marked.append(nid)
         evaluate = self._evaluate_override or self._graph.evaluate
         collected: dict[int, object] = {}
+        collected_files: dict[int, object] = {}
 
         def _collect(nid: int, payload: object) -> None:
             # A node whose description itself is broken is left out of
@@ -454,7 +458,17 @@ class EvaluationScheduler:
             # must never read as "this node's wiring lost its
             # components" to the stale-component-edge prune.
             try:
-                collected[nid] = summarize_payload(payload)
+                summary = summarize_payload(payload)
+                note = (
+                    getattr(self._graph.node(nid), "last_time_step", None)
+                    if nid in self._graph
+                    else None
+                )
+                if summary is not None and note is not None:
+                    summary = dataclasses.replace(
+                        summary, caption=f"{summary.caption} · {note.short()}"
+                    )
+                collected[nid] = summary
             except Exception as exc:  # noqa: BLE001 -- the closure must be total
                 self._notify_log(
                     LogRecord(
@@ -464,13 +478,33 @@ class EvaluationScheduler:
                         f"payload summary failed: {exc}",
                     )
                 )
+            try:
+                node = self._graph.node(nid) if nid in self._graph else None
+                used = getattr(node, "used_files", None)
+                if callable(used):
+                    collected_files[nid] = tuple(used())
+            except Exception as exc:  # noqa: BLE001 -- the closure must be total
+                self._notify_log(
+                    LogRecord(
+                        "error",
+                        nid,
+                        self._title_for(nid),
+                        f"files in use failed: {exc}",
+                    )
+                )
 
         self._in_pass = True
         try:
-            result = evaluate(roots, cancel=self._poll_cancel, on_payload=_collect)
+            result = evaluate(
+                roots,
+                cancel=self._poll_cancel,
+                on_payload=_collect,
+                on_node_start=lambda nid: self._notify_state(nid, "started"),
+            )
         finally:
             self._in_pass = False
         result.summaries.update(collected)
+        result.files.update(collected_files)
         self._apply(result, roots, marked, cached_roots)
         return result
 
@@ -504,9 +538,9 @@ class EvaluationScheduler:
         Plot root (canceled/skipped) reports ``'pending'`` again
         (actor awaits recommit) unless it errored.  Every evaluated
         Spacecraft Read node's ``last_warnings`` (``SpacecraftReadNode``,
-        duck-typed -- empty for every other node) reports one info log
-        record per warning.  Metrics report once,
-        then the completion hook.
+        duck-typed -- empty for every other node) reports one warning log
+        record per warning.  Metrics report once, then the completion
+        hook.
         """
         for nid in marked:
             self._notify_state(nid, "clear")
@@ -518,7 +552,9 @@ class EvaluationScheduler:
             if nid not in self._graph:
                 continue
             for message in getattr(self._graph.node(nid), "last_warnings", ()):
-                self._notify_log(LogRecord("info", nid, self._title_for(nid), message))
+                self._notify_log(
+                    LogRecord("warning", nid, self._title_for(nid), message)
+                )
         cache_hit_ids: set[int] = set()
         for root in roots:
             if root in result.root_payloads:
@@ -649,7 +685,7 @@ class EvaluationWorker(QObject):
     #: thread boundary.
     passCompleted = Signal(object, object)
     #: A node's displayed state should change: (node_id, action), where
-    #: action is 'pending' | 'clear' | 'refresh' (plain data, no
+    #: action is 'pending' | 'started' | 'clear' | 'refresh' (plain data, no
     #: model touched on this thread).
     nodeStateChanged = Signal(int, str)
     #: One demand root's payload is ready to commit on the GUI thread.

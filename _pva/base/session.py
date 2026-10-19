@@ -8,7 +8,7 @@ hand-editable.
 
 Document structure (top-level key order is canonical)::
 
-    version: 0.1.0
+    version: 1.0.0
     nodes:            # sorted by id
       - id: 3
         type: File            # registered type name
@@ -17,8 +17,11 @@ Document structure (top-level key order is canonical)::
         ports: {inputs: left, outputs: right}  # port placement (optional;
                                # missing -> node-class defaults, "left"/
                                # "right"; SCHEMA "Node representation")
+        port_sides: {x: top}   # optional per-input side overrides; omitted
+                               # when empty
         exposed: [lps]         # catalog ports added via the pane's ⊕ (SCHEMA
-                               # § parameter ports); optional, omitted
+                               # § parameter ports) and quiet ports pinned
+                               # visible (e.g. a Plot's colors); optional, omitted
                                # when nothing is exposed -- strict: an unknown
                                # or wrong-type entry is a SessionError, never
                                # silently dropped or migrated
@@ -33,6 +36,11 @@ Document structure (top-level key order is canonical)::
         symmetric: [clim]     # RANGE/INTRANGE params "symmetric about zero"
                                # (key omitted when none are; mutually
                                # exclusive with locks, per parameter)
+        frames: {center: xyz} # framed VECTOR params displayed in a non-default
+                               # frame (key omitted when all are "rtp")
+        display_units: {center: [km, null, null]}
+                               # framed VECTOR per-component display-unit
+                               # overrides (key omitted when there are none)
         cache_policy: auto    # optional; missing -> constructor default ("auto")
         state: <file>.npz     # only for a node whose persistent_state()
                                # is non-None (Snapshot, Accumulator, ...)
@@ -60,11 +68,37 @@ Document structure (top-level key order is canonical)::
                    start: 0.0, stop: 1.0, steps: 5, values: []}],
          width: 1280, height: 720, fps: 30, codec: libx264, crf: 18,
          pix_fmt: yuv420p, extra_args: "", output: "", keep_frames: false,
-         camera: null}   # camera is null or {position, focal, up,
+         encode: true, camera: null}   # encode is optional on read (absent
+                          # -> true); false renders the frames only.
+                          # camera is null or {position, focal, up,
                           # view_angle, parallel} (base/plot3d.py's
                           # CameraPose.pose_to_entry shape)
+    viewports:        # sorted by plotter id; optional on read -- missing ->
+                       # none; the writer always emits it (empty when the
+                       # saver has no live viewports)
+      - {plotter: 3, camera: {position: [..], focal: [..], up: [..],
+         view_angle: 30.0, parallel: false}, view: fov, solar_north: false,
+         letterbox: 1.0, wheel: dolly}   # camera is the animation
+                            # ``camera`` shape (raw plotter coordinates);
+                            # view is explicit | los | fov; letterbox is
+                            # null or a positive number; wheel is dolly |
+                            # view_angle (the Camera tab's Scroll wheel
+                            # switch), optional on read -- missing ->
+                            # dolly; the writer always emits it
+    opacity_functions:  # the custom opacity functions the Plots reference
+                       # (``@name`` values), sorted by first use; optional on
+                       # read -- missing -> none; the writer always emits it
+      - {name: ramp, points: [[0.0, 0.0], [1.0, 1.0]], interp: linear}
+                       # interp is linear | step | smooth; points run from
+                       # x = 0 to x = 1 with y within 0..1.  Loading
+                       # registers them for the session only; the desktop
+                       # app also imports any name its library lacks.
     camera: ...       # active Camera node id or null
     plotter: ...      # the main Plotter node id or null
+
+The ``viewports`` block is view state, collected from the live viewports
+at save time: it is never part of :func:`session_fingerprint` or the undo
+history, and (like ``macros`` / ``animations``) is optional on read.
 
 Payloads, actors, and derived state are never stored -- with one
 deliberate exception, the generic node-state sidecar
@@ -73,13 +107,14 @@ deliberate exception, the generic node-state sidecar
 either is saved to an ``.npz`` sidecar in a ``<session>.data/``
 directory next to the ``.pyv`` file and referenced relatively (the
 session and its sidecars move as a bundle).  Node ids are preserved
-verbatim across save/load.  The saved ``version`` is the application
-version (:data:`_pva.__version__`) that wrote the file; a file loads iff
-its ``(major, minor)`` matches the running application's -- pre-release,
-there is no session migration machinery, ever: any other version --
-older or newer, or an old integer-versioned file -- is refused with a
-clear message (:func:`~_pva.base.fileversion.check_file_version`);
-rebuild the graph and save again.  Loaded nodes start dirty (fresh nodes
+verbatim across save/load.  The saved ``version`` is the file
+format version (:data:`~_pva.base.fileversion.FORMAT_VERSION`), which
+moves independently of the application version; a file loads iff
+it has the format's major and an equal or older minor:
+older files load (new keys are optional with defaults, unknown keys are
+ignored), while a newer minor, another major, or an old integer-versioned
+file is refused with a clear message
+(:func:`~_pva.base.fileversion.check_file_version`).  Loaded nodes start dirty (fresh nodes
 are dirty by construction): re-evaluating the graph per Rule 7 is the
 caller's job.
 
@@ -90,29 +125,48 @@ order via :meth:`ParameterSet.freeze`).
 
 from __future__ import annotations
 
+import math
+from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from ..utils.typing import PathLike
-from .animation import animation_entry, animation_from_entry, checked_animation_entry
+from .animation import (
+    animation_entry,
+    animation_from_entry,
+    checked_animation_entry,
+    checked_pose_entry,
+)
 from .errors import SessionError, ValidationError
-from .fileversion import APP_VERSION, check_file_version
+from .fileversion import FORMAT_VERSION, check_file_version
 from .graph import DataEdge, Graph
 from .groups import Group
 from .macros import Macro
 from .notes import Note
 from .nodes.abc import INPUT_SIDES, OUTPUT_SIDES, Node
+from .nodes.plotter import PlotterNode
 from .nodes.snapshot import load_payload, save_payload
+from .nodes.leaves import PlotNode
+from .observer import FOCUS_MODES, WHEEL_MODES
+from .opacity_functions import (
+    embedded_entries,
+    functions_from_document,
+    register_overlay,
+)
 from .params import ParameterSet, ParamKind
 from .registries import NODE_REGISTRY
 
 __all__ = [
     "CURRENT_VERSION",
     "EXTENSION",
+    "ViewportCamera",
     "save_session",
     "load_session",
+    "read_session_document",
+    "viewports_from_document",
     "graph_from_document",
     "session_document",
     "session_fingerprint",
@@ -120,6 +174,8 @@ __all__ = [
     "restore_params",
     "restore_locks",
     "restore_symmetric",
+    "restore_frames",
+    "restore_display_units",
     "restore_position",
     "restore_port_sides",
     "restore_cache_policy",
@@ -127,12 +183,21 @@ __all__ = [
     "ensure_plain",
 ]
 
-#: The session-file structure version written by :func:`save_session`:
-#: the running application version (:data:`~_pva.base.fileversion.
-#: APP_VERSION`).  A file loads iff its ``(major, minor)`` matches --
-#: pre-release, there is no migration machinery, ever (see
-#: ``_check_version``); any other version, older or newer, is refused.
-CURRENT_VERSION: str = APP_VERSION
+#: The session-file format version written by :func:`save_session`
+#: (:data:`~_pva.base.fileversion.FORMAT_VERSION`; the app version moves
+#: independently).  A file loads iff it has the same major and an equal or
+#: older minor (see ``_check_version``): new keys are optional with
+#: defaults and unknown keys are ignored.
+CURRENT_VERSION: str = FORMAT_VERSION
+
+#: Integer node types are written under their float twin's registered name
+#: with ``dtype: integer``, so an earlier build opens them as float nodes.
+INTEGER_TWINS: dict[str, str] = {
+    "Integer": "Number",
+    "Integer Range": "Range",
+    "Integer Vector": "Vector",
+}
+TWIN_INTEGERS: dict[str, str] = {twin: name for name, twin in INTEGER_TWINS.items()}
 
 #: The session-file extension (SCHEMA, "Session file").
 EXTENSION: str = ".pyv"
@@ -171,6 +236,52 @@ _MACRO_KEYS: tuple[str, ...] = (
 )
 
 
+#: The keys every viewport entry carries, in canonical order.
+_VIEWPORT_KEYS: tuple[str, ...] = (
+    "plotter",
+    "camera",
+    "view",
+    "solar_north",
+    "letterbox",
+    "wheel",
+)
+
+#: The subset of :data:`_VIEWPORT_KEYS` the writer always emits but the
+#: loader accepts absent -- ``wheel`` missing means ``"dolly"`` (the
+#: same rule ``base/animation.py``'s ``_OPTIONAL_ANIMATION_ENTRY_KEYS``
+#: follows for ``encode``/``camera_view``; not a migration mechanism).
+_OPTIONAL_VIEWPORT_KEYS: frozenset[str] = frozenset({"wheel"})
+
+
+@dataclass(frozen=True)
+class ViewportCamera:
+    """One Plotter viewport's saved camera state (the ``viewports`` entry).
+
+    Attributes
+    ----------
+    plotter_id : int
+        The :class:`~.nodes.plotter.PlotterNode` the viewport shows.
+    pose : dict
+        The validated raw camera pose entry (``position``, ``focal``,
+        ``up``, ``view_angle``, ``parallel``), in raw plotter coordinates.
+    view : str
+        The Camera pane's View mode (one of ``FOCUS_MODES``).
+    solar_north : bool
+        The Camera pane's Solar north toggle.
+    letterbox : float or None
+        The armed letterbox aspect, or ``None``.
+    wheel : str
+        The Camera pane's scroll-wheel routing, one of ``WHEEL_MODES``.
+    """
+
+    plotter_id: int
+    pose: dict[str, Any]
+    view: str
+    solar_north: bool
+    letterbox: float | None
+    wheel: str = "dolly"
+
+
 # ---------------------------------------------------------------------------
 # Saving
 # ---------------------------------------------------------------------------
@@ -181,6 +292,7 @@ def session_document(
     target: Path | None = None,
     *,
     states: dict[int, Any] | None = None,
+    viewports: Iterable[ViewportCamera] = (),
 ) -> dict[str, Any]:
     """Build the plain-data session document for ``graph`` -- the exact
     shape :func:`save_session` writes -- without touching disk beyond
@@ -211,6 +323,10 @@ def session_document(
         :func:`ensure_plain` check is skipped -- a captured payload is
         not plain data, and only :func:`save_session` needs that
         guarantee.
+    viewports : iterable of ViewportCamera, optional
+        Per-Plotter viewport camera state, written as the top-level
+        ``viewports`` list sorted by plotter id.  View state only: the
+        fingerprint and history snapshots pass none.
 
     Returns
     -------
@@ -221,8 +337,13 @@ def session_document(
     ------
     SessionError
         On an unregistered node type, non-plain data anywhere in the
-        document, or an invalid ``active_camera_id`` value.
+        document, an invalid ``active_camera_id`` value, or a viewport
+        whose plotter is not a Plotter node of ``graph``.
     """
+    viewport_entries = []
+    for vc in sorted(viewports, key=lambda v: v.plotter_id):
+        _check_viewport_plotter(graph, vc.plotter_id, "<document>")
+        viewport_entries.append(viewport_entry(vc))
     camera = graph.active_camera_id
     if camera is not None and (isinstance(camera, bool) or not isinstance(camera, int)):
         raise SessionError(
@@ -237,7 +358,9 @@ def session_document(
         # Graph (insertion) order: multi-port payload order
         # is edge order, so the saved order must reproduce it (a
         # Plotter's ``scene`` actor-add order, most visibly).
-        "edges": [_edge_entry(edge) for edge in graph.data_edges()],
+        "edges": [
+            _edge_entry(edge, graph.edge_route(edge)) for edge in graph.data_edges()
+        ],
         "groups": [
             _group_entry(group) for group in sorted(graph.groups(), key=lambda g: g.id)
         ],
@@ -251,6 +374,12 @@ def session_document(
             animation_entry(anim)
             for anim in sorted(graph.animations(), key=lambda a: a.id)
         ],
+        "viewports": viewport_entries,
+        "opacity_functions": embedded_entries(
+            node.params["opacity"].value
+            for node in sorted(graph.nodes(), key=lambda n: n.id)
+            if isinstance(node, PlotNode)
+        ),
         "camera": camera,
         "plotter": graph.main_plotter_id,
     }
@@ -278,7 +407,9 @@ def session_fingerprint(graph: Graph) -> str:
     )
 
 
-def save_session(graph: Graph, path: PathLike) -> Path:
+def save_session(
+    graph: Graph, path: PathLike, *, viewports: Iterable[ViewportCamera] = ()
+) -> Path:
     """Write ``graph`` (plus camera state) as one ``.pyv`` file.
 
     Parameters
@@ -287,6 +418,8 @@ def save_session(graph: Graph, path: PathLike) -> Path:
         The graph to serialize; see :func:`session_document`.
     path : path-like
         The target file; the ``.pyv`` extension is appended when absent.
+    viewports : iterable of ViewportCamera, optional
+        Per-Plotter viewport camera state; see :func:`session_document`.
 
     Returns
     -------
@@ -301,7 +434,7 @@ def save_session(graph: Graph, path: PathLike) -> Path:
         failure.
     """
     target = _ensure_extension(Path(path))
-    doc = session_document(graph, target)
+    doc = session_document(graph, target, viewports=viewports)
     text = yaml.safe_dump(
         doc, sort_keys=False, default_flow_style=False, allow_unicode=True
     )
@@ -324,7 +457,7 @@ def node_recipe(node: Node) -> dict[str, Any]:
     ``exposed`` (SCHEMA § parameter ports) lists
     :attr:`~_pva.base.nodes.abc.Node.exposed_ports`, written right
     after ``ports`` and omitted entirely when empty (the common case --
-    most nodes expose no catalog port).
+    most nodes expose no catalog port and pin no quiet port).
 
     Raises
     ------
@@ -343,11 +476,15 @@ def node_recipe(node: Node) -> dict[str, Any]:
             "session would not be reloadable (Rule 7)"
         )
     entry: dict[str, Any] = {
-        "type": type_name,
+        "type": INTEGER_TWINS.get(type_name, type_name),
         "title": node.title,
         "position": [float(node.position[0]), float(node.position[1])],
         "ports": {"inputs": node.input_side, "outputs": node.output_side},
     }
+    if node.port_sides:
+        entry["port_sides"] = dict(node.port_sides)
+    if type_name in INTEGER_TWINS:
+        entry["dtype"] = "integer"
     exposed = list(node.exposed_ports)
     if exposed:
         entry["exposed"] = exposed
@@ -366,6 +503,20 @@ def node_recipe(node: Node) -> dict[str, Any]:
     ]
     if symmetric:
         entry["symmetric"] = symmetric
+    frames = {
+        param.name: param.frame
+        for param in node.params
+        if param.framed and param.frame != "rtp"
+    }
+    if frames:
+        entry["frames"] = frames
+    display_units = {
+        param.name: list(param.display_units)
+        for param in node.params
+        if param.framed and param.display_units is not None
+    }
+    if display_units:
+        entry["display_units"] = display_units
     entry["cache_policy"] = node.cache_policy
     return entry
 
@@ -448,9 +599,47 @@ def _macro_entry(macro: Macro) -> dict[str, Any]:
     }
 
 
-def _edge_entry(edge: DataEdge) -> dict[str, Any]:
-    """One data (or event) edge's entry; ``component`` / ``src_port``
-    only where one applies."""
+def viewport_entry(vc: ViewportCamera) -> dict[str, Any]:
+    """The plain ``viewports`` entry for ``vc`` (canonical key order)."""
+    pose = vc.pose
+    return {
+        "plotter": vc.plotter_id,
+        "camera": {
+            "position": [float(v) for v in pose["position"]],
+            "focal": [float(v) for v in pose["focal"]],
+            "up": [float(v) for v in pose["up"]],
+            "view_angle": float(pose["view_angle"]),
+            "parallel": bool(pose["parallel"]),
+        },
+        "view": vc.view,
+        "solar_north": bool(vc.solar_north),
+        "letterbox": None if vc.letterbox is None else float(vc.letterbox),
+        "wheel": vc.wheel,
+    }
+
+
+def _check_viewport_plotter(graph: Graph, plotter_id: Any, source: Any) -> None:
+    """Raise :class:`SessionError` unless ``plotter_id`` is a Plotter node
+    of ``graph``."""
+    if (
+        isinstance(plotter_id, bool)
+        or not isinstance(plotter_id, int)
+        or plotter_id not in graph
+    ):
+        raise SessionError(
+            f"{source}: viewport references unknown node {plotter_id!r}"
+        )
+    if not isinstance(graph.node(plotter_id), PlotterNode):
+        raise SessionError(
+            f"{source}: viewport node {plotter_id} is not a Plotter node"
+        )
+
+
+def _edge_entry(
+    edge: DataEdge, route: tuple[tuple[float, float], ...] | None = None
+) -> dict[str, Any]:
+    """One data (or event) edge's entry; ``component`` / ``src_port`` /
+    ``route`` only where one applies."""
     entry: dict[str, Any] = {
         "src": edge.src,
         "dst": edge.dst,
@@ -460,6 +649,8 @@ def _edge_entry(edge: DataEdge) -> dict[str, Any]:
         entry["component"] = edge.component
     if edge.src_port is not None:
         entry["src_port"] = edge.src_port
+    if route:
+        entry["route"] = [[x, y] for x, y in route]
     return entry
 
 
@@ -506,10 +697,9 @@ def ensure_plain(value: Any, where: str) -> None:
 def load_session(path: PathLike) -> Graph:
     """Read a ``.pyv`` file and reconstruct its graph.
 
-    The document's ``version`` must share :data:`CURRENT_VERSION`'s
-    ``(major, minor)`` -- pre-release, there is no migration machinery,
-    ever; an older *or* newer file is refused outright by
-    ``_check_version``.  Nodes
+    The document's ``version`` must have :data:`CURRENT_VERSION`'s major
+    and an equal or older minor (a newer file is refused by
+    ``_check_version``).  Nodes
     are instantiated from ``NODE_REGISTRY`` by type (any node whose
     saved entry carries a ``state`` key is restored via the generic
     ``cls.from_state(state)`` hook -- a Snapshot's captured payload, an
@@ -547,10 +737,33 @@ def load_session(path: PathLike) -> Graph:
     Raises
     ------
     SessionError
-        On an unreadable or malformed file, a version whose
-        ``(major, minor)`` does not match the application's (older or
-        newer -- no migrations pre-release), an unknown node type, an
-        unrestorable parameter, or an edge that fails re-validation.
+        On an unreadable or malformed file, a version whose major
+        differs from the format's or whose minor is newer, an unknown
+        node type, an unrestorable parameter, or an edge that fails
+        re-validation.
+    """
+    doc = read_session_document(path)
+    graph = graph_from_document(doc, source=path)
+    # Validated and discarded: a malformed viewport entry still refuses
+    # the load.
+    viewports_from_document(doc, graph, source=path)
+    return graph
+
+
+def read_session_document(path: PathLike) -> dict[str, Any]:
+    """Read a ``.pyv`` file into its plain-data document.
+
+    Does the file read, the YAML parse, the top-level mapping check, the
+    version check, and the required / optional top-level list checks --
+    everything short of building the graph
+    (:func:`graph_from_document`) or the viewport entries
+    (:func:`viewports_from_document`).
+
+    Raises
+    ------
+    SessionError
+        On an unreadable or malformed file, or a version whose major
+        differs from :data:`CURRENT_VERSION`'s or whose minor is newer.
     """
     source = Path(path)
     try:
@@ -588,7 +801,99 @@ def load_session(path: PathLike) -> Graph:
             f"session file {source}: 'animations' must be a list; got "
             f"{type(animation_entries).__name__}"
         )
-    return graph_from_document(doc, source=source)
+    viewport_entries = doc.get("viewports", [])
+    if not isinstance(viewport_entries, list):
+        raise SessionError(
+            f"session file {source}: 'viewports' must be a list; got "
+            f"{type(viewport_entries).__name__}"
+        )
+    functions_from_document(doc.get("opacity_functions"), f"session file {source}")
+    return doc
+
+
+def viewports_from_document(
+    doc: dict[str, Any], graph: Graph, *, source: PathLike = "<document>"
+) -> tuple[ViewportCamera, ...]:
+    """The validated ``viewports`` entries of ``doc`` (file order).
+
+    An absent key is no viewports.  Each ``plotter`` must be the id of a
+    Plotter node in ``graph`` and unique across entries.
+
+    Raises
+    ------
+    SessionError
+        On any malformed entry, naming it.
+    """
+    entries = doc.get("viewports", [])
+    if not isinstance(entries, list):
+        raise SessionError(
+            f"session file {source}: 'viewports' must be a list; got "
+            f"{type(entries).__name__}"
+        )
+    out: list[ViewportCamera] = []
+    seen: set[int] = set()
+    for entry in entries:
+        vc = _checked_viewport_entry(entry, source)
+        _check_viewport_plotter(graph, vc.plotter_id, source)
+        if vc.plotter_id in seen:
+            raise SessionError(
+                f"{source}: duplicate viewport entry for plotter {vc.plotter_id}"
+            )
+        seen.add(vc.plotter_id)
+        out.append(vc)
+    return tuple(out)
+
+
+def _checked_viewport_entry(entry: Any, source: Any) -> ViewportCamera:
+    """Validate one viewport entry's shape and values."""
+    if (
+        not isinstance(entry, dict)
+        or (set(entry) - set(_VIEWPORT_KEYS))
+        or ((set(_VIEWPORT_KEYS) - set(entry)) - _OPTIONAL_VIEWPORT_KEYS)
+    ):
+        raise SessionError(
+            f"{source}: viewport entry must be a mapping with keys "
+            f"{list(_VIEWPORT_KEYS)}; got {entry!r}"
+        )
+    plotter = entry["plotter"]
+    if isinstance(plotter, bool) or not isinstance(plotter, int):
+        raise SessionError(
+            f"{source}: viewport 'plotter' must be a node id (int); got {plotter!r}"
+        )
+    where = f"{source}: viewport for plotter {plotter}"
+    pose = checked_pose_entry(entry["camera"], where)
+    view = entry["view"]
+    if view not in FOCUS_MODES:
+        raise SessionError(
+            f"{where}: 'view' must be one of {list(FOCUS_MODES)}; got {view!r}"
+        )
+    solar = entry["solar_north"]
+    if not isinstance(solar, bool):
+        raise SessionError(f"{where}: 'solar_north' must be a bool; got {solar!r}")
+    letterbox = entry["letterbox"]
+    if letterbox is not None and (
+        isinstance(letterbox, bool)
+        or not isinstance(letterbox, (int, float))
+        or not math.isfinite(letterbox)
+        or letterbox <= 0
+    ):
+        raise SessionError(
+            f"{where}: 'letterbox' must be null or a positive finite number; "
+            f"got {letterbox!r}"
+        )
+    wheel = entry.get("wheel", "dolly")
+    if wheel not in WHEEL_MODES:
+        raise SessionError(
+            f"{where}: 'wheel' must be one of {list(WHEEL_MODES)}; got {wheel!r}"
+        )
+    return ViewportCamera(
+        plotter_id=plotter,
+        pose=pose,
+        view=view,
+        solar_north=solar,
+        letterbox=None if letterbox is None else float(letterbox),
+        wheel=wheel,
+    )
 
 
 def graph_from_document(doc: dict[str, Any], *, source: PathLike = "<document>") -> Graph:
@@ -631,6 +936,11 @@ def graph_from_document(doc: dict[str, Any], *, source: PathLike = "<document>")
         node id.
     """
     source = Path(source)
+    # "opacity_functions" is optional on read; a malformed entry refuses
+    # the load, and the valid ones resolve for this session only.
+    register_overlay(
+        functions_from_document(doc.get("opacity_functions"), str(source))
+    )
     graph = Graph()
     entries = [_checked_node_entry(entry) for entry in doc["nodes"]]
     for entry in sorted(entries, key=lambda e: e["id"]):
@@ -670,10 +980,9 @@ def graph_from_document(doc: dict[str, Any], *, source: PathLike = "<document>")
 
 
 def _check_version(doc: dict[str, Any], source: Path) -> dict[str, Any]:
-    """Refuse any version whose ``(major, minor)`` does not match
-    :data:`CURRENT_VERSION`'s (pre-release: no migration machinery -- an
-    older *or* newer file is refused outright with a clear message,
-    never migrated; see the module docstring)."""
+    """Refuse any version with another major or a newer minor than
+    :data:`CURRENT_VERSION`'s (older files load; see the module
+    docstring)."""
     check_file_version(doc.get("version"), str(source), "session file")
     return doc
 
@@ -1021,7 +1330,9 @@ def _restore_animations(graph: Graph, entries: list[Any], source: Path) -> None:
                 extra_args=built.extra_args,
                 output=built.output,
                 keep_frames=built.keep_frames,
+                encode=built.encode,
                 camera=built.camera,
+                camera_view=built.camera_view,
                 animation_id=animation_id,
             )
         except ValidationError as exc:
@@ -1042,6 +1353,8 @@ def _restore_node(entry: dict[str, Any], base_dir: Path) -> Node:
     """
     node_id: int = entry["id"]
     type_name = entry["type"]
+    if entry.get("dtype") == "integer":
+        type_name = TWIN_INTEGERS.get(type_name, type_name)
     if type_name not in NODE_REGISTRY:
         raise SessionError(f"unknown node type {type_name!r} (node {node_id})")
     cls = NODE_REGISTRY.get(type_name).cls
@@ -1071,6 +1384,7 @@ def _restore_node(entry: dict[str, Any], base_dir: Path) -> Node:
     node.title = str(entry["title"])
     restore_position(node, entry["position"], node_id)
     restore_port_sides(node, entry.get("ports"), node_id)
+    restore_port_overrides(node, entry.get("port_sides"), node_id)
     restore_exposed(node, entry.get("exposed"), node_id)
     saved_cache_policy = entry.get("cache_policy")
     if saved_cache_policy is not None:
@@ -1080,6 +1394,8 @@ def _restore_node(entry: dict[str, Any], base_dir: Path) -> Node:
         restore_params(node, saved_params, node_id)
     restore_locks(node, entry.get("locks"), node_id)
     restore_symmetric(node, entry.get("symmetric"), node_id)
+    restore_frames(node, entry.get("frames"), node_id)
+    restore_display_units(node, entry.get("display_units"), node_id)
     return node
 
 
@@ -1131,10 +1447,38 @@ def restore_port_sides(node: Node, saved: Any, node_id: Any) -> None:
         raise SessionError(f"node {node_id}: {exc}") from exc
 
 
+def restore_port_overrides(node: Node, saved: Any, node_id: Any) -> None:
+    """Restore ``node.port_sides`` from the saved ``{input name: side}``
+    mapping (the node entry's optional ``port_sides`` key; ``None``
+    means no override).  Call after :func:`restore_port_sides` -- the
+    bulk setter clears overrides.
+
+    Raises
+    ------
+    SessionError
+        If ``saved`` is not a mapping of strings, names an input the
+        node does not declare, or names an illegal side.
+    """
+    if saved is None:
+        return
+    if not isinstance(saved, dict) or not all(
+        isinstance(name, str) and isinstance(side, str) for name, side in saved.items()
+    ):
+        raise SessionError(
+            f"node {node_id}: 'port_sides' must be a mapping of input name "
+            f"to side; got {saved!r}"
+        )
+    for name, side in saved.items():
+        try:
+            node.set_port_side(name, side)
+        except ValueError as exc:
+            raise SessionError(f"node {node_id}: {exc}") from exc
+
+
 def restore_exposed(node: Node, saved: Any, node_id: Any) -> None:
-    """Restore the catalog ports exposed on ``node`` from its saved
-    ``exposed`` list (SCHEMA § parameter ports -- strict, no
-    session migrations).
+    """Restore the catalog ports exposed (and the quiet ports pinned
+    visible) on ``node`` from its saved ``exposed`` list (SCHEMA
+    § parameter ports -- strict, no session migrations).
 
     Shared by :func:`_restore_node` and template instantiation
     (``base/templates.py``); ``saved`` of ``None`` (a file predating
@@ -1146,10 +1490,10 @@ def restore_exposed(node: Node, saved: Any, node_id: Any) -> None:
     Raises
     ------
     SessionError
-        If ``saved`` is not a list of strings, or any name is not a
-        member of ``node``'s catalog (SCHEMA: an old ``.pyv`` whose
-        edge targets a now-unexposed catalog port is refused, not
-        silently migrated).
+        If ``saved`` is not a list of strings, or any name is neither a
+        member of ``node``'s catalog nor one of its quiet ports
+        (SCHEMA: an old ``.pyv`` whose edge targets a now-unexposed
+        catalog port is refused, not silently migrated).
     """
     if saved is None:
         return
@@ -1158,10 +1502,12 @@ def restore_exposed(node: Node, saved: Any, node_id: Any) -> None:
             f"node {node_id}: 'exposed' must be a list of port names; got {saved!r}"
         )
     catalog = node.port_catalog()
+    quiet = node.quiet_ports()
     for name in saved:
-        if name not in catalog:
+        if name not in catalog and name not in quiet:
             raise SessionError(
-                f"node {node_id}: unknown port {name!r} (catalog: {sorted(catalog)})"
+                f"node {node_id}: unknown port {name!r} "
+                f"(catalog: {sorted(catalog)}, quiet: {sorted(quiet)})"
             )
         node.expose_port(name)
 
@@ -1336,6 +1682,63 @@ def restore_symmetric(node: Node, saved: Any, node_id: Any) -> None:
             raise SessionError(f"node {node_id}: symmetric {name!r}: {exc}") from exc
 
 
+def restore_frames(node: Node, saved: Any, node_id: Any) -> None:
+    """Restore the display frames of framed VECTOR parameters from the
+    saved ``{name: frame}`` map.
+
+    Applied before :func:`restore_display_units` (a frame change clears
+    the overrides).  Absent ``saved`` leaves every parameter in the
+    default ``rtp`` frame.
+    """
+    if saved is None:
+        return
+    if not isinstance(saved, dict) or not all(isinstance(k, str) for k in saved):
+        raise SessionError(
+            f"node {node_id}: 'frames' must be a map of parameter name to "
+            f"frame; got {saved!r}"
+        )
+    for name, frame in saved.items():
+        if name not in node.params:
+            raise SessionError(
+                f"node {node_id}: no parameter named {name!r} to set a frame on"
+            )
+        try:
+            node.params[name].set_frame(frame)
+        except ValidationError as exc:
+            raise SessionError(f"node {node_id}: frame {name!r}: {exc}") from exc
+
+
+def restore_display_units(node: Node, saved: Any, node_id: Any) -> None:
+    """Restore the per-component display-unit overrides of framed
+    VECTOR parameters from the saved ``{name: [unit | null, ...]}`` map
+    (after :func:`restore_frames`: the units are checked against the
+    restored frame)."""
+    if saved is None:
+        return
+    if not isinstance(saved, dict) or not all(isinstance(k, str) for k in saved):
+        raise SessionError(
+            f"node {node_id}: 'display_units' must be a map of parameter "
+            f"name to a unit list; got {saved!r}"
+        )
+    for name, units in saved.items():
+        if name not in node.params:
+            raise SessionError(
+                f"node {node_id}: no parameter named {name!r} to set display "
+                "units on"
+            )
+        if not isinstance(units, list):
+            raise SessionError(
+                f"node {node_id}: display_units {name!r} must be a list; "
+                f"got {units!r}"
+            )
+        try:
+            node.params[name].set_display_units(units)
+        except ValidationError as exc:
+            raise SessionError(
+                f"node {node_id}: display_units {name!r}: {exc}"
+            ) from exc
+
+
 def _restore_edge(graph: Graph, entry: Any) -> DataEdge:
     """Re-connect one saved data (or event) edge (the Graph
     re-validates).
@@ -1362,17 +1765,39 @@ def _restore_edge(graph: Graph, entry: Any) -> DataEdge:
     src, dst, port = entry["src"], entry["dst"], entry["port"]
     component = entry.get("component")
     src_port = entry.get("src_port")
+    route = entry.get("route")
+    label = (
+        f"edge {src} -> {dst} (port {port!r}"
+        + (f", component {component!r}" if component is not None else "")
+        + (f", src_port {src_port!r}" if src_port is not None else "")
+        + ")"
+    )
+    if route is not None and not (
+        isinstance(route, list)
+        and all(
+            isinstance(point, list)
+            and len(point) == 2
+            and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool)
+                for v in point
+            )
+            for point in route
+        )
+    ):
+        raise SessionError(
+            f"{label}: 'route' must be a list of [x, y] pairs; got {route!r}"
+        )
     try:
         edge = graph.connect(src, dst, port, component, src_port=src_port)
     except ValidationError as exc:
-        raise SessionError(
-            f"edge {src} -> {dst} (port {port!r}"
-            + (f", component {component!r}" if component is not None else "")
-            + (f", src_port {src_port!r}" if src_port is not None else "")
-            + f") could not be restored: {exc}"
-        ) from exc
+        raise SessionError(f"{label} could not be restored: {exc}") from exc
     if component is not None:
         port_obj = graph.node(dst).inputs.get(port)
         if port_obj is not None and hasattr(port_obj, "component"):
             port_obj.component = component
+    if route:
+        try:
+            graph.set_edge_route(edge, route)
+        except ValidationError as exc:
+            raise SessionError(f"{label}: invalid 'route': {exc}") from exc
     return edge

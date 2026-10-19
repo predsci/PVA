@@ -198,7 +198,6 @@ class TestEvaluate:
             directory=str(tmp_path),
             pattern="{var}{seq:06d}.h5",
             quantities=("br",),
-            first_sequence=1,
             time=TimeSpec(
                 t0="2024-01-01T00:00:00",
                 scale="linear",

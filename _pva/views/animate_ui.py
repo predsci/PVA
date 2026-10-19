@@ -15,6 +15,10 @@ seams:
   its own right; the animation list and its driver list live in the
   left column, each with its own New/Remove buttons.
 
+The Encoding tab's **Output** combo chooses Movie, Movie and frames, or
+Frames only (stored as the animation's ``encode`` / ``keep_frames``
+pair); Frames only never runs ffmpeg and grays the codec rows.
+
 Every commit that raises :class:`~_pva.base.errors.ValidationError`
 (a duplicate name, an out-of-bounds range, a zipped length mismatch,
 ...) shows inline in the error label and is never applied -- the
@@ -30,7 +34,6 @@ from typing import Any
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -68,6 +71,7 @@ from ..base.animation import (
     Driver,
     frame_count,
 )
+from ..base.camera_views import CameraViews
 from ..base.errors import ValidationError
 from ..base.nodes.abc import Node
 from ..base.nodes.plotter import PlotterNode
@@ -85,6 +89,7 @@ from .style import (
     apply_form_spacing,
     apply_pane_margins,
     card_list_min_height,
+    compact_combo,
     pack_row,
 )
 
@@ -96,6 +101,20 @@ __all__ = [
     "driver_summary",
     "render_eta_text",
 ]
+
+#: The Encoding tab's Output combo: ``(label, data)`` in display order.
+_OUTPUT_CHOICES: tuple[tuple[str, str], ...] = (
+    ("Movie", "movie"),
+    ("Movie and frames", "movie+frames"),
+    ("Frames only", "frames"),
+)
+
+#: Each Output choice's ``(encode, keep_frames)`` pair.
+_OUTPUT_FIELDS: dict[str, tuple[bool, bool]] = {
+    "movie": (True, False),
+    "movie+frames": (True, True),
+    "frames": (False, True),
+}
 
 #: Item-data role holding the animation id on each row of the
 #: animation list, mirroring ``macro_ui.py``'s card-id convention.
@@ -123,7 +142,7 @@ _RANGE_PAGE_ORDER: tuple[str, ...] = (
 
 
 def _range_page_kind(kind: ParamKind) -> str:
-    if kind is ParamKind.INT:
+    if kind in (ParamKind.INT, ParamKind.INTVECTOR):
         return _RANGE_KIND_INT
     if kind is ParamKind.DATETIME:
         return _RANGE_KIND_DATETIME
@@ -275,7 +294,7 @@ def _parse_list_values(text: str, kind: ParamKind) -> tuple[Any, ...]:
     raw = [piece.strip() for piece in text.split(",") if piece.strip()]
     if kind in WINDOW_KINDS:
         return tuple(_parse_window_token(piece, kind) for piece in raw)
-    if kind is ParamKind.INT:
+    if kind in (ParamKind.INT, ParamKind.INTVECTOR):
         return tuple(int(piece) for piece in raw)
     if kind in (ParamKind.FLOAT, ParamKind.VECTOR, ParamKind.NUMCHOICE):
         return tuple(float(piece) for piece in raw)
@@ -482,6 +501,11 @@ class AnimateEditor(QDialog):
         ``() -> float`` -- the render-elapsed clock (default
         :func:`time.monotonic`); a test double injects a fake clock to
         make the ETA label's text deterministic.
+    camera_views : CameraViews, optional
+        The saved-views store behind the Rendering tab's Camera
+        selector; the editor follows its changes while open and
+        unsubscribes when closed.  With ``None`` the selector lists only
+        the live viewport (plus a "(missing)" entry for a stored name).
     """
 
     def __init__(
@@ -492,9 +516,10 @@ class AnimateEditor(QDialog):
         main_plotter_id: Callable[[], int | None],
         viewport_for_plotter: Callable[[int], Any],
         clock: Callable[[], float] = time.monotonic,
+        camera_views: CameraViews | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent, Qt.WindowType.Tool)
+        super().__init__(parent, Qt.WindowType.Window)
         self.setWindowTitle("Animate")
         self.resize(int(APP["animate_editor_width"]), int(APP["animate_editor_height"]))
         self.setMinimumSize(
@@ -510,6 +535,7 @@ class AnimateEditor(QDialog):
         self._driver_editing_index: int | None = None
         self._loading = False
         self._title_watched: set[int] = set()
+        self._camera_views = camera_views
 
         root = QHBoxLayout(self)
         apply_pane_margins(root)
@@ -530,6 +556,15 @@ class AnimateEditor(QDialog):
         self._rebuild_list()
         self._reset_to_add_mode()
         self._watch_titles()
+        if camera_views is not None:
+            callback = self._on_camera_views_changed
+            camera_views.subscribe(callback)
+            self.destroyed.connect(lambda *_a: camera_views.unsubscribe(callback))
+
+    def closeEvent(self, event: Any) -> None:  # noqa: N802 (Qt API)
+        if self._camera_views is not None:
+            self._camera_views.unsubscribe(self._on_camera_views_changed)
+        super().closeEvent(event)
 
     # -- construction ----------------------------------------------------
 
@@ -630,6 +665,9 @@ class AnimateEditor(QDialog):
         browse_button = QPushButton("Browse…", self)
         browse_button.clicked.connect(self._on_browse_output)
         output_row.addWidget(browse_button)
+        self._output_edit.setToolTip(
+            "Movie path; a kept frame sequence goes to <stem>-frames beside it."
+        )
         form.addRow("Output path", output_row)
 
         self._frames_label = QLabel("0 frames", self)
@@ -982,6 +1020,12 @@ class AnimateEditor(QDialog):
             lambda: self._commit_field(fps=self._fps_spin.value())
         )
         form.addRow("FPS", self._fps_spin)
+
+        self._camera_combo = QComboBox(self)
+        compact_combo(self._camera_combo)
+        self._camera_combo.currentIndexChanged.connect(self._on_camera_changed)
+        form.addRow("Camera", self._camera_combo)
+        self._rebuild_camera_combo(None)
         return form
 
     def _build_encoding_page(self) -> QWidget:
@@ -1017,6 +1061,12 @@ class AnimateEditor(QDialog):
         self._quality_stack = QStackedWidget(self)
         self._quality_stack.addWidget(self._crf_spin)
         self._quality_stack.addWidget(self._bitrate_spin)
+        # A stacked widget defaults to a Preferred size policy, so the
+        # form would hand it every spare pixel of the page and stretch
+        # the spin inside it; pin it to its (compact spin) size hint.
+        self._quality_stack.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed
+        )
         self._quality_label = QLabel("Quality (CRF)", self)
         form.addRow(self._quality_label, self._quality_stack)
 
@@ -1034,11 +1084,12 @@ class AnimateEditor(QDialog):
         )
         form.addRow("Extra ffmpeg args", self._extra_args_edit)
 
-        self._keep_frames_check = QCheckBox(self)
-        self._keep_frames_check.toggled.connect(
-            lambda checked: self._commit_field(keep_frames=checked)
-        )
-        form.addRow("Keep frames", self._keep_frames_check)
+        self._output_combo = QComboBox(self)
+        compact_combo(self._output_combo)
+        for label, data in _OUTPUT_CHOICES:
+            self._output_combo.addItem(label, data)
+        self._output_combo.currentIndexChanged.connect(self._on_output_changed)
+        form.addRow("Output", self._output_combo)
         return form
 
     def _build_render_row(self) -> QVBoxLayout:
@@ -1223,6 +1274,7 @@ class AnimateEditor(QDialog):
         self._loading = True
         try:
             self._name_edit.setText("")
+            self._rebuild_camera_combo(None)
             self._driver_list.set_cards([])
             self._frames_label.setText("0 frames")
             self._frame_spin.setRange(0, 0)
@@ -1248,6 +1300,7 @@ class AnimateEditor(QDialog):
             self._width_spin.setValue(anim.width)
             self._height_spin.setValue(anim.height)
             self._fps_spin.setValue(anim.fps)
+            self._rebuild_camera_combo(anim.camera_view)
             idx = self._codec_combo.findData(anim.codec)
             self._codec_combo.setCurrentIndex(max(idx, 0))
             self._crf_spin.setValue(anim.crf)
@@ -1257,7 +1310,14 @@ class AnimateEditor(QDialog):
             self._pixfmt_combo.setCurrentIndex(max(idx, 0))
             self._extra_args_edit.setText(anim.extra_args)
             self._output_edit.setText(anim.output)
-            self._keep_frames_check.setChecked(anim.keep_frames)
+            if not anim.encode:
+                mode = "frames"
+            elif anim.keep_frames:
+                mode = "movie+frames"
+            else:
+                mode = "movie"
+            self._output_combo.setCurrentIndex(self._output_combo.findData(mode))
+            self._sync_encode_rows()
         finally:
             self._loading = False
         self._rebuild_driver_list(anim)
@@ -1275,6 +1335,26 @@ class AnimateEditor(QDialog):
         if self._loading:
             return
         self._commit_field(combine=self._combine_combo.currentData())
+
+    def _on_output_changed(self, _index: int) -> None:
+        if self._loading:
+            return
+        encode, keep = _OUTPUT_FIELDS[self._output_combo.currentData()]
+        self._commit_field(encode=encode, keep_frames=keep)
+        self._sync_encode_rows()
+
+    def _sync_encode_rows(self) -> None:
+        """Gray the codec rows while the Output choice is Frames only
+        (no movie is assembled)."""
+        encode = self._output_combo.currentData() != "frames"
+        for widget in (
+            self._codec_combo,
+            self._quality_stack,
+            self._quality_label,
+            self._pixfmt_combo,
+            self._extra_args_edit,
+        ):
+            widget.setEnabled(encode)
 
     def _sync_quality_row(self, codec: str) -> None:
         """Show the quality control (and label) matching ``codec``'s
@@ -1309,6 +1389,37 @@ class AnimateEditor(QDialog):
         anim = self._graph_model.base.animation(self._editing_id)
         self._update_frame_count(anim)
         self._rebuild_list()
+
+    # -- Camera selector ----------------------------------------------------
+
+    def _rebuild_camera_combo(self, current: str | None) -> None:
+        """Rebuild the Camera selector -- "Live viewport" (data ``None``),
+        one entry per saved view, and a "(missing)" entry for ``current``
+        when no saved view has that name -- selecting ``current``.  Never
+        commits."""
+        was_loading = self._loading
+        self._loading = True
+        try:
+            names = self._camera_views.names() if self._camera_views is not None else []
+            self._camera_combo.clear()
+            self._camera_combo.addItem("Live viewport", None)
+            for name in names:
+                self._camera_combo.addItem(name, name)
+            if current is not None and current not in names:
+                self._camera_combo.addItem(f"{current} (missing)", current)
+            self._camera_combo.setCurrentIndex(
+                max(self._camera_combo.findData(current), 0)
+            )
+        finally:
+            self._loading = was_loading
+
+    def _on_camera_changed(self, _index: int) -> None:
+        if self._loading:
+            return
+        self._commit_field(camera_view=self._camera_combo.currentData())
+
+    def _on_camera_views_changed(self) -> None:
+        self._rebuild_camera_combo(self._camera_combo.currentData())
 
     def _show_error(self, message: str) -> None:
         self._error.setText(message)
@@ -1429,7 +1540,10 @@ class AnimateEditor(QDialog):
         param = self._current_driver_parameter()
         self._driver_component_combo.blockSignals(True)
         self._driver_component_combo.clear()
-        show_component = param is not None and param.kind is ParamKind.VECTOR
+        show_component = param is not None and param.kind in (
+            ParamKind.VECTOR,
+            ParamKind.INTVECTOR,
+        )
         if show_component and param is not None:
             for i, label in enumerate(_component_labels(param)):
                 self._driver_component_combo.addItem(label, i)
@@ -1456,7 +1570,7 @@ class AnimateEditor(QDialog):
         self._delta_choice_start.clear()
         if param is not None and param.kind is ParamKind.CHOICE and param.choices:
             for choice in param.choices:
-                self._delta_choice_start.addItem(str(choice), choice)
+                self._delta_choice_start.addItem(param.choice_label(choice), choice)
             if param.effective in param.choices:
                 idx = self._delta_choice_start.findData(param.effective)
                 if idx >= 0:
@@ -1632,7 +1746,7 @@ class AnimateEditor(QDialog):
             return None
         component = (
             self._driver_component_combo.currentData()
-            if param.kind is ParamKind.VECTOR
+            if param.kind in (ParamKind.VECTOR, ParamKind.INTVECTOR)
             else None
         )
         mode = self._driver_mode_combo.currentData()

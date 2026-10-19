@@ -1,9 +1,9 @@
-version: 0.1.0
+version: 1.0.0
 name: Inter-Domain Trace
 nodes:
 - type: MAS File
   title: cor br file
-  position: [0, 0]
+  position: [40, 60]
   ports: {inputs: left, outputs: right}
   params:
     source: psi-data-utils
@@ -11,7 +11,7 @@ nodes:
     file: br002
 - type: MAS File
   title: cor bt file
-  position: [0, 120]
+  position: [40, 180]
   ports: {inputs: left, outputs: right}
   params:
     source: psi-data-utils
@@ -19,7 +19,7 @@ nodes:
     file: bt002
 - type: MAS File
   title: cor bp file
-  position: [0, 240]
+  position: [40, 300]
   ports: {inputs: left, outputs: right}
   params:
     source: psi-data-utils
@@ -27,11 +27,11 @@ nodes:
     file: bp002
 - type: Tracer
   title: Coronal Tracer
-  position: [300, 120]
+  position: [340, 180]
   ports: {inputs: left, outputs: right}
 - type: MAS File
   title: hel br file
-  position: [0, 360]
+  position: [40, 540]
   ports: {inputs: left, outputs: right}
   params:
     source: psi-data-utils
@@ -39,7 +39,7 @@ nodes:
     file: br002
 - type: MAS File
   title: hel bt file
-  position: [0, 480]
+  position: [40, 660]
   ports: {inputs: left, outputs: right}
   params:
     source: psi-data-utils
@@ -47,7 +47,7 @@ nodes:
     file: bt002
 - type: MAS File
   title: hel bp file
-  position: [0, 600]
+  position: [40, 780]
   ports: {inputs: left, outputs: right}
   params:
     source: psi-data-utils
@@ -55,22 +55,20 @@ nodes:
     file: bp002
 - type: Tracer
   title: Heliospheric Tracer
-  position: [300, 480]
+  position: [340, 660]
   ports: {inputs: left, outputs: right}
 - type: Trace Multi Domain
   title: Trace Multi Domain
-  position: [600, 300]
+  position: [620, 240]
   ports: {inputs: left, outputs: top}
   params:
     r: {value: 1.0, unit: R_sun}
     values: polarity
-    r0: {value: 1.0, unit: R_sun}
-    r1: {value: 236.0, unit: R_sun}
-    atol: {value: 1.0, unit: R_sun}
+    atol: {value: 1.0, unit: PSI_rsun}
     r_interface: {value: 30.0, unit: R_sun}
 - type: Plot
   title: Plot
-  position: [600, 120]
+  position: [620, 120]
   ports: {inputs: bottom, outputs: right}
   params:
     show: true

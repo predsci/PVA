@@ -83,7 +83,19 @@ from ..primitives import Array, FileRef
 from ..registries import register_engine
 from .abc import Engine
 
-__all__ = ["MODES", "ROUTINES", "AxisDomain", "ReaderEngine"]
+__all__ = [
+    "DIMENSIONLESS_TEXT",
+    "MODES",
+    "ROUTINES",
+    "AxisDomain",
+    "ReaderEngine",
+    "ReaderMetadata",
+    "format_mesh",
+    "main_mesh_axes",
+]
+
+#: Display text for an empty unit.
+DIMENSIONLESS_TEXT = "dimensionless"
 
 #: The two reader flavors behind the one engine class.
 MODES: tuple[str, str] = ("raw", "mas")
@@ -114,6 +126,11 @@ _ROUTINE_KWARGS: dict[str, frozenset[str]] = {
     "slice": frozenset({"r", "t", "p", "scales", "remesh"}),
     "vslice": frozenset({"r", "t", "p", "scales", "remesh"}),
 }
+
+
+def _is_point(window: tuple[float, float] | None) -> bool:
+    """Whether a normalized value window names one coordinate (lo == hi)."""
+    return window is not None and window[0] == window[1]
 
 
 def _place_by_name(
@@ -210,6 +227,55 @@ class AxisDomain:
     lo: float | None
     hi: float | None
     unit: u.UnitBase | None
+
+
+@dataclass(frozen=True, slots=True)
+class ReaderMetadata:
+    """The metadata a built reader actually resolved.
+
+    Parameters
+    ----------
+    name : str
+        The value-array (variable) name.
+    unit : str
+        The unit text (``"dimensionless"`` when empty).
+    mesh : str or None
+        The per-axis staggering in r/theta/phi order (``"HMM"``), or
+        None when the reader has no mesh concept (raw mode).
+    """
+
+    name: str
+    unit: str
+    mesh: str | None
+
+
+def format_mesh(halves: Any) -> str:
+    """Format per-axis half-mesh flags (r, theta, phi order) as the
+    uppercase staggering string, ``H`` for a half mesh and ``M`` for a
+    main mesh (``[True, False, False]`` -> ``"HMM"``)."""
+    return "".join("H" if half else "M" for half in halves)
+
+
+def main_mesh_axes(handle: object) -> tuple[bool, ...] | None:
+    """Per-axis "on the main mesh" flags (r, theta, phi order) for a
+    reader-shaped ``handle``, read from its resolved mesh staggering
+    (:meth:`ReaderEngine.resolved_metadata`, ``"HMM"`` -> ``(False,
+    True, True)``); ``None`` when the staggering is unknown -- a
+    handle without ``resolved_metadata``, a raw-mode reader, or a
+    probe failure (never raises).  The shared test consumers use to
+    find which of several staggered files carries the *actual* main
+    mesh along an axis (Vector Field's merged scales, the Tracer's
+    polarity-boundary radii) instead of an averaged half mesh."""
+    resolved = getattr(handle, "resolved_metadata", None)
+    if resolved is None:
+        return None
+    try:
+        mesh = resolved().mesh
+    except Exception:  # noqa: BLE001 -- a probe failure is "unknown"
+        return None
+    if not mesh:
+        return None
+    return tuple(ch.upper() == "M" for ch in str(mesh))
 
 
 @register_engine("reader")
@@ -481,6 +547,25 @@ class ReaderEngine(Engine):
             return VECTOR_COMPONENTS
         return tuple(f"{name}_{k}" for k in range(n))
 
+    def resolved_metadata(self) -> ReaderMetadata:
+        """The name, unit, and mesh the built reader resolved (explicit
+        overrides over file attributes over the model table); builds the
+        engine if needed."""
+        if not self._built:
+            self.build()
+        if self._mode == "mas":
+            reader = self._mas_reader()
+            return ReaderMetadata(
+                str(reader.name),
+                str(reader.unit) or DIMENSIONLESS_TEXT,
+                format_mesh(reader.mesh),
+            )
+        return ReaderMetadata(
+            self._name or str(self._resolved_target),
+            str(self._unit) if self._unit not in (None, "") else DIMENSIONLESS_TEXT,
+            None,
+        )
+
     # -- lifecycle ---------------------------------------------------------
 
     def build(self) -> None:
@@ -750,7 +835,11 @@ class ReaderEngine(Engine):
               ``(lo, hi)`` value pair (a length-2 Quantity when the
               parameter carries a unit) — the returned window *covers*
               the value range with grid points, per psi_io semantics
-              (mas mode) or plain value clipping (raw mode).
+              (mas mode) or plain value clipping (raw mode).  An equal
+              pair ``(v, v)`` names one coordinate instead: that axis
+              comes back at size 1, linearly interpolated to ``v``
+              (psi_io's scalar ``vslice`` in mas mode, the same rule in
+              raw mode), and its scale is ``v``.
             - ``scales`` (bool, readall / slice / vslice) — True
               (default): return a :class:`GridDataset` with the
               coordinate scales; False: return a bare :class:`Array`.
@@ -935,6 +1024,9 @@ class ReaderEngine(Engine):
         if routine_name == "vslice":
             method = reader.vslice
             kwargs["bounds_error"] = False
+            # An equal (v, v) pair is one coordinate: psi_io's scalar
+            # axis argument interpolates to a single sample.
+            args = [w[0] if _is_point(w) else w for w in args]
         else:
             method = reader.read
         try:
@@ -961,7 +1053,8 @@ class ReaderEngine(Engine):
         """The inclusive index range that *covers* value ``window``
         against ``scale`` (ascending or descending, per psi_io's own
         vslice semantics) -- the raw generic backend's value-space
-        windowing (mas mode's PsiData does this internally)."""
+        windowing (mas mode's PsiData does this internally).  An equal
+        pair is a point; see :meth:`_point_weights`."""
         values = np.asarray(scale, dtype=np.float64)
         lo, hi = sorted(window)
         ascending = values.size < 2 or values[-1] >= values[0]
@@ -975,6 +1068,48 @@ class ReaderEngine(Engine):
             n = values.size
             i0, i1 = n - 1 - i1, n - 1 - i0
         return i0, i1
+
+    @staticmethod
+    def _point_weights(scale: Any, value: float) -> tuple[int, int, float]:
+        """The two bracketing indices ``(i0, i1)`` and the weight ``w`` of
+        ``i1`` for a linear interpolation of ``value`` against ``scale``
+        (ascending or descending, like ``_value_window_to_index``).  A value
+        beyond the scale's extent clamps to the end sample (``i0 == i1``,
+        ``w == 0``); a value on a grid point likewise returns that sample."""
+        i0, i1 = ReaderEngine._value_window_to_index(scale, (value, value))
+        if i0 == i1:
+            return i0, i0, 0.0
+        s = np.asarray(scale, dtype=np.float64)
+        return i0, i1, float((value - s[i0]) / (s[i1] - s[i0]))
+
+    @staticmethod
+    def _point_axis(
+        scale: Any, value: float
+    ) -> tuple[int, int, float, np.ndarray]:
+        """:meth:`_point_weights` plus the size-1 scale the collapsed axis
+        carries: the requested value when it lies within the scale's
+        extent, the clamped end value otherwise."""
+        i0, i1, w = ReaderEngine._point_weights(scale, value)
+        s = np.asarray(scale, dtype=np.float64)
+        inside = s.min() <= value <= s.max()
+        return i0, i1, w, np.asarray([value if inside else s[i0]])
+
+    @staticmethod
+    def _collapse_points(
+        parts: list[np.ndarray],
+        points: dict[int, tuple[int, int, float, np.ndarray]],
+    ) -> list[np.ndarray]:
+        """Replace each point axis of every part by its interpolated
+        sample, keeping the axis at size 1."""
+        out = []
+        for part in parts:
+            for pos, (i0, i1, w, _) in points.items():
+                lower = np.take(part, [i0], axis=pos)
+                part = lower if i0 == i1 else (
+                    lower * (1 - w) + np.take(part, [i1], axis=pos) * w
+                )
+            out.append(part)
+        return out
 
     def _call_raw(
         self,
@@ -1014,16 +1149,21 @@ class ReaderEngine(Engine):
             # by physical name against the axes' own (native) position.
             converted = self._convert_longlat_values(axes_names, resolved_scales)
             idx: list[Any] = [slice(None)] * parts[0].ndim
+            points: dict[int, tuple[int, int, float, np.ndarray]] = {}
             for domain, window in zip(domains, args):
                 pos = axes_names.index(domain.name)
                 if window is None:
                     continue
-                if routine_name == "vslice":
+                if routine_name == "vslice" and _is_point(window):
+                    points[pos] = self._point_axis(converted[pos], window[0])
+                elif routine_name == "vslice":
                     lo, hi = self._value_window_to_index(converted[pos], window)
                     idx[pos] = slice(lo, hi + 1)
                 else:
                     idx[pos] = slice(window[0], window[1])
-            windowed_native = [part[tuple(idx)] for part in parts]
+            windowed_native = self._collapse_points(
+                [part[tuple(idx)] for part in parts], points
+            )
             data_out = (
                 windowed_native[0]
                 if len(windowed_native) == 1
@@ -1047,18 +1187,24 @@ class ReaderEngine(Engine):
             axes_names, placed_parts, placed_scales
         )
         idx = [slice(None), slice(None), slice(None)]
+        points = {}
         for domain, window in zip(domains, args):
             pos = _AXES.index(domain.name)
             if window is None:
                 idx[pos] = slice(None)
+            elif routine_name == "vslice" and _is_point(window):
+                points[pos] = self._point_axis(placed_scales[pos], window[0])
             elif routine_name == "vslice":
                 lo, hi = self._value_window_to_index(placed_scales[pos], window)
                 idx[pos] = slice(lo, hi + 1)
             else:
                 idx[pos] = slice(window[0], window[1])
-        windowed_parts = [part[tuple(idx)] for part in placed_parts]
+        windowed_parts = self._collapse_points(
+            [part[tuple(idx)] for part in placed_parts], points
+        )
         windowed_scales = [
-            np.asarray(scale)[bound] for scale, bound in zip(placed_scales, idx)
+            points[pos][3] if pos in points else np.asarray(scale)[bound]
+            for pos, (scale, bound) in enumerate(zip(placed_scales, idx))
         ]
         values = (
             {name: (u.Quantity(windowed_parts[0], unit) if unit else windowed_parts[0])}

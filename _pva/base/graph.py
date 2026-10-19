@@ -16,13 +16,17 @@ Coalescing of rapid edits into one pass is a controller concern (Stage
 from __future__ import annotations
 
 import itertools
+import math
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from .adapters import adapt_inputs, component_array
 from .cache import should_cache
-from .errors import TopologyError, ValidationError
+from .dataset import GridDataset, StackDataset
+from .errors import EvaluationError, TopologyError, ValidationError
+from .mesh import MeshDataset
 from .nodes.abc import GeneratorNode, Kind, MaterializerNode, Node
 from .nodes.plotter import PlotterNode
 from .params import Parameter
@@ -115,6 +119,11 @@ class PassResult:
         signal -- the base pass never populates it (the field is
         transport, not base semantics; the worker scheduler is the one
         writer, via ``on_payload``).
+    files : dict of int to object
+        Caller-filled, per-evaluated-node files in use (a tuple of
+        ``(label, absolute path)`` pairs) -- transport like
+        :attr:`summaries`, written by the worker scheduler via
+        ``on_payload``.
     """
 
     evaluated: list[int] = field(default_factory=list)
@@ -125,6 +134,7 @@ class PassResult:
     root_payloads: dict[int, object] = field(default_factory=dict)
     canceled: bool = False
     summaries: dict[int, object] = field(default_factory=dict)
+    files: dict[int, object] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +172,7 @@ class Graph:
     __slots__ = (
         "_nodes",
         "_data_edges",
+        "_edge_routes",
         "_out",
         "_in",
         "_event_deliveries",
@@ -187,6 +198,10 @@ class Graph:
     def __init__(self) -> None:
         self._nodes: dict[int, Node] = {}
         self._data_edges: list[DataEdge] = []
+        #: Optional canvas route per edge (absolute scene waypoints for
+        #: the angled link style): pure view geometry, never part of
+        #: dirtiness or evaluation.  Dropped with its edge.
+        self._edge_routes: dict[DataEdge, tuple[tuple[float, float], ...]] = {}
         #: Adjacency index: outgoing / incoming data edges per node id,
         #: maintained by connect/disconnect/remove_node so the dirty
         #: walk, `consumers`/`producers`, and the pass no longer scan
@@ -1039,7 +1054,9 @@ class Graph:
         extra_args: str = "",
         output: str = "",
         keep_frames: bool = False,
+        encode: bool = True,
         camera: dict[str, Any] | None = None,
+        camera_view: str | None = None,
         animation_id: int | None = None,
     ) -> Animation:
         """Create an animation (SCHEMA, "Animations"), validated as a
@@ -1090,7 +1107,9 @@ class Graph:
             extra_args=extra_args,
             output=output,
             keep_frames=keep_frames,
+            encode=encode,
             camera=camera,
+            camera_view=camera_view,
         )
         validate_animation(self, anim)
         if animation_id is None:
@@ -1212,7 +1231,7 @@ class Graph:
                     f"node {src} ({type(src_node).__name__}) has no event {src_port!r}"
                 )
             out_kind = event.kind
-            candidates: tuple[Kind, ...] = (out_kind,)
+            candidates: tuple[Kind, ...] = event.candidates()
         else:
             out_kind = src_node.output_kind()
             if out_kind is None:
@@ -1223,13 +1242,22 @@ class Graph:
             # matches (output_kind() stays the broadest, used below for
             # the Rule 2 currency checks and for port coloring).
             candidates = src_node.output_kinds()
-        # Rule 1: kind matching.
-        if not any(port_obj.accepts(kind) for kind in candidates):
+            if (
+                component is not None
+                and out_kind.currency == "dataset"
+                and not port_obj.multi
+                and not port_obj.resolves_component
+            ):
+                # The component arrives already extracted, as an array.
+                candidates = (Kind("primitive", "array"),)
+        # Rule 1: kind matching, permissive by adaptation
+        # (:func:`~_pva.base.adapters.admits`).
+        if not any(port_obj.admits(kind) for kind in candidates):
             accepted = ", ".join(str(k) for k in port_obj.accepted)
             offered = ", ".join(str(k) for k in candidates)
             raise TopologyError(
                 f"kind mismatch: {offered} not accepted by port "
-                f"{port!r} (accepts {accepted})"
+                f"{port!r} (accepts {accepted}, or anything adaptable to it)"
             )
         # Rule 2: currency restrictions.
         if out_kind.currency == "generator" and not isinstance(
@@ -1245,8 +1273,12 @@ class Graph:
                 "a render payload is consumable only by a Plotter; "
                 f"node {dst} is a {type(dst_node).__name__}"
             )
-        # Rule 3: at most one connection per (port, component) -- unless
-        # the port declares unlimited fan-in (multi).  Exception: a
+        # Rule 3: at most one connection per port -- unless the port
+        # declares unlimited fan-in (multi).  A port that resolves the
+        # component selection itself (``resolves_component``) keeps one
+        # connection per (port, component); every other port is occupied
+        # by any edge, since a component edge there is extracted and
+        # replaces the whole payload.  Exception: a
         # non-multi port whose accepted kinds are *all* generator
         # currency takes one handle regardless of quantity -- occupancy
         # ignores component there (a fileset's per-quantity dots are a
@@ -1262,6 +1294,11 @@ class Graph:
                     raise TopologyError(
                         f"port {port!r} of node {dst} takes one handle "
                         "regardless of quantity; disconnect first"
+                    )
+                if not port_obj.resolves_component:
+                    raise TopologyError(
+                        f"port {port!r} of node {dst} is occupied; "
+                        "disconnect first"
                     )
                 if edge.component == component:
                     raise TopologyError(
@@ -1403,9 +1440,56 @@ class Graph:
             self.recheck_cache(target.src)
         return target
 
+    def edge_route(self, edge: DataEdge) -> tuple[tuple[float, float], ...] | None:
+        """The waypoints routing ``edge`` on the canvas, or ``None`` for
+        the automatic route."""
+        return self._edge_routes.get(edge)
+
+    def set_edge_route(
+        self, edge: DataEdge, points: Iterable[tuple[float, float]] | None
+    ) -> None:
+        """Set (or, with ``None`` / no points, clear) ``edge``'s route.
+
+        Raises
+        ------
+        ValidationError
+            If ``edge`` is not in the graph or a point is not a finite
+            ``(x, y)`` pair.
+        """
+        if edge not in self._data_edges:
+            raise ValidationError(f"cannot route unknown edge {edge!r}")
+        if points is None:
+            self._edge_routes.pop(edge, None)
+            return
+        checked: list[tuple[float, float]] = []
+        for point in points:
+            try:
+                x, y = point
+            except (TypeError, ValueError):
+                raise ValidationError(
+                    f"route point must be an (x, y) pair; got {point!r}"
+                ) from None
+            if (
+                isinstance(x, bool)
+                or isinstance(y, bool)
+                or not isinstance(x, (int, float))
+                or not isinstance(y, (int, float))
+                or not math.isfinite(x)
+                or not math.isfinite(y)
+            ):
+                raise ValidationError(
+                    f"route point must be a finite (x, y) pair; got {point!r}"
+                )
+            checked.append((float(x), float(y)))
+        if checked:
+            self._edge_routes[edge] = tuple(checked)
+        else:
+            self._edge_routes.pop(edge, None)
+
     def _remove_edge(self, edge: DataEdge) -> None:
         """Drop ``edge`` from storage and both adjacency indexes."""
         self._event_deliveries.pop(edge, None)
+        self._edge_routes.pop(edge, None)
         self._data_edges.remove(edge)
         out_list = self._out.get(edge.src)
         if out_list is not None:
@@ -1583,10 +1667,12 @@ class Graph:
                 return True, engine
             return False, None
 
-        inputs, blocked = self._gather_inputs(node_id, _peek)
-        if blocked:
-            return False
         try:
+            inputs, blocked = self._gather_inputs(node_id, _peek)
+            if blocked:
+                return False
+            inputs = node.coerce_inputs(inputs)
+            inputs = adapt_inputs(node, inputs)
             inputs = node.apply_param_ports(inputs)
             node.refresh_domains(inputs)
         except Exception:  # noqa: BLE001 -- best-effort, stays stale
@@ -1603,7 +1689,7 @@ class Graph:
     def _port_kinds(self, dst: int, port: str) -> tuple[Kind, ...] | None:
         """The order-preserving union of every current producer's
         kind(s) into ``(dst, port)`` -- an event edge contributes its
-        event kind, a data edge its source's ``output_kinds()``;
+        event's candidate kinds, a data edge its source's ``output_kinds()``;
         ``None`` when ``port`` has no producer at all.  Component is
         ignored: every producer into ``port``, of any component, counts
         (a ``multi`` port's union keeps every remaining kind as edges
@@ -1621,7 +1707,7 @@ class Graph:
             if edge.src_port is not None:
                 event = src_node.events.get(edge.src_port)
                 candidates: tuple[Kind, ...] = (
-                    (event.kind,) if event is not None else ()
+                    event.candidates() if event is not None else ()
                 )
             else:
                 candidates = src_node.output_kinds()
@@ -1695,6 +1781,25 @@ class Graph:
         """The data edges into ``node_id``."""
         return list(self._in.get(node_id, ()))
 
+    def visible_inputs(self, node_id: int) -> tuple[str, ...]:
+        """The input port names ``node_id`` shows (card, group boundary,
+        pane), in ``inputs`` order: every non-quiet input, plus each
+        quiet port that is pinned, has a producer edge, or is named by
+        :meth:`~_pva.base.nodes.abc.Node.visible_ports`.  Presentation
+        only -- a hidden quiet port is still in ``node.inputs`` and
+        remains connectable."""
+        node = self._require(node_id)
+        relevant = node.visible_ports() or ()
+        fed = {edge.port for edge in self._in.get(node_id, ())}
+        return tuple(
+            name
+            for name, port in node.inputs.items()
+            if not port.quiet
+            or node.is_exposed(name)
+            or name in fed
+            or name in relevant
+        )
+
     def fan_out(self, node_id: int) -> int:
         """The node's downstream **consumer** count (SCHEMA, "Caching
         policy" trigger 1: "more than one downstream consumer").
@@ -1738,6 +1843,7 @@ class Graph:
         *,
         cancel: Callable[[], bool] | None = None,
         on_payload: Callable[[int, object], None] | None = None,
+        on_node_start: Callable[[int], None] | None = None,
     ) -> PassResult:
         """Run one demand-driven evaluation pass from ``roots``.
 
@@ -1747,8 +1853,9 @@ class Graph:
         recomputes from its inputs and is marked clean; a clean cached
         node returns its stored payload; a clean uncached node
         recomputes.  The ``inputs`` dict maps port name -> whole
-        upstream payload (component selection is applied inside the
-        consuming node's ``evaluate``); unconnected optional ports are
+        upstream payload, except that a component edge into a port that
+        does not resolve the selection itself delivers just that
+        component (:meth:`_gather_inputs`); unconnected optional ports are
         simply absent.  A generator's payload is its engine handle --
         that is what its consumers (materializers, engine-composing
         generators) receive.
@@ -1791,6 +1898,14 @@ class Graph:
             summarizes the payload, only forwards it.  The callback
             must not raise -- this is a documented contract, not
             enforced here (the caller's closure must be total).
+        on_node_start : callable, optional
+            Observation hook ``on_node_start(node_id)``, invoked on the
+            evaluating thread right after the cancellation checkpoint
+            and immediately before a node's computation begins, so only a
+            node that is actually about to compute reports (never a
+            cache hit, memo hit, or a skipped, blocked, or awaiting
+            node).  It must be cheap; an exception it raises propagates
+            out of :meth:`evaluate` like ``on_payload``'s.
 
         Returns
         -------
@@ -1828,7 +1943,7 @@ class Graph:
                 # A clean cached node returns its payload *before* any
                 # upstream pull -- the walk stops at the nearest cached
                 # ancestor (SCHEMA, "Caching policy"), so nothing above
-                # it is touched, recomputed, or flashed.
+                # it is touched, recomputed, or glows.
                 if not node.dirty and node.has_cache:
                     payload = node.cached_payload
                     memo[nid] = payload
@@ -1842,7 +1957,15 @@ class Graph:
                 # producer that is unavailable because it (or an
                 # ancestor) failed or was skipped.  A multi port's
                 # payloads collect into a list, in edge order.
-                inputs, blocked = self._gather_inputs(nid, resolve)
+                try:
+                    inputs, blocked = self._gather_inputs(nid, resolve)
+                except EvaluationError as exc:
+                    # A component edge whose extraction fails fails
+                    # this node, never the pass.
+                    node.mark_error(str(exc))
+                    result.failed[nid] = str(exc)
+                    unavailable.add(nid)
+                    return False, None
                 if result.canceled:
                     return False, None
                 if blocked == "awaiting":
@@ -1857,14 +1980,22 @@ class Graph:
                 if cancel is not None and cancel():
                     result.canceled = True
                     return False, None
-                # Implicit mesh-demotion seam (SCHEMA § dataset(mesh)):
-                # a mesh-native node overrides coerce_inputs to
-                # identity; every other node sees mesh inputs already
-                # demoted to their array form, for both the interface
-                # refresh below and evaluate() itself.
-                inputs = node.coerce_inputs(inputs)
+                if on_node_start is not None:
+                    on_node_start(nid)
                 start = time.perf_counter()
                 try:
+                    # Implicit mesh-demotion seam (SCHEMA §
+                    # dataset(mesh)): a mesh-native node overrides
+                    # coerce_inputs to identity; every other node sees
+                    # mesh inputs already demoted to their array form,
+                    # for both the interface refresh below and
+                    # evaluate() itself.  The adapter step follows
+                    # (:func:`~_pva.base.adapters.adapt_inputs`): a
+                    # payload the port does not accept as-is becomes
+                    # the array/number it can take, or fails the node
+                    # naming the port.
+                    inputs = node.coerce_inputs(inputs)
+                    inputs = adapt_inputs(node, inputs)
                     # Drive-port conversion (SCHEMA § parameter ports)
                     # runs inside this same try: a bad payload fails the
                     # node exactly like any other evaluate-time error.
@@ -1938,6 +2069,12 @@ class Graph:
             ``resolve_fn(src_id) -> (available, payload)`` for a data
             producer.
 
+        A component edge into a non-``multi`` port that does not resolve
+        the selection itself (``Port.resolves_component``) delivers just
+        that component, extracted as an `Array`
+        (:func:`~_pva.base.adapters.component_array`); every other edge
+        delivers the whole payload.
+
         Returns
         -------
         (inputs, blocked) : (dict, str or None)
@@ -1948,6 +2085,12 @@ class Graph:
             ``"skipped"`` (``resolve_fn`` reported a data producer
             unavailable) -- ``inputs`` is incomplete and must be
             discarded in either case.
+
+        Raises
+        ------
+        EvaluationError
+            When a component edge's extraction fails (a stale component
+            name, a mesh that cannot demote).
         """
         node = self._nodes[node_id]
         inputs: dict[str, Any] = {}
@@ -1963,8 +2106,16 @@ class Graph:
             port_obj = node.inputs.get(edge.port)
             if port_obj is not None and port_obj.multi:
                 inputs.setdefault(edge.port, []).append(payload)
-            else:
-                inputs[edge.port] = payload
+                continue
+            if (
+                edge.component is not None
+                and edge.src_port is None
+                and port_obj is not None
+                and not port_obj.resolves_component
+                and isinstance(payload, (GridDataset, StackDataset, MeshDataset))
+            ):
+                payload = component_array(payload, edge.component)
+            inputs[edge.port] = payload
         return inputs, None
 
     def _node_changed(self, node: Node, param: Parameter) -> None:

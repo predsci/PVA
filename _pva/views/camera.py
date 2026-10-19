@@ -55,19 +55,31 @@ checkbox-driven toggle: on, ``add_fixed_solar_north_observer(0.0)``
 which only guards a *missing* method).
 
 :meth:`apply_state` is the
-Camera pane's single Set button: pose + the chosen focus source
-(explicit / LOS / FOV) + p-angle + solar north, replacing the former
-pose-only Set plus the LOS/FOV rows' own per-row Apply buttons (still
-kept as :meth:`apply_los_view`/:meth:`apply_fov` for composition and
-their own tests).  The camera-state text overlay (former
-:meth:`set_overlay`) is removed outright -- the Camera node never had
-one, and the pane's ``include`` combo/Show checkbox added a second,
-divergent way to inspect state the node could not reach.
+Camera pane's apply: pose + the chosen focus source
+(explicit / LOS / FOV) + p-angle + solar north (:meth:`apply_los_view`/
+:meth:`apply_fov` stay available for composition).  The camera-state
+text overlay is gone -- the Camera node never had one, and the pane's
+``include`` combo/Show checkbox added a second, divergent way to
+inspect state the node could not reach.
 
 :meth:`reset` is the Camera pane's Reset button: fits the
 camera to the visible scene, replacing the VTK ``r`` key OnChar binding
 the app swallows (``suppress_char_events``).  It never touches the letterbox -- only an
 explicit-focus :meth:`apply_state` clears that.
+
+:meth:`set_wheel_mode` routes the mouse wheel to the view angle
+(position fixed) instead of the interactor style's dolly.  The
+observers live on the **raw** ``plotter.iren.interactor`` at priority
+1.0 and abort the style's own handler (the mechanism
+``suppress_char_events`` uses), so they hold across the trackball <->
+terrain style swap.  Neither interactor style raises
+``EndInteractionEvent`` for a view-angle zoom, so the handler raises it
+by hand and Follow / a Track Camera holder refresh as after a drag.
+With Solar north on, pyvista's terrain style dollies on the wheel
+without raising it either; a passive relay pair on the same raw
+interactor, at priority -1.0 (below every interactor style, so it runs
+after the style's handler regardless of registration order), raises it
+then.
 """
 
 from __future__ import annotations
@@ -78,6 +90,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..base.observer import (
+    WHEEL_MODES,
     check_pose,
     fov_to_los,
     los_aspect,
@@ -89,12 +102,21 @@ from ..base.observer import (
 
 __all__ = ["ObserverState", "CameraObserver"]
 
+#: One wheel notch in ``"view_angle"`` mode divides (forward) or
+#: multiplies (backward) ``camera.view_angle`` by this -- the same
+#: arithmetic as ``vtkCamera::Zoom``, done here so a stub camera needs
+#: no ``Zoom`` and the clamp is explicit.
+_WHEEL_ZOOM_FACTOR = 1.1
+#: ``camera.view_angle`` bounds (degrees) the wheel zoom clamps to
+#: (VTK's own clamp is [1e-8, 179]; a typed View angle is not clamped).
+_VIEW_ANGLE_LIMITS = (1.0, 170.0)
+
 
 @dataclass(frozen=True)
 class ObserverState:
     """A snapshot of ``ObserverMixin``'s pose, read by
     :meth:`CameraObserver.read` and applied by
-    :meth:`CameraObserver.apply_state` (the Camera pane's single Set)
+    :meth:`CameraObserver.apply_state` (the Camera pane's apply)
     or, pose fields only, by :meth:`CameraObserver.
     apply_pose`."""
 
@@ -114,6 +136,9 @@ class ObserverState:
     #: :func:`~_pva.base.observer.los_to_rmin` (pyvisual's own
     #: ``observer_fov_view`` has no getter).
     fov_rmin: float
+    #: ``camera.view_angle`` (degrees) -- the vertical view angle; what
+    #: the LOS view's ``|y1 - y0|`` becomes once applied.
+    view_angle: float
 
 
 class CameraObserver:
@@ -129,6 +154,8 @@ class CameraObserver:
         ``add_fixed_solar_north_observer`` / ``enable_trackball_style``,
         ``render``, and ``iren.add_observer`` / ``iren.remove_observer``
         -- default ``None`` (no plotter; every call is then a no-op).
+        ``iren.interactor`` (the raw VTK interactor) is optional: without
+        it the wheel routing degrades to ``False``.
     """
 
     def __init__(self, plotter: Any | None = None) -> None:
@@ -137,6 +164,9 @@ class CameraObserver:
         self._follow_callback: Callable[[ObserverState], None] | None = None
         self._follow_observer: Any = None
         self._solar_north_on = False
+        self._wheel_mode = "dolly"
+        self._wheel_tags: tuple[int, int] | None = None
+        self._relay_tags: tuple[int, int] | None = None
         #: The bound viewport's ``set_letterbox``, or ``None`` --
         #: injected by :meth:`set_plotter`, called by
         #: :meth:`apply_state` / :meth:`apply_los_view` /
@@ -169,7 +199,10 @@ class CameraObserver:
         old one first -- the Camera tab's own ``EndInteractionEvent``
         observer and fixed-solar-north style both live on a specific
         plotter and must never leak onto the next one.  Follow re-arms
-        itself immediately on the new plotter when it was on.
+        itself immediately on the new plotter when it was on.  The wheel
+        observers (and mode) are dropped like solar north -- the Camera
+        tab re-applies its per-Plotter memory -- and the terrain relay
+        pair is re-installed on the new plotter.
 
         ``letterbox`` (the new plotter's owning viewport's
         ``set_letterbox``, the Camera tab's own injection) always
@@ -180,9 +213,13 @@ class CameraObserver:
         likewise always replaces the remembered one."""
         self._detach_follow()
         self._detach_solar_north()
+        self._detach_wheel()
+        self._wheel_mode = "dolly"
+        self._detach_wheel_relay()
         self.plotter = plotter
         self._letterbox = letterbox
         self._frame = frame
+        self._attach_wheel_relay()
         if self._follow_on and plotter is not None:
             self._attach_follow()
 
@@ -231,7 +268,7 @@ class CameraObserver:
         ValueError
             The plotter's own pose is already degenerate (a non-finite
             component anywhere in ``position``/``focus``/``viewup``/
-            ``p_angle``/``los_view``/``fov_rmin`` -- pyvisual's roll-
+            ``p_angle``/``los_view``/``fov_rmin``/``view_angle`` -- pyvisual's roll-
             about-solar-north math (``p.observer_orientation``, read
             via :func:`~_pva.base.observer.read_orientation`) and its
             LOS-view math (``p.observer_los_view``, read via
@@ -258,6 +295,7 @@ class CameraObserver:
             p_angle=read_orientation(p),
             los_view=los_view,
             fov_rmin=los_to_rmin(los_view, position[0]),
+            view_angle=float(p.camera.view_angle),
         )
         if not all(
             math.isfinite(v)
@@ -268,6 +306,7 @@ class CameraObserver:
                 state.p_angle,
                 *state.los_view,
                 state.fov_rmin,
+                state.view_angle,
             )
         ):
             msg = "Camera pose is undefined (degenerate view); fields left unchanged."
@@ -286,7 +325,8 @@ class CameraObserver:
         roll property; skipped here for the same reason :meth:`
         apply_state`'s spherical branch skips it:
         this method has no production caller today, but a future one
-        must not be trapped by the two methods disagreeing).
+        must not be trapped by the two methods disagreeing).  The view
+        angle is not part of the pose: this method never writes it.
 
         Raises
         ------
@@ -314,14 +354,14 @@ class CameraObserver:
     def apply_state(
         self, state: ObserverState, *, focus_mode: str, solar_north: bool
     ) -> bool:
-        """The Camera pane's single Set: ``state``'s pose + the chosen
-        focus source + p-angle + solar north, then render once
-        (replaces the former pose-only Set plus the LOS/FOV rows' own
-        per-row Apply).
+        """The Camera pane's apply: ``state``'s pose + the chosen
+        focus source + p-angle + solar north, then render once.
 
-        Mirrors ``_PickArming.apply_camera``'s node-side apply order
-        (``views/viewport.py``): position, view-up; then, per
-        ``focus_mode``:
+        Follows ``_PickArming.apply_camera``'s node-side apply order
+        (``views/viewport.py``) -- position, then the focus source and
+        roll per ``focus_mode`` -- except that the pane also applies
+        the camera's current view-up before the roll (the node applies
+        no up); per ``focus_mode``:
 
         - ``"explicit"``: ``state.focus`` then ``state.p_angle`` via
           ``observer_orientation``, then the letterbox clears
@@ -341,6 +381,13 @@ class CameraObserver:
           letterbox then arms with
           :func:`~_pva.base.observer.los_aspect` of the applied
           ``los`` (always 1.0 for ``"fov"``).
+
+        ``state.view_angle`` is written directly in ``"explicit"`` mode
+        (and on a spherical viewport); in ``"los"``/``"fov"`` it is
+        ignored here: the applied LOS view sets ``camera.view_angle =
+        |y1 - y0|`` itself (``set_los_view_embedded``), and the Camera
+        tab rewrites the LOS/rmin row from the typed angle before
+        calling this.
 
         Solar north is (re-)applied last, idempotently, via
         :meth:`set_solar_north`.
@@ -370,12 +417,14 @@ class CameraObserver:
             self.plotter.camera.position = tuple(state.position)
             self.plotter.camera.up = tuple(state.viewup)
             self.plotter.camera.focal_point = tuple(state.focus)
+            self.plotter.camera.view_angle = state.view_angle
             self._apply_letterbox(None)
             return self._safe_call("render")
         check_pose(state.position, state.focus, focus_matters=focus_mode == "explicit")
         self.plotter.observer_position = state.position
         self.plotter.observer_viewup = state.viewup
         if focus_mode == "explicit":
+            self.plotter.camera.view_angle = state.view_angle
             self.plotter.observer_focus = state.focus
             set_orientation(self.plotter, state.p_angle)
             self._apply_letterbox(None)
@@ -402,7 +451,7 @@ class CameraObserver:
         explicit-focus :meth:`apply_state` clears it.
 
         ``reset_camera`` never touches roll/up, so a pose left
-        degenerate by an earlier Set stays degenerate here too --
+        degenerate by an earlier apply stays degenerate here too --
         :meth:`read`'s ``ValueError`` propagates unchanged."""
         if self.plotter is None:
             return None
@@ -447,14 +496,132 @@ class CameraObserver:
             return self._safe_call("add_fixed_solar_north_observer", 0.0)
         return self._safe_call("enable_trackball_style")
 
+    # -- scroll wheel (own priority-1.0 observers on the raw interactor) ----
+
+    @property
+    def wheel_mode(self) -> str:
+        """``"dolly"`` (default) or ``"view_angle"`` -- :meth:`set_wheel_mode`."""
+        return self._wheel_mode
+
+    def set_wheel_mode(self, mode: str) -> bool:
+        """Route the mouse wheel: ``"dolly"`` leaves the interactor style's
+        own zoom alone; ``"view_angle"`` installs a priority-1.0 observer
+        pair (``MouseWheelForwardEvent``/``MouseWheelBackwardEvent``) on
+        the **raw** ``plotter.iren.interactor`` that aborts the style's
+        handler (same mechanism as ``views/viewport.py``'s
+        ``suppress_char_events``, so it survives the terrain/trackball
+        style swaps), zooms the view angle (:meth:`zoom_view_angle`),
+        renders, and raises ``EndInteractionEvent`` on the interactor so
+        Follow and a Track Camera holder refresh exactly as after a drag.
+        Idempotent; the mode is remembered even when no raw interactor
+        is reachable (a stub, no plotter) -- returns ``False`` then, like
+        :meth:`set_solar_north`.  ``ValueError`` for an unknown mode."""
+        if mode not in WHEEL_MODES:
+            raise ValueError(f"wheel mode must be one of {list(WHEEL_MODES)}; got {mode!r}")
+        self._wheel_mode = mode
+        if mode == "view_angle":
+            return self._attach_wheel()
+        return self._detach_wheel()
+
+    def zoom_view_angle(self, factor: float) -> bool:
+        """One wheel notch: ``camera.view_angle /= factor`` clamped to
+        ``_VIEW_ANGLE_LIMITS`` (``factor > 1`` narrows = zoom in), or
+        ``camera.parallel_scale /= factor`` under parallel projection
+        (``vtkCamera::Zoom``'s rule); position/focal point untouched;
+        then render.  ``False`` with no plotter or no ``camera``."""
+        camera = getattr(self.plotter, "camera", None) if self.plotter is not None else None
+        if camera is None:
+            return False
+        if getattr(camera, "parallel_projection", False):
+            camera.parallel_scale = float(camera.parallel_scale) / factor
+        else:
+            lo, hi = _VIEW_ANGLE_LIMITS
+            camera.view_angle = min(hi, max(lo, float(camera.view_angle) / factor))
+        return self._safe_call("render")
+
+    def _raw_interactor(self) -> Any | None:
+        iren = getattr(self.plotter, "iren", None) if self.plotter is not None else None
+        return getattr(iren, "interactor", None) if iren is not None else None
+
+    def _attach_wheel(self) -> bool:
+        if self._wheel_tags is not None:
+            return True
+        raw = self._raw_interactor()
+        if raw is None:
+            return False
+        tags: list[int] = []
+
+        def _forward(obj: Any, _event: str) -> None:
+            self._on_wheel(obj, tags[0], _WHEEL_ZOOM_FACTOR)
+
+        def _backward(obj: Any, _event: str) -> None:
+            self._on_wheel(obj, tags[1], 1.0 / _WHEEL_ZOOM_FACTOR)
+
+        tags.append(raw.AddObserver("MouseWheelForwardEvent", _forward, 1.0))
+        tags.append(raw.AddObserver("MouseWheelBackwardEvent", _backward, 1.0))
+        self._wheel_tags = (tags[0], tags[1])
+        return True
+
+    def _on_wheel(self, raw: Any, tag: int, factor: float) -> None:
+        raw.GetCommand(tag).AbortFlagOn()
+        self.zoom_view_angle(factor)
+        raw.InvokeEvent("EndInteractionEvent")
+
+    def _detach_wheel(self) -> bool:
+        if self._wheel_tags is None:
+            return False
+        raw = self._raw_interactor()
+        if raw is not None:
+            for tag in self._wheel_tags:
+                raw.RemoveObserver(tag)
+        self._wheel_tags = None
+        return raw is not None
+
+    # -- terrain-style wheel relay (Solar north on: no EndInteractionEvent) --
+
+    def _attach_wheel_relay(self) -> bool:
+        """pyvista's terrain style (behind ``add_fixed_solar_north_observer``)
+        dollies on the wheel through a style-level observer that never
+        raises ``EndInteractionEvent``, so Follow/Track Camera miss wheel
+        zooms with Solar north on.  A passive pair on the raw interactor at
+        priority -1.0 -- below every interactor style's default 0.0, so it
+        runs after the style's handler (the dolly is done) whatever the
+        registration order -- raises it only while
+        :attr:`_solar_north_on` (the trackball style already raises its
+        own; the view-angle handler above aborts before this runs)."""
+        raw = self._raw_interactor()
+        if raw is None:
+            return False
+
+        def _relay(obj: Any, _event: str) -> None:
+            if self._solar_north_on:
+                obj.InvokeEvent("EndInteractionEvent")
+
+        self._relay_tags = tuple(
+            raw.AddObserver(event, _relay, -1.0)
+            for event in ("MouseWheelForwardEvent", "MouseWheelBackwardEvent")
+        )
+        return True
+
+    def _detach_wheel_relay(self) -> bool:
+        if self._relay_tags is None:
+            return False
+        raw = self._raw_interactor()
+        if raw is not None:
+            for tag in self._relay_tags:
+                raw.RemoveObserver(tag)
+        self._relay_tags = None
+        return raw is not None
+
     # -- follow (own EndInteractionEvent observer) --------------------------
 
     def set_follow(
         self, on: bool, callback: Callable[[ObserverState], None] | None = None
     ) -> bool:
-        """Toggle Follow: re-read the pose after every camera gesture
-        (``EndInteractionEvent``) and hand it to ``callback``.  Uses its
-        **own** observer on ``plotter.iren`` -- separate from
+        """Toggle Follow (the Camera pane keeps it always on): re-read
+        the pose after every camera gesture (``EndInteractionEvent``)
+        and hand it to ``callback``.  Uses its **own** observer on
+        ``plotter.iren`` -- separate from
         ``_PickArming``'s camera-event observer, so the two never
         clobber each other.  A gesture that leaves the pose degenerate
         (:meth:`read` raising ``ValueError``) is silently skipped --

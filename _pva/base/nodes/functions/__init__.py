@@ -55,8 +55,9 @@ from .mesh_filters import (
 from .pointclouds import (
     CartesianGridNode,
     FibonacciSphereNode,
-    SphericalGridNode,
+    SphericalWedgeNode,
 )
+from .nearest import NearestElementNode, NearestIndexNode
 from .reducers import ReducerNode
 from .registry_entries import (
     AUGMENTERS,
@@ -96,12 +97,14 @@ __all__ = [
     "SetScaleNode",
     "SetValuesNode",
     "SetTimeNode",
+    "NearestIndexNode",
+    "NearestElementNode",
     "StackSliceNode",
     "DownsampleNode",
     "UpsampleNode",
     "FibonacciSphereNode",
     "CartesianGridNode",
-    "SphericalGridNode",
+    "SphericalWedgeNode",
     "ReducerNode",
     "CalculusNode",
     "CrossNode",

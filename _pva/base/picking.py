@@ -1,15 +1,16 @@
-"""Pick-through hit bundles (SCHEMA § Plotter): the raw, plotter-space
-payload a pick firing carries between the viewport's VTK callback and
-the app boundary that converts it to the declared ``dataset(stack)``
-event payload.
+"""Pick payloads (SCHEMA § Plotter): what a pick firing carries between
+the viewport's VTK callback and the app boundary.
 
-A pick with "Pick through" off still reports exactly one hit (index 0,
-the nearest actor) -- every pick firing, on or off, always carries a
-``hit`` value array, so a downstream Accumulator never sees mixed
-value-key sets between an ordinary firing and a pick-through one.  Pick
-Point delivers one intersection point per hit actor along the ray,
-nearest first; Pick Mesh delivers every point of every crossed mesh,
-``hit`` naming that mesh's index (nearest mesh first).
+Pick Point delivers :class:`PickHits` -- the raw, plotter-space hits the
+boundary converts to the declared ``dataset(stack)`` event payload.  A
+Pick Point firing with "Pick through" off still reports exactly one hit
+(index 0, the nearest actor) -- every Pick Point firing, on or off,
+always carries a ``hit`` value array, so a downstream Accumulator never
+sees mixed value-key sets between an ordinary firing and a pick-through
+one; one intersection point per hit actor along the ray, nearest first.
+
+Pick Mesh delivers :class:`MeshPick` -- the picked Plot's source dataset
+in source form, fired verbatim (no conversion, no ``hit``).
 """
 
 from __future__ import annotations
@@ -24,7 +25,17 @@ from astropy import units as u
 from .dataset import StackDataset
 from .geometry import stack_from_rtp, stack_from_xyz
 
-__all__ = ["PickHits", "order_by_distance", "hits_to_stack"]
+__all__ = ["PickHits", "MeshPick", "order_by_distance", "hits_to_stack"]
+
+
+@dataclass(frozen=True)
+class MeshPick:
+    """One mesh-pick firing in source form: the Plot node the picked
+    actor belongs to and that Plot's resolved input dataset, the
+    payload the ``pick_mesh`` event fires verbatim."""
+
+    node_id: int
+    data: object
 
 
 @dataclass(frozen=True)
@@ -32,10 +43,9 @@ class PickHits:
     """One pick firing's raw hits in plotter space: ``points`` --
     ``(N, 3)`` float, one row per hit point -- and ``hit`` -- ``(N,)``
     int, the index of the hit each row belongs to (``0`` is always the
-    nearest).  Both pick modes deliver this: Pick Point's rows are one
-    intersection point per hit actor; Pick Mesh's rows are every point
-    of every hit mesh, with ``hit`` repeated once per mesh's point
-    count.
+    nearest).  Pick Point's rows are one intersection point per hit
+    actor; a multi-row group (see :meth:`concatenate`) repeats ``hit``
+    once per the group's point count.
     """
 
     points: np.ndarray
@@ -59,7 +69,7 @@ class PickHits:
 
     @classmethod
     def nearest(cls, points: Any) -> PickHits:
-        """An ``(N, 3)`` mesh's points, every row hit index 0 -- the
+        """An ``(N, 3)`` array's points, every row hit index 0 -- the
         nearest (and, with pick-through off, only) hit."""
         pts = np.asarray(points, dtype=float).reshape(-1, 3)
         return cls(pts, np.zeros(pts.shape[0]))
@@ -76,7 +86,7 @@ class PickHits:
 
     @classmethod
     def concatenate(cls, groups: Iterable[Any]) -> PickHits:
-        """Stack several point groups (one per hit mesh) into one
+        """Stack several point groups (one per hit) into one
         :class:`PickHits`, ``hit`` repeating that group's index once
         per row (``hit = repeat(i, len(group_i))``)."""
         points_list: list[np.ndarray] = []

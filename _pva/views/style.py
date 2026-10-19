@@ -15,8 +15,8 @@ surfaces" / "Node representation"):
   / clean / error / pending), drawn as colored text glyphs so state
   badges cannot be confused with the colored port dots.
 - :data:`FEEDBACK` -- the evaluation-feedback animation constants
-  (traveling evaluating-badge hue, completion-flash duration, persistent error
-  red).
+  (evaluation glow, traveling edge dot, completion fade duration, persistent
+  error red).
 - :func:`type_icon` -- NodeSpec icon keys resolved through qtawesome,
   degrading gracefully to a null :class:`QIcon`.
 - :data:`METRICS` / :data:`FONTS` / :data:`CANVAS_COLORS` -- canvas item
@@ -86,6 +86,7 @@ from ..base.nodes.abc import Kind
 from ..base.paths import cache_dir, config_dir, ensure_dir
 from ..base.registries import FAMILIES, NODE_REGISTRY
 from ..utils.typing import PathLike
+from .menu_corners import MenuCorners
 
 if TYPE_CHECKING:
     from PySide6.QtGui import QFontMetrics
@@ -157,6 +158,7 @@ __all__ = [
     "monospace_font",
     "bold_variant",
     "shadow_margin",
+    "paint_card_glow",
     "paint_card_shadow",
     "compact_field_width",
     "card_list_min_height",
@@ -313,6 +315,16 @@ EDGE_STYLES: dict[str, object] = {
     #: The angled path's corner-rounding radius; ``0`` gives sharp
     #: corners.
     "elbow_radius": 6.0,
+    #: Side of the square drawn at each break point of a hovered angled
+    #: link.
+    "waypoint_size": 6.0,
+    #: The Cut Connections line's pen width and dash pattern (drawn in
+    #: the error color).
+    "cut_width": 1.5,
+    "cut_dash_on": 4.0,
+    "cut_dash_off": 3.0,
+    #: Side of the knife icon drawn at the cut line's midpoint.
+    "cut_icon_size": 18.0,
 }
 
 
@@ -462,20 +474,29 @@ def aggregate_badge(badges: Iterable[str]) -> str:
 # ---------------------------------------------------------------------------
 
 #: Evaluation-feedback animation constants (SCHEMA, "GUI surfaces",
-#: Evaluation feedback): the traveling evaluating-badge hue on the evaluating
-#: node's incoming edges, the completion border flash, the persistent
-#: error red, and the pass-completion replay's stagger/cap (app.py).
+#: Evaluation feedback): the pulsing glow around the evaluating card
+#: (``glow*``), the traveling dot on its incoming edges (``dot*``; set
+#: ``edge_style = "dash"`` for the dashed-offset look in ``hue``), the
+#: completion fade (``flash_ms``) and the persistent error red.
 FEEDBACK: dict[str, object] = {
-    "hue": "#d5ad72",  # traveling hue -- matches the evaluating badge
+    "hue": "#d5ad72",  # dashed-edge hue -- matches the evaluating badge
     "error": "#b85e5e",  # persistent failure border
-    "flash_ms": 350,  # completion border-flash duration
-    "tick_ms": 40,  # dash-offset animation period
+    "flash_ms": 350,  # completion glow fade-out duration
+    "tick_ms": 40,  # animation period
     "dash_step": 1.0,  # dash-offset advance per tick (pen-width units)
     "dash_on": 3.0,  # feedback dash pattern: on (pen-width units)
     "dash_off": 3.0,  # feedback dash pattern: off (pen-width units)
     "width": 2.4,  # feedback pen width
-    "flash_stagger_ms": 90,  # ms between staggered completion flashes
-    "flash_cap": 40,  # max nodes flashed per pass replay
+    "glow": "#fff1b8",  # the evaluating card's glow and the edge dot
+    "glow_alpha": 0.9,  # glow opacity at full level
+    "glow_radius": 16.0,  # glow reach beyond the card (scene units)
+    "glow_period_ms": 1100,  # one pulse cycle
+    "glow_floor": 0.35,  # pulse minimum as a fraction of full level
+    "glow_layers": 6,  # stepped-alpha layers faking the blur
+    "edge_style": "dot",  # "dot" (traveling dot) or "dash" (dashed offset)
+    "dot_radius": 3.5,  # traveling dot core radius
+    "dot_glow_radius": 10.0,  # traveling dot halo radius
+    "dot_speed": 0.02,  # dot travel as a path fraction per nominal tick
 }
 
 # ---------------------------------------------------------------------------
@@ -485,6 +506,7 @@ FEEDBACK: dict[str, object] = {
 #: LogRecord severity -> hex color for the terminal pane.
 SEVERITY_COLORS: dict[str, str] = {
     "info": "#929aa2",
+    "warning": "#d5ad72",
     "error": "#d88787",
 }
 
@@ -498,7 +520,7 @@ SEVERITY_COLORS: dict[str, str] = {
 #: (module-level aliases like ``_M = style.METRICS`` still track
 #: stylesheet overrides -- it is mutated in place, never reassigned).
 METRICS: dict[str, float] = {
-    "node_width": 180.0,
+    "node_width": 192.0,
     "title_h": 26.0,
     "pad": 8.0,
     "port_r": 5.0,
@@ -550,6 +572,10 @@ METRICS: dict[str, float] = {
     "payload_header_h": 16.0,
     "payload_inset": 4.0,
     "plotter_diameter": 96.0,
+    #: The opacity-curve editor's drawn control-point radius and the
+    #: radius within which a click grabs one (``opacity_curve.py``).
+    "curve_point_r": 3.5,
+    "curve_hit_r": 9.0,
     #: The RTP Plotter card's "RTP" caption's inset from the circle's
     #: bottom edge (``canvas/plotter_item.py``).
     "plotter_caption_gap": 14.0,
@@ -585,6 +611,11 @@ METRICS: dict[str, float] = {
     #: Chrome QSS corner radius (chrome.qss token -- buttons, fields,
     #: the scroll-bar handle).
     "chrome_radius": 6.0,
+    #: ``QMenu`` popup corner radius (chrome.qss token), larger than
+    #: ``chrome_radius`` so a menu reads as a floating card.  The popup
+    #: window is made translucent on polish (``menu_corners.py``) so
+    #: the area outside the curve is clear rather than window-colored.
+    "menu_radius": 10.0,
     #: Chrome QSS border width, in px (chrome.qss token -- QToolTip,
     #: QTabBar tabs, QMenu, and the focus ring).
     "chrome_border_px": 1.0,
@@ -753,12 +784,20 @@ METRICS: dict[str, float] = {
     "settings_nav_width": 120.0,
     "settings_nav_row_h": 32.0,
     #: The Parameter combo's open-list kind badge (SCHEMA, "Macros";
-    #: ``views/macro_ui.py``'s ``KindBadgeDelegate``): corner radius,
-    #: inner padding, and the gap before the label text.
+    #: ``views/macro_ui.py``'s ``KindBadgeDelegate``) and the Terminal
+    #: header's unread-count pills (``chrome.qss``'s
+    #: ``QLabel[role="badge"]``): corner radius, inner padding, and the
+    #: gap before the label text.
     "badge_radius": 4.0,
     "badge_pad_h": 6.0,
     "badge_pad_v": 1.0,
     "badge_gap": 8.0,
+    #: The Terminal header's unread-count badges (``PaneHeader.
+    #: set_badges``): the circle's diameter.  A one-digit count is a
+    #: circle; a wider count grows into a pill of the same height and
+    #: end radius (``chrome.qss``'s ``@unread_badge_radius``, derived as
+    #: half of this).
+    "unread_badge_diameter": 16.0,
     #: A Macro card's one-keycap-per-key body row (SCHEMA, "Macros";
     #: ``views/macro_ui.py``'s ``MacroCard``): corner radius, inner
     #: padding, the gap between caps, and the bottom-border "keycap"
@@ -848,7 +887,7 @@ FONTS: dict[str, object] = {
     "sticky_title_size": 0,
     "sticky_title_bold": True,
     #: A sticky note's body point size.
-    "sticky_body_size": 9.0,
+    "sticky_body_size": 11.0,
     #: A hosted note's corner icon glyph point size (SCHEMA, "Notes").
     "sticky_icon_size": 9.0,
     #: The Parameter combo's open-list kind badge's pixel font size
@@ -866,7 +905,7 @@ CANVAS_COLORS: dict[str, str] = {
     "background": "#2a3036",
     #: The fine dot grid painted under the cards (``GraphView.
     #: drawBackground``); toggled by ``APP["show_grid"]``.
-    "grid_dot": "#3b434b",
+    "grid_dot": "#48515a",
     "card_fill": "#353c44",
     "card_border": "#4b545e",
     "title_text": "#0b0c0d",
@@ -903,6 +942,10 @@ CANVAS_COLORS: dict[str, str] = {
     "payload_fill": "#3e464f",
     "payload_border": "#69727c",
     "caption_text": "#aab2ba",
+    #: The opacity-curve editor's control-point fill and the fill of
+    #: the selected point (``opacity_curve.py``).
+    "curve_point_fill": "#e3b56b",
+    "curve_point_selected": "#ffffff",
     "derived_text": "#8fb5c7",
     #: The Plotter's ``events`` output dot fill (SCHEMA § Plotter) --
     #: distinct from the ordinary ``dataset`` port hue so the dot that
@@ -1005,7 +1048,16 @@ APP: dict[str, object] = {
     #: the frame reads as letterboxing, not a stray margin.
     "viewport_letterbox": "#0f1113",
     #: Whether ``GraphView.drawBackground`` paints the fine dot grid.
+    #: Edited from the Canvas pane's Grid card.
     "show_grid": True,
+    #: Snap node and collapsed-group drags, add-at-cursor placement and
+    #: nudges to the dot grid; only while ``show_grid`` is on.  Edited
+    #: from the Canvas pane's Grid card.
+    "snap_nodes": False,
+    #: Snap angled-link segment shifts and break points to the grid;
+    #: only while ``show_grid`` is on.  Edited from the Canvas pane's
+    #: Grid card.
+    "snap_links": False,
     #: The splash screen's "Loading..." dot-animation tick period, ms.
     "splash_tick_ms": 350,
     #: How long the splash stays up after the window is ready, ms
@@ -1024,7 +1076,7 @@ APP: dict[str, object] = {
     #: Macros ▸ Edit Macros…).
     "macro_editor_width": 720,
     "macro_editor_height": 480,
-    #: The Animate editor window's default size, in px (Capture ▸
+    #: The Animate editor window's default size, in px (File ▸ Export ▸
     #: Animate…).
     "animate_editor_width": 900,
     "animate_editor_height": 720,
@@ -1136,11 +1188,53 @@ def shadow_margin() -> float:
     """The extra halo a painted card shadow needs beyond the card's own
     rect, in scene units -- ``max(|offset_x|, |offset_y|) + blur``, read
     live from :data:`METRICS` on every call so an overridden stylesheet
-    is always reflected in a card's ``boundingRect()``."""
-    return max(
+    is always reflected in a card's ``boundingRect()``.  Never smaller
+    than the evaluation glow's reach (``FEEDBACK["glow_radius"]``)."""
+    shadow = max(
         abs(float(METRICS["shadow_offset_x"])),
         abs(float(METRICS["shadow_offset_y"])),
     ) + float(METRICS["shadow_blur"])
+    return max(shadow, float(FEEDBACK["glow_radius"]))  # type: ignore[arg-type]
+
+
+def paint_card_glow(
+    painter: QPainter,
+    rect: QRectF,
+    radius: float,
+    level: float,
+    *,
+    ellipse: bool = False,
+) -> None:
+    """Paint the evaluation glow around a card: ``FEEDBACK["glow_layers"]``
+    stepped-alpha fills in ``FEEDBACK["glow"]``, centered on ``rect``
+    (no offset) and grown outward up to ``FEEDBACK["glow_radius"]``,
+    their total opacity scaled by ``level`` (0..1).  A no-op at
+    ``level <= 0``.  Rounded-rect by default; an ellipse when
+    ``ellipse=True``."""
+    layers = int(FEEDBACK["glow_layers"])  # type: ignore[arg-type]
+    alpha = float(FEEDBACK["glow_alpha"]) * level  # type: ignore[arg-type]
+    if level <= 0 or layers <= 0 or alpha <= 0:
+        return
+    reach = float(FEEDBACK["glow_radius"])  # type: ignore[arg-type]
+    base_color = QColor(str(FEEDBACK["glow"]))
+    painter.save()
+    try:
+        painter.setPen(Qt.PenStyle.NoPen)
+        # Outermost first so the brighter inner layers stack on top.
+        for i in range(layers, 0, -1):
+            grow = reach * i / layers
+            layer_rect = rect.adjusted(-grow, -grow, grow, grow)
+            layer_color = QColor(base_color)
+            layer_color.setAlphaF(
+                max(0.0, min(1.0, alpha * (1 - (i - 1) / layers) / layers))
+            )
+            painter.setBrush(QBrush(layer_color))
+            if ellipse:
+                painter.drawEllipse(layer_rect)
+            else:
+                painter.drawRoundedRect(layer_rect, radius + grow, radius + grow)
+    finally:
+        painter.restore()
 
 
 def paint_card_shadow(
@@ -1204,7 +1298,6 @@ class CardPens:
     ghost_border: QPen
     selection_border: QPen
     feedback_error: QPen
-    feedback_hue: QPen
     control_border: QPen
     control_glyph: QPen
     chevron: QPen
@@ -1261,9 +1354,6 @@ def _build_pens() -> CardPens:
         ),
         feedback_error=QPen(
             QColor(str(FEEDBACK["error"])), float(METRICS["feedback_border_width"])
-        ),
-        feedback_hue=QPen(
-            QColor(str(FEEDBACK["hue"])), float(METRICS["feedback_border_width"])
         ),
         control_border=QPen(
             QColor(CANVAS_COLORS["control_border"]),
@@ -1488,6 +1578,7 @@ _METRIC_QSS_TOKENS: tuple[str, ...] = (
     "chrome_padding",
     "chrome_padding_wide",
     "chrome_radius",
+    "menu_radius",
     "chrome_border_px",
     "field_min_h",
     "combo_row_h",
@@ -1505,6 +1596,10 @@ _METRIC_QSS_TOKENS: tuple[str, ...] = (
     "keycap_pad_h",
     "keycap_pad_v",
     "keycap_shadow_px",
+    "badge_radius",
+    "badge_pad_h",
+    "badge_pad_v",
+    "unread_badge_diameter",
     "macro_card_pad",
     "param_card_pad",
 )
@@ -1642,7 +1737,7 @@ def chrome_tokens() -> dict[str, str]:
     ``chrome.qss`` (or :data:`_FALLBACK_QSS`) against.
 
     Every :data:`CHROME` key is a color token verbatim; ``severity_info``
-    / ``severity_error`` come from :data:`SEVERITY_COLORS`,
+    / ``severity_warning`` / ``severity_error`` come from :data:`SEVERITY_COLORS`,
     ``derived_text`` from :data:`CANVAS_COLORS`, and ``error_label_size``
     / ``keycap_size`` from :data:`FONTS` (as ``px``).  Metric tokens
     (:data:`_METRIC_QSS_TOKENS`) render as ``f"{int(v)}px"`` strings --
@@ -1652,7 +1747,9 @@ def chrome_tokens() -> dict[str, str]:
     (``field_min_h``) must have its padding and border subtracted
     (clamped at 0 -- a user override of ``field_min_h`` below
     ``2*field_pad_v + 2*chrome_border_px`` collapses the content box,
-    documented rather than guarded).  ``menu_button_pad_r`` is derived
+    documented rather than guarded).  ``unread_badge_radius`` is derived
+    too: half of ``unread_badge_diameter``, so the Terminal's unread
+    badges stay circular whatever diameter the stylesheet picks.  ``menu_button_pad_r`` is derived
     too: a dropdown tool button's right padding, ``button_pad_h +
     spin_arrow_w + chrome_padding``, so its chevron sits past the label
     with the ordinary edge inset.  ``arrow_up``/``arrow_down`` come
@@ -1665,12 +1762,14 @@ def chrome_tokens() -> dict[str, str]:
     """
     tokens: dict[str, str] = dict(CHROME)
     tokens["severity_info"] = SEVERITY_COLORS["info"]
+    tokens["severity_warning"] = SEVERITY_COLORS["warning"]
     tokens["severity_error"] = SEVERITY_COLORS["error"]
     tokens["derived_text"] = CANVAS_COLORS["derived_text"]
     tokens["error_label_size"] = f"{int(FONTS['error_label_size'])}px"  # type: ignore[arg-type]
     tokens["keycap_size"] = f"{int(FONTS['keycap_size'])}px"  # type: ignore[arg-type]
     for key in _METRIC_QSS_TOKENS:
         tokens[key] = f"{int(METRICS[key])}px"
+    tokens["unread_badge_radius"] = f"{int(METRICS['unread_badge_diameter']) // 2}px"
     field_content_h = max(
         0,
         int(METRICS["field_min_h"])
@@ -1822,11 +1921,14 @@ def apply_chrome(app: QApplication) -> None:
     font from ``FONTS["terminal_family"]``, independent of this.  Call
     once at startup, right after :func:`load_stylesheet` and before any
     widget is built, so every widget -- including popups such as the
-    Quick Add palette -- picks it up.
+    Quick Add palette -- picks it up.  Also installs
+    :class:`~_pva.views.menu_corners.MenuCorners`, the filter that
+    keeps a menu popup clear outside the stylesheet's rounded corners.
     """
     app.setStyle("Fusion")
     app.setPalette(build_palette())
     app.setStyleSheet(chrome_qss())
+    MenuCorners.install(app)
     load_app_fonts()
     family = str(FONTS["family"]).strip()
     if not family:
@@ -1854,19 +1956,24 @@ def apply_form_spacing(form: QFormLayout) -> None:
     form.setHorizontalSpacing(int(METRICS["form_label_spacing"]))
 
 
-def pack_row(row: QHBoxLayout) -> None:
+def pack_row(row: QHBoxLayout, *, stretch: bool = True) -> None:
     """Pack a multi-field form sub-row's items to the left.
 
     Applies the shared label/field spacing (``METRICS
-    ["form_label_spacing"]``) between the row's items, then appends a
-    trailing stretch -- without it, ``QFormLayout`` spreads a field
-    column's spare width *between* a sub-row's own items (the gap
-    between the Canvas tab's X field and its Y label, e.g.); with it,
+    ["form_label_spacing"]``) between the row's items, then (when
+    ``stretch``) appends a trailing stretch -- without it,
+    ``QFormLayout`` spreads a field column's spare width *between* a
+    sub-row's own items (the gap between the Canvas tab's X field and
+    its Y label, e.g.); with it,
     spare width goes to the row's right instead.  Every multi-field
-    sub-row in the Canvas and Camera tabs uses this.
+    sub-row in the Canvas and Camera tabs uses this.  Pass
+    ``stretch=False`` for rows whose fields share the line equally (the
+    Camera tab's Position / Focus / LOS vectors): the spacing is still
+    applied, but no spare-width stretch is added.
     """
     row.setSpacing(int(METRICS["form_label_spacing"]))
-    row.addStretch(1)
+    if stretch:
+        row.addStretch(1)
 
 
 def apply_pane_margins(layout: QLayout) -> None:

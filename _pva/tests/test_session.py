@@ -1,8 +1,8 @@
 """Tests for ``base/session.py``: the ``.pyv`` session file.
 
 Covers the full save -> load -> save round trip on a real graph (2.1
-node types), Snapshot payload sidecars, versioning (refuse-newer,
-refuse-older -- no migration machinery, ever), malformed-file errors,
+node types), Snapshot payload sidecars, versioning (older minors load,
+newer minors and other majors refused), malformed-file errors,
 extension handling, id-counter advance, and plain-data purity of the
 dumped YAML.
 """
@@ -35,7 +35,15 @@ if TYPE_CHECKING:
 from _pva.base import Array, GridDataset
 from _pva.base.nodes.constructors import GridScalarNode
 from _pva.base.nodes.functions.conditionals import ApplyNode
-from _pva.base.nodes.primitives import ArrayNode, ManualArrayNode, NumberNode
+from _pva.base.fileversion import FORMAT_VERSION
+from _pva.base.nodes.primitives import (
+    ArrayNode,
+    IntegerNode,
+    IntegerRangeNode,
+    IntegerVectorNode,
+    ManualArrayNode,
+    NumberNode,
+)
 from _pva.base.params import Parameter, ParameterSet, ParamKind
 from _pva.base.registries import register_node
 from _pva.base.session import (
@@ -312,6 +320,32 @@ def test_reader_source_dataset_and_file_round_trip(
         datafiles.reset_catalog()
 
 
+def test_mas_variable_blank_round_trips_as_absent(tmp_path: Path) -> None:
+    from _pva.base.nodes.readers import MASFileNode
+
+    graph = Graph()
+    node = MASFileNode()
+    graph.add_node(node)
+    target = save_session(graph, tmp_path / "blank")
+    saved = yaml.safe_load(target.read_text())
+    assert "variable" not in saved["nodes"][0].get("params", {})
+    restored = load_session(target).node(node.id)
+    assert restored.params["variable"].value is None
+
+    doc = _empty_doc()
+    doc["nodes"] = [
+        {
+            "id": 0,
+            "type": "MAS File",
+            "title": "MAS File",
+            "position": [0.0, 0.0],
+            "params": {"variable": ""},
+        }
+    ]
+    legacy = load_session(_write_doc(tmp_path, doc)).node(0)
+    assert legacy._engine_kwargs()["name"] is None
+
+
 def test_restore_admits_saved_multichoice_outside_seeded_choices(tmp_path: Path) -> None:
     """A freshly loaded node's payload-derived MULTICHOICE domain (a
     table or geometry reader's value-column selection) starts seeded
@@ -467,6 +501,30 @@ class TestCameraFocusModeRoundTrip:
         target = _write_doc(tmp_path, doc, "solar_north.pyv")
 
         with pytest.raises(SessionError, match="no parameter named 'solar_north'"):
+            load_session(target)
+
+    def test_document_with_up_param_is_refused(self, tmp_path: Path) -> None:
+        """``up`` was removed from the Camera node (no session
+        migration, per project rule) -- a saved document still carrying
+        it as a param fails to load rather than silently dropping it."""
+        doc = _empty_doc()
+        doc["nodes"] = [
+            {
+                "id": 1,
+                "type": "Camera",
+                "title": "Camera",
+                "position": [0.0, 0.0],
+                "cache_policy": "auto",
+                "params": {
+                    "position": [5.0, 0.5, 1.0],
+                    "active": True,
+                    "up": [0.0, 0.0, 1.0],
+                },
+            }
+        ]
+        target = _write_doc(tmp_path, doc, "up.pyv")
+
+        with pytest.raises(SessionError, match="no parameter named 'up'"):
             load_session(target)
 
     def test_document_with_zoom_param_is_refused(self, tmp_path: Path) -> None:
@@ -700,6 +758,41 @@ class TestDirectorySetRoundTrip:
         assert loaded_reader.params["pattern"].value == "{var}{seq:06d}.h5"
         loaded_read = loaded.node(read.id)
         assert loaded_read.inputs["reader"].component == "bt"
+
+    def test_reader_step_rows_and_exposed_time_port_round_trip(
+        self, tmp_path: Path
+    ) -> None:
+        from _pva.base import NODE_REGISTRY
+        from _pva.base.nodes.readers import MASFileNode
+
+        graph = Graph()
+        reader = MASFileNode()
+        reader.params.set("source", "directory")
+        reader.params.set("directory", str(tmp_path))
+        reader.params.set("pattern", "{var}{seq:06d}.h5")
+        reader.params.set("quantities", [{"name": "br"}])
+        reader.params.set("time_mode", "value")
+        reader.params.set("time_index", 7)
+        reader.params.set("time", "2024-03-01T12:00:00")
+        date_time = NODE_REGISTRY.get("DateTime").cls()
+        date_time.params.set("value", "2024-03-01T12:00:00")
+        graph.add_node(reader)
+        graph.add_node(date_time)
+        graph.expose_port(reader.id, "time")
+        graph.connect(date_time.id, reader.id, "time")
+
+        target = save_session(graph, tmp_path / "case")
+        loaded = load_session(target)
+
+        loaded_reader = loaded.node(reader.id)
+        assert loaded_reader.params["time_mode"].value == "value"
+        assert loaded_reader.params["time_index"].value == 7
+        assert loaded_reader.params["time"].value == "2024-03-01T12:00:00"
+        assert "time" in loaded_reader.exposed_ports
+        assert any(
+            edge.src == date_time.id and edge.dst == reader.id and edge.port == "time"
+            for edge in loaded.data_edges()
+        )
 
     def test_datetime_node_round_trips(self, tmp_path: Path) -> None:
         from _pva.base import NODE_REGISTRY
@@ -946,6 +1039,125 @@ class TestSymmetricRanges:
             load_session(target)
 
 
+# ---------------------------------------------------------------------------
+# Framed position VECTORs (display frame + per-component units)
+# ---------------------------------------------------------------------------
+
+
+class TestFrames:
+    @staticmethod
+    def _saved(tmp_path: Path, *, frame=None, units=None):
+        from _pva.base.nodes.shapes import SphereNode
+
+        graph = Graph()
+        node = SphereNode()
+        node.params.set("center", (2.0, 1.0, 0.5))
+        if frame is not None:
+            node.params["center"].set_frame(frame)
+        if units is not None:
+            node.params["center"].set_display_units(units)
+        graph.add_node(node)
+        target = save_session(graph, tmp_path / "case")
+        return node, target, yaml.safe_load(target.read_text(encoding="utf-8"))
+
+    def test_frame_and_display_units_round_trip(self, tmp_path: Path) -> None:
+        node, target, doc = self._saved(
+            tmp_path, frame="xyz", units=("km", None, None)
+        )
+        assert doc["nodes"][0]["frames"] == {"center": "xyz"}
+        assert doc["nodes"][0]["display_units"] == {"center": ["km", None, None]}
+
+        restored = load_session(target).node(node.id)
+        center = restored.params["center"]
+        assert center.frame == "xyz"
+        assert center.display_units == ("km", None, None)
+        assert center.value == (2.0, 1.0, 0.5)
+
+    def test_default_frame_omits_both_keys(self, tmp_path: Path) -> None:
+        node, target, doc = self._saved(tmp_path)
+        assert "frames" not in doc["nodes"][0]
+        assert "display_units" not in doc["nodes"][0]
+        center = load_session(target).node(node.id).params["center"]
+        assert center.frame == "rtp"
+        assert center.display_units is None
+
+    def test_keys_follow_symmetric_and_precede_cache_policy(
+        self, tmp_path: Path
+    ) -> None:
+        _node, _target, doc = self._saved(
+            tmp_path, frame="latlon", units=("km", None, None)
+        )
+        keys = list(doc["nodes"][0])
+        assert keys.index("params") < keys.index("frames")
+        assert keys.index("frames") < keys.index("display_units")
+        assert keys.index("display_units") < keys.index("cache_policy")
+
+    def _refused(self, tmp_path: Path, mutate, match: str) -> None:
+        _node, _target, doc = self._saved(tmp_path)
+        mutate(doc["nodes"][0])
+        stale = _write_doc(tmp_path, doc, "bad.pyv")
+        with pytest.raises(SessionError, match=match):
+            load_session(stale)
+
+    def test_unknown_frame_name_refused(self, tmp_path: Path) -> None:
+        self._refused(
+            tmp_path, lambda e: e.update(frames={"center": "polar"}), "polar"
+        )
+
+    def test_frames_on_unframed_param_refused(self, tmp_path: Path) -> None:
+        self._refused(
+            tmp_path, lambda e: e.update(frames={"nope": "xyz"}), "nope"
+        )
+        self._refused(
+            tmp_path, lambda e: e.update(frames={"radius": "xyz"}), "radius"
+        )
+
+    def test_display_units_wrong_family_refused(self, tmp_path: Path) -> None:
+        self._refused(
+            tmp_path,
+            lambda e: e.update(display_units={"center": ["deg", None, None]}),
+            "center",
+        )
+
+    def test_display_units_wrong_shape_refused(self, tmp_path: Path) -> None:
+        self._refused(
+            tmp_path,
+            lambda e: e.update(display_units={"center": ["km", None]}),
+            "center",
+        )
+        self._refused(
+            tmp_path,
+            lambda e: e.update(display_units={"center": "km"}),
+            "center",
+        )
+
+    def test_fingerprint_changes_on_frame_change(self) -> None:
+        from _pva.base.nodes.shapes import SphereNode
+
+        graph = Graph()
+        node = SphereNode()
+        graph.add_node(node)
+        before = session.session_fingerprint(graph)
+        node.params["center"].set_frame("latlon")
+        after_frame = session.session_fingerprint(graph)
+        assert after_frame != before
+        node.params["center"].set_display_units((None, "rad", None))
+        assert session.session_fingerprint(graph) != after_frame
+
+    def test_old_cartesian_grid_extent_refused(self, tmp_path: Path) -> None:
+        from _pva.base.nodes.functions import CartesianGridNode
+
+        graph = Graph()
+        graph.add_node(CartesianGridNode())
+        target = save_session(graph, tmp_path / "case")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        doc["nodes"][0].setdefault("params", {})["extent"] = 0.2
+        stale = _write_doc(tmp_path, doc, "stale.pyv")
+
+        with pytest.raises(SessionError, match="extent"):
+            load_session(stale)
+
+
 class TestPortSidesRoundTrip:
     """Per-node port sides (SCHEMA, "Node representation")
     -- the optional ``ports`` key."""
@@ -989,6 +1201,69 @@ class TestPortSidesRoundTrip:
 
         with pytest.raises(SessionError, match=str(node.id)):
             load_session(bad)
+
+    @staticmethod
+    def _saved_with_override(tmp_path: Path) -> tuple[Path, int]:
+        from _pva.base.nodes.functions.conditionals import ApplyNode
+
+        graph = Graph()
+        node = ApplyNode()
+        node.set_port_side("operand", "top")
+        graph.add_node(node)
+        return save_session(graph, tmp_path / "case"), node.id
+
+    def test_per_port_override_round_trips_beside_ports(self, tmp_path: Path) -> None:
+        target, node_id = self._saved_with_override(tmp_path)
+        entry = yaml.safe_load(target.read_text(encoding="utf-8"))["nodes"][0]
+        assert entry["port_sides"] == {"operand": "top"}
+        assert entry["ports"] == {"inputs": "left", "outputs": "right"}
+
+        restored = load_session(target).node(node_id)
+        assert restored.port_sides == {"operand": "top"}
+        assert restored.effective_input_side("operand") == "top"
+        assert restored.effective_input_side("x") == "left"
+
+    def test_no_overrides_writes_no_port_sides_key(self, tmp_path: Path) -> None:
+        graph = Graph()
+        graph.add_node(NumberNode())
+        target = save_session(graph, tmp_path / "case")
+        entry = yaml.safe_load(target.read_text(encoding="utf-8"))["nodes"][0]
+        assert "port_sides" not in entry
+
+    def test_absent_key_means_no_overrides(self, tmp_path: Path) -> None:
+        target, node_id = self._saved_with_override(tmp_path)
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        del doc["nodes"][0]["port_sides"]
+        stripped = _write_doc(tmp_path, doc, "stripped.pyv")
+        # The released build ignores the key: the same document with the
+        # key removed must load with the role defaults only.
+        restored = load_session(stripped).node(node_id)
+        assert restored.port_sides == {}
+        assert restored.input_side == "left"
+
+    @pytest.mark.parametrize(
+        "bad",
+        [["operand"], {"operand": 3}, {"operand": "diagonal"}, {"nope": "top"}],
+    )
+    def test_malformed_port_sides_raise_naming_the_node(
+        self, tmp_path: Path, bad
+    ) -> None:
+        target, node_id = self._saved_with_override(tmp_path)
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        doc["nodes"][0]["port_sides"] = bad
+        bad_file = _write_doc(tmp_path, doc, "bad_sides.pyv")
+        with pytest.raises(SessionError, match=str(node_id)):
+            load_session(bad_file)
+
+    def test_fingerprint_changes_after_a_port_override(self, tmp_path: Path) -> None:
+        from _pva.base.nodes.functions.conditionals import ApplyNode
+
+        graph = Graph()
+        node = ApplyNode()
+        graph.add_node(node)
+        before = session.session_fingerprint(graph)
+        node.set_port_side("x", "bottom")
+        assert session.session_fingerprint(graph) != before
 
     def test_fingerprint_changes_after_a_port_side_edit(self) -> None:
         graph, nodes = build_real_graph()
@@ -1197,6 +1472,29 @@ class TestHolderStateSidecar:
         doc = yaml.safe_load(target.read_text(encoding="utf-8"))
         (entry,) = doc["nodes"]
         assert "state" not in entry
+
+
+class TestOlderPickMeshHolder:
+    def test_older_format_session_with_a_stack_pick_mesh_holder_loads(
+        self, tmp_path: Path
+    ) -> None:
+        from _pva.base.nodes.holders import PickMeshHolder
+
+        graph = Graph()
+        node = PickMeshHolder()
+        graph.add_node(node)
+        node.store_cache(point_stack(3.0))
+        node.mark_clean()
+        target = save_session(graph, tmp_path / "case")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        major, minor, _ = CURRENT_VERSION.split(".")
+        if int(minor) == 0:
+            pytest.skip("format minor is 0; no older minor exists")
+        doc["version"] = f"{major}.{int(minor) - 1}.0"
+        target.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        copy = load_session(target).node(node.id)
+        assert copy.has_cache
+        np.testing.assert_allclose(copy.cached_payload.r.value, [3.0])
 
 
 class TestVectorAndColormapRoundTrip:
@@ -2204,49 +2502,103 @@ class TestAnimationsRoundTrip:
         loaded = load_session(bad)
         assert loaded.animations()[0].bitrate == DEFAULT_BITRATE
 
+    def test_animation_encode_is_written_and_defaults_true_when_absent(
+        self, tmp_path: Path
+    ) -> None:
+        graph, nodes = build_real_graph()
+        driver = Driver(
+            node_id=nodes["num"].id,
+            param="value",
+            component=None,
+            mode="range",
+            start=0.0,
+            stop=10.0,
+            steps=3,
+            values=(),
+        )
+        graph.add_animation("a", None, [driver], encode=False)
+        target = save_session(graph, tmp_path / "case")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        assert doc["animations"][0]["encode"] is False
+        assert load_session(target).animations()[0].encode is False
+        del doc["animations"][0]["encode"]
+        bad = _write_doc(tmp_path, doc, "no_encode.pyv")
+        assert load_session(bad).animations()[0].encode is True
+
 
 # ---------------------------------------------------------------------------
 # Versioning
 # ---------------------------------------------------------------------------
 
 
+class TestIntegerTwins:
+    """Integer node types are written as their float twin plus
+    ``dtype: integer`` and load back as the Integer class."""
+
+    @pytest.mark.parametrize(
+        ("cls", "twin"),
+        [
+            (IntegerNode, "Number"),
+            (IntegerRangeNode, "Range"),
+            (IntegerVectorNode, "Vector"),
+        ],
+    )
+    def test_round_trip(self, tmp_path: Path, cls, twin: str) -> None:
+        graph = Graph()
+        node = cls()
+        graph.add_node(node)
+        value = node.params["value"].value
+        target = save_session(graph, tmp_path / "case")
+        entry = yaml.safe_load(target.read_text(encoding="utf-8"))["nodes"][0]
+        assert (entry["type"], entry["dtype"]) == (twin, "integer")
+        loaded = load_session(target).node(node.id)
+        assert type(loaded) is cls
+        assert loaded.params["value"].value == value
+
+    def test_plain_number_has_no_dtype(self, tmp_path: Path) -> None:
+        graph = Graph()
+        graph.add_node(NumberNode())
+        target = save_session(graph, tmp_path / "case")
+        entry = yaml.safe_load(target.read_text(encoding="utf-8"))["nodes"][0]
+        assert entry["type"] == "Number"
+        assert "dtype" not in entry
+
+
 class TestVersioning:
-    """Pre-release, no-migrations policy (hard rule): a session file
-    whose ``(major, minor)`` differs from :data:`CURRENT_VERSION`'s --
-    older or newer -- is refused outright with a clear message; there
-    is no migration machinery to exercise."""
+    """Tolerant loading: a file with :data:`CURRENT_VERSION`'s major and an
+    equal or older minor loads; a newer minor or another major is refused
+    with a clear message."""
 
     def test_refuse_newer_minor(self, tmp_path: Path) -> None:
         doc = _empty_doc()
-        doc["version"] = "0.3.0"
+        doc["version"] = "1.99.0"
         bad = _write_doc(tmp_path, doc)
         with pytest.raises(SessionError) as excinfo:
             load_session(bad)
         message = str(excinfo.value)
-        assert "0.3.0" in message
+        assert "1.99.0" in message
         assert CURRENT_VERSION in message
 
-    def test_refuse_older_minor(self, tmp_path: Path) -> None:
+    def test_older_minor_loads(self, tmp_path: Path) -> None:
         doc = _empty_doc()
-        doc["version"] = "0.2.0"
-        bad = _write_doc(tmp_path, doc, "old.pyv")
-        with pytest.raises(SessionError) as excinfo:
-            load_session(bad)
-        message = str(excinfo.value)
-        assert "0.2.0" in message
-        assert CURRENT_VERSION in message
-        assert "no migrations" in message
+        major, minor, _ = CURRENT_VERSION.split(".")
+        if int(minor) == 0:
+            pytest.skip("format minor is 0; no older minor exists")
+        doc["version"] = f"{major}.{int(minor) - 1}.0"
+        target = _write_doc(tmp_path, doc, "old.pyv")
+        assert len(load_session(target)) == 0
 
-    def test_refuse_older_major(self, tmp_path: Path) -> None:
+    def test_refuse_other_major(self, tmp_path: Path) -> None:
         doc = _empty_doc()
-        doc["version"] = "1.0.0"
+        doc["version"] = "2.0.0"
         bad = _write_doc(tmp_path, doc, "major.pyv")
-        with pytest.raises(SessionError, match="no migrations"):
+        with pytest.raises(SessionError, match="2.0.0"):
             load_session(bad)
 
     def test_same_minor_other_patch_loads(self, tmp_path: Path) -> None:
         doc = _empty_doc()
-        doc["version"] = "0.1.99"
+        major, minor, _ = CURRENT_VERSION.split(".")
+        doc["version"] = f"{major}.{minor}.99"
         target = _write_doc(tmp_path, doc, "patch.pyv")
         graph = load_session(target)
         assert len(graph) == 0
@@ -2265,12 +2617,10 @@ class TestVersioning:
         with pytest.raises(SessionError, match="older format"):
             load_session(target)
 
-    def test_save_session_writes_app_version(self, tmp_path: Path) -> None:
-        import _pva
-
+    def test_save_session_writes_format_version(self, tmp_path: Path) -> None:
         target = save_session(Graph(), tmp_path / "case")
         doc = yaml.safe_load(target.read_text(encoding="utf-8"))
-        assert doc["version"] == _pva.__version__
+        assert doc["version"] == FORMAT_VERSION
 
     def test_current_version_loads(self, tmp_path: Path) -> None:
         target = _write_doc(tmp_path, _empty_doc())
@@ -2585,6 +2935,65 @@ class TestExposedPersistence:
             load_session(target)
 
 
+class TestQuietPortPersistence:
+    """A pinned quiet port rides the ``exposed`` key; a wire into an
+    unpinned quiet port needs no key at all."""
+
+    @staticmethod
+    def _plot_graph():
+        from _pva.base.nodes.leaves import PlotNode
+
+        graph = Graph()
+        colors = ManualArrayNode()
+        plot = PlotNode()
+        graph.add_node(colors)
+        graph.add_node(plot)
+        return graph, colors, plot
+
+    def test_pinned_quiet_port_round_trips_through_exposed(
+        self, tmp_path: Path
+    ) -> None:
+        graph, _, plot = self._plot_graph()
+        graph.expose_port(plot.id, "colors")
+        target = save_session(graph, tmp_path / "case")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        (entry,) = (e for e in doc["nodes"] if e["id"] == plot.id)
+        assert entry["exposed"] == ["colors"]
+        loaded = load_session(target)
+        assert loaded.node(plot.id).is_exposed("colors")
+        assert loaded.visible_inputs(plot.id) == ("in", "colors")
+
+    def test_unpinned_quiet_port_writes_no_exposed_key(self, tmp_path: Path) -> None:
+        graph, _, plot = self._plot_graph()
+        target = save_session(graph, tmp_path / "case")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        (entry,) = (e for e in doc["nodes"] if e["id"] == plot.id)
+        assert "exposed" not in entry
+
+    def test_edge_into_an_unpinned_quiet_port_loads_without_exposed(
+        self, tmp_path: Path
+    ) -> None:
+        graph, colors, plot = self._plot_graph()
+        graph.connect(colors.id, plot.id, "colors")
+        target = save_session(graph, tmp_path / "case")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        (entry,) = (e for e in doc["nodes"] if e["id"] == plot.id)
+        assert "exposed" not in entry
+        loaded = load_session(target)
+        assert not loaded.node(plot.id).is_exposed("colors")
+        assert loaded.visible_inputs(plot.id) == ("in", "colors")  # wired
+
+    def test_unknown_name_is_still_refused(self, tmp_path: Path) -> None:
+        graph, _, plot = self._plot_graph()
+        target = save_session(graph, tmp_path / "case")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        (entry,) = (e for e in doc["nodes"] if e["id"] == plot.id)
+        entry["exposed"] = ["in"]
+        target.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        with pytest.raises(SessionError, match="unknown port 'in'"):
+            load_session(target)
+
+
 class TestGraphFromDocument:
     def test_round_trip_equals_load_session_for_every_stock_template(self) -> None:
         from _pva.base.project_templates import stock_project_templates
@@ -2641,3 +3050,432 @@ class TestGraphFromDocument:
 
         session_document(graph, None)
         assert calls and calls[0] == "session document"  # ordinary: still enforced
+
+
+# ---------------------------------------------------------------------------
+# Viewport cameras
+# ---------------------------------------------------------------------------
+
+
+def _pose(x: float = 1.0) -> dict[str, object]:
+    return {
+        "position": [x, 2.0, 3.0],
+        "focal": [0.0, 0.0, 0.0],
+        "up": [0.0, 0.0, 1.0],
+        "view_angle": 30.0,
+        "parallel": False,
+    }
+
+
+def _viewport_graph() -> tuple[Graph, int, int, int]:
+    """The real graph plus two Plotters; returns (graph, main, extra, num)."""
+    from _pva.base.nodes.plotter import XYZPlotterNode
+
+    graph, nodes = build_real_graph()
+    main, extra = XYZPlotterNode(), XYZPlotterNode()
+    graph.add_node(main)
+    graph.add_node(extra)
+    return graph, main.id, extra.id, nodes["num"].id
+
+
+def _entry(plotter: object, **over: object) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "plotter": plotter,
+        "camera": _pose(),
+        "view": "fov",
+        "solar_north": False,
+        "letterbox": 1.0,
+    }
+    entry.update(over)
+    return entry
+
+
+def _doc_with(graph: Graph, entries: object) -> dict[str, object]:
+    doc = session_document(graph)
+    doc["viewports"] = entries
+    return doc
+
+
+class TestViewportsRoundTrip:
+    def test_writer_emits_empty_list_by_default(self, tmp_path: Path) -> None:
+        graph, *_ = _viewport_graph()
+        target = save_session(graph, tmp_path / "plain")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        assert doc["viewports"] == []
+        keys = list(doc)
+        assert keys.index("animations") < keys.index("viewports") < keys.index("camera")
+
+    def test_writer_shape_sorted_and_canonical(self, tmp_path: Path) -> None:
+        graph, main, extra, _ = _viewport_graph()
+        vcs = [
+            session.ViewportCamera(extra, _pose(2.0), "los", True, None),
+            session.ViewportCamera(main, _pose(1.0), "fov", False, 1.5),
+        ]
+        target = save_session(graph, tmp_path / "vp", viewports=vcs)
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        assert [e["plotter"] for e in doc["viewports"]] == sorted([main, extra])
+        first = doc["viewports"][0]
+        assert list(first) == [
+            "plotter",
+            "camera",
+            "view",
+            "solar_north",
+            "letterbox",
+            "wheel",
+        ]
+        assert list(first["camera"]) == [
+            "position",
+            "focal",
+            "up",
+            "view_angle",
+            "parallel",
+        ]
+        by_id = {e["plotter"]: e for e in doc["viewports"]}
+        assert by_id[main] == {
+            "plotter": main,
+            "camera": _pose(1.0),
+            "view": "fov",
+            "solar_north": False,
+            "letterbox": 1.5,
+            "wheel": "dolly",
+        }
+        assert by_id[extra]["letterbox"] is None
+        assert by_id[extra]["solar_north"] is True
+
+    def test_writer_emits_wheel_dolly_by_default(self, tmp_path: Path) -> None:
+        graph, main, *_ = _viewport_graph()
+        vcs = [session.ViewportCamera(main, _pose(), "fov", False, None)]
+        doc = yaml.safe_load(
+            save_session(graph, tmp_path / "w", viewports=vcs).read_text(encoding="utf-8")
+        )
+        assert doc["viewports"][0]["wheel"] == "dolly"
+
+    def test_round_trip_wheel_view_angle(self, tmp_path: Path) -> None:
+        graph, main, *_ = _viewport_graph()
+        vcs = [session.ViewportCamera(main, _pose(), "fov", False, None, wheel="view_angle")]
+        target = save_session(graph, tmp_path / "wa", viewports=vcs)
+        assert (
+            yaml.safe_load(target.read_text(encoding="utf-8"))["viewports"][0]["wheel"]
+            == "view_angle"
+        )
+        doc = session.read_session_document(target)
+        loaded = graph_from_document(doc, source=target)
+        assert session.viewports_from_document(doc, loaded, source=target)[0].wheel == "view_angle"
+
+    def test_absent_wheel_reads_as_dolly(self) -> None:
+        graph, main, *_ = _viewport_graph()
+        got = session.viewports_from_document(_doc_with(graph, [_entry(main)]), graph)
+        assert "wheel" not in _entry(main)
+        assert got[0].wheel == "dolly"
+
+    def test_round_trip_two_entries(self, tmp_path: Path) -> None:
+        graph, main, extra, _ = _viewport_graph()
+        vcs = [
+            session.ViewportCamera(main, _pose(1.0), "fov", True, 1.25),
+            session.ViewportCamera(extra, _pose(2.0), "explicit", False, None),
+        ]
+        target = save_session(graph, tmp_path / "rt", viewports=vcs)
+        doc = session.read_session_document(target)
+        loaded = graph_from_document(doc, source=target)
+        got = session.viewports_from_document(doc, loaded, source=target)
+        assert got == tuple(sorted(vcs, key=lambda v: v.plotter_id))
+        assert isinstance(load_session(target), Graph)
+
+    def test_missing_key_is_none(self) -> None:
+        graph, *_ = _viewport_graph()
+        doc = session_document(graph)
+        del doc["viewports"]
+        assert session.viewports_from_document(doc, graph) == ()
+
+    def test_non_list_refused(self, tmp_path: Path) -> None:
+        graph, *_ = _viewport_graph()
+        doc = _doc_with(graph, {"a": 1})
+        with pytest.raises(SessionError, match="'viewports' must be a list"):
+            session.viewports_from_document(doc, graph)
+        with pytest.raises(SessionError, match="'viewports' must be a list"):
+            load_session(_write_doc(tmp_path, doc))
+
+    def test_bad_entries_refused(self, tmp_path: Path) -> None:
+        graph, main, extra, num = _viewport_graph()
+        bad_pose = _pose()
+        bad_pose["position"] = [1.0, 2.0]
+        cases = [
+            ([_entry(9999)], "unknown node"),
+            ([_entry(num)], "not a Plotter"),
+            ([_entry(main), _entry(main)], "duplicate"),
+            ([_entry(main, view="sideways")], "'view' must be one of"),
+            ([_entry(main, solar_north="yes")], "'solar_north' must be a bool"),
+            ([_entry(main, letterbox=-1.0)], "'letterbox'"),
+            ([_entry(main, letterbox=0)], "'letterbox'"),
+            ([_entry(main, letterbox=float("nan"))], "'letterbox'"),
+            ([_entry(main, letterbox="wide")], "'letterbox'"),
+            ([_entry(main, wheel="zoom")], "'wheel' must be one of"),
+            ([_entry(main, extra=1)], "must be a mapping with keys"),
+            ([_entry(main, camera=bad_pose)], "camera 'position' must be a 3-list"),
+            ([_entry(main, camera={"position": [0, 0, 0]})], "'camera' must be a mapping"),
+            ([_entry("3")], "'plotter' must be a node id"),
+            (["nope"], "must be a mapping"),
+        ]
+        for i, (entries, match) in enumerate(cases):
+            doc = _doc_with(graph, entries)
+            with pytest.raises(SessionError, match=match):
+                session.viewports_from_document(doc, graph)
+            with pytest.raises(SessionError, match=match):
+                load_session(_write_doc(tmp_path, doc, f"bad{i}.pyv"))
+
+    def test_fingerprint_ignores_viewports(self) -> None:
+        graph, main, *_ = _viewport_graph()
+        before = session.session_fingerprint(graph)
+        # session_fingerprint takes no viewports: it is the same call either way
+        assert before == session.session_fingerprint(graph)
+        doc = session_document(
+            graph, viewports=[session.ViewportCamera(main, _pose(), "fov", False, None)]
+        )
+        assert doc["viewports"]
+        assert "viewports: []" in before
+
+    def test_unknown_plotter_raises_at_save(self) -> None:
+        graph, *_ = _viewport_graph()
+        with pytest.raises(SessionError, match="unknown node"):
+            session_document(
+                graph, viewports=[session.ViewportCamera(9999, _pose(), "fov", False, None)]
+            )
+
+    def test_checked_pose_entry_prefix(self) -> None:
+        from _pva.base.animation import checked_pose_entry
+
+        with pytest.raises(SessionError, match="^where here: 'camera' must be"):
+            checked_pose_entry({}, "where here")
+
+
+class TestRemovedReaderParams:
+    def test_saved_first_sequence_refused(self, tmp_path: Path) -> None:
+        """``first_sequence`` was removed from the directory group (no
+        session migration): a saved reader entry still carrying it
+        refuses to load."""
+        from _pva.base.nodes.readers import MASFileNode
+
+        graph = Graph()
+        graph.add_node(MASFileNode())
+        target = save_session(graph, tmp_path / "case")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        doc["nodes"][0]["params"]["first_sequence"] = 1
+        stale = _write_doc(tmp_path, doc, "stale.pyv")
+
+        with pytest.raises(SessionError, match="first_sequence"):
+            load_session(stale)
+
+
+class TestOpacityFunctionsEmbedding:
+    @staticmethod
+    def _plot_graph(value: str = "@ramp"):
+        from _pva.base.nodes.leaves import PlotNode
+
+        graph = Graph()
+        plot = PlotNode()
+        plot.params.set("opacity", value)
+        graph.add_node(plot)
+        return graph
+
+    @staticmethod
+    def _ramp(name: str = "ramp"):
+        from _pva.base.opacity_functions import OpacityFunction
+
+        return OpacityFunction(name, ((0.0, 0.0), (0.5, 0.9), (1.0, 1.0)), "smooth")
+
+    def test_writer_embeds_referenced_functions_only(self) -> None:
+        from _pva.base.opacity_functions import OpacityFunctions, set_library
+
+        set_library(
+            OpacityFunctions([self._ramp(), self._ramp("unused")], autosave=False)
+        )
+        doc = session_document(self._plot_graph())
+        assert [e["name"] for e in doc["opacity_functions"]] == ["ramp"]
+        assert doc["opacity_functions"][0]["interp"] == "smooth"
+
+    def test_unresolvable_name_is_skipped(self) -> None:
+        doc = session_document(self._plot_graph("@missing"))
+        assert doc["opacity_functions"] == []
+
+    def test_round_trip_registers_overlay_without_touching_disk(
+        self, tmp_path: Path, pva_home: Path
+    ) -> None:
+        from _pva.base.opacity_functions import (
+            OpacityFunctions,
+            clear_overlay,
+            opacity_functions_path,
+            resolve,
+            set_library,
+        )
+
+        set_library(OpacityFunctions([self._ramp()], autosave=False))
+        target = save_session(self._plot_graph(), tmp_path / "scene")
+        set_library(OpacityFunctions([], autosave=False))
+        clear_overlay()
+        assert resolve("ramp") is None
+        load_session(target)
+        assert resolve("ramp") == self._ramp()
+        assert not opacity_functions_path().exists()
+
+    def test_missing_key_is_tolerated(self, tmp_path: Path) -> None:
+        doc = _empty_doc()
+        doc.pop("opacity_functions", None)
+        assert load_session(_write_doc(tmp_path, doc)) is not None
+
+    def test_bad_entry_is_refused(self, tmp_path: Path) -> None:
+        doc = _empty_doc()
+        doc["opacity_functions"] = [{"name": "x", "points": [[0, 0]], "interp": "linear"}]
+        with pytest.raises(SessionError, match=r"opacity_functions\[0\]"):
+            load_session(_write_doc(tmp_path, doc))
+
+    def test_non_list_is_refused(self, tmp_path: Path) -> None:
+        doc = _empty_doc()
+        doc["opacity_functions"] = {"a": 1}
+        with pytest.raises(SessionError, match="opacity_functions"):
+            load_session(_write_doc(tmp_path, doc))
+
+    def test_byte_stable_save_load_save(self, tmp_path: Path) -> None:
+        from _pva.base.opacity_functions import OpacityFunctions, set_library
+
+        set_library(OpacityFunctions([self._ramp()], autosave=False))
+        first = save_session(self._plot_graph(), tmp_path / "a")
+        second = save_session(load_session(first), tmp_path / "a2")
+        assert first.read_text(encoding="utf-8") == second.read_text(encoding="utf-8")
+
+    def test_headless_style_load_resolves_without_a_library(
+        self, tmp_path: Path
+    ) -> None:
+        from _pva.base.nodes.leaves import PlotNode
+        from _pva.base.opacity_functions import (
+            OpacityFunctions,
+            clear_overlay,
+            set_library,
+        )
+        from _pva.tests.test_leaves import grid
+
+        set_library(OpacityFunctions([self._ramp()], autosave=False))
+        target = save_session(self._plot_graph(), tmp_path / "scene")
+        set_library(None)
+        clear_overlay()
+        graph = load_session(target)
+        (plot,) = [n for n in graph.nodes() if isinstance(n, PlotNode)]
+        spec = plot.evaluate({"in": grid(3, 4, 1)})
+        assert spec.passthrough["opacity"].shape == (128,)
+
+
+def test_reader_psi_data_utils_run_source_round_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from _pva.base import datafiles
+    from _pva.base.nodes.readers import MASFileNode
+
+    monkeypatch.setattr(
+        datafiles,
+        "registry_keys",
+        lambda: ("run/cor/mhd/br002.h5", "run/cor/mhd/rho002.h5"),
+    )
+    datafiles.reset_catalog()
+    try:
+        graph = Graph()
+        node = MASFileNode()
+        graph.add_node(node)
+        node.params.set("source", "psi-data-utils-run")
+        node.params.set("dataset", "MAS corona")
+        node.params.set("quantities", [{"name": "br"}, {"name": "rho"}])
+
+        target = save_session(graph, tmp_path / "case")
+        loaded = load_session(target)
+
+        restored = loaded.node(node.id)
+        assert restored.params["source"].value == "psi-data-utils-run"
+        assert restored.params["dataset"].value == "MAS corona"
+        assert [e["name"] for e in restored.params["quantities"].value] == [
+            "br",
+            "rho",
+        ]
+        assert restored.params["path"].is_blank
+        assert restored.params["directory"].is_blank
+        assert tuple(restored.params["quantities"].choices) == ("br", "rho")
+
+        from _pva.base.templates import (
+            instantiate_template,
+            template_from_doc,
+            template_from_graph,
+            template_to_doc,
+        )
+
+        tmpl = template_from_graph(graph, [node.id], "Run")
+        tmpl = template_from_doc(template_to_doc(tmpl))
+        (fresh,), _edges, _groups = instantiate_template(tmpl)
+        assert fresh.params["source"].value == "psi-data-utils-run"
+        assert fresh.params["dataset"].value == "MAS corona"
+        assert tuple(fresh.params["quantities"].choices) == ("br", "rho")
+    finally:
+        datafiles.reset_catalog()
+
+
+class TestEdgeRoutePersistence:
+    """An edge's optional ``route`` (angled-link break points): absent
+    when unset, round-tripped when set, a malformed value names the edge."""
+
+    @staticmethod
+    def _graph():
+        from _pva.base.nodes.leaves import CameraNode
+
+        graph = Graph()
+        array = ManualArrayNode()
+        array.params.set("values", "1,2,3")
+        camera = CameraNode()
+        graph.add_node(array)
+        graph.add_node(camera)
+        graph.expose_port(camera.id, "pos")
+        edge = graph.connect(array.id, camera.id, "pos")
+        return graph, array, camera, edge
+
+    def test_edge_without_route_loads_and_saves_without_one(
+        self, tmp_path: Path
+    ) -> None:
+        graph, _a, _c, edge = self._graph()
+        target = save_session(graph, tmp_path / "plain")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        assert "route" not in doc["edges"][0]
+        loaded = load_session(target)
+        (loaded_edge,) = loaded.data_edges()
+        assert loaded.edge_route(loaded_edge) is None
+        again = save_session(loaded, tmp_path / "again")
+        assert "route" not in yaml.safe_load(again.read_text(encoding="utf-8"))["edges"][0]
+
+    def test_route_round_trips_with_floats_preserved(self, tmp_path: Path) -> None:
+        graph, _a, _c, edge = self._graph()
+        graph.set_edge_route(edge, [(10.25, -3.5), (7.0, 1e-3)])
+        target = save_session(graph, tmp_path / "routed")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        assert doc["edges"][0]["route"] == [[10.25, -3.5], [7.0, 1e-3]]
+        loaded = load_session(target)
+        (loaded_edge,) = loaded.data_edges()
+        assert loaded.edge_route(loaded_edge) == ((10.25, -3.5), (7.0, 1e-3))
+        again = save_session(loaded, tmp_path / "routed2")
+        assert again.read_text(encoding="utf-8") == target.read_text(encoding="utf-8")
+
+    @pytest.mark.parametrize(
+        "bad", ["nope", [1.0, 2.0], [[1.0]], [[1.0, 2.0, 3.0]], [["a", 1.0]], [[True, 1.0]]]
+    )
+    def test_malformed_route_raises_naming_the_edge(
+        self, tmp_path: Path, bad: object
+    ) -> None:
+        graph, array, camera, _edge = self._graph()
+        target = save_session(graph, tmp_path / "bad")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        doc["edges"][0]["route"] = bad
+        target.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        with pytest.raises(SessionError, match=rf"edge {array.id} -> {camera.id}"):
+            load_session(target)
+
+    def test_non_finite_route_raises_naming_the_edge(self, tmp_path: Path) -> None:
+        graph, array, camera, _edge = self._graph()
+        target = save_session(graph, tmp_path / "inf")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        doc["edges"][0]["route"] = [[float("nan"), 1.0]]
+        target.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        with pytest.raises(SessionError, match=rf"edge {array.id} -> {camera.id}"):
+            load_session(target)

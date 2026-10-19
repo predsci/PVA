@@ -52,7 +52,7 @@ the next real save -- the loaded graph is live, but it is not yet
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -68,7 +68,15 @@ from ..base.nodes import primitives as _primitives  # noqa: F401
 from ..base.graph import Graph
 from ..base.nodes.leaves import CameraNode
 from ..base.nodes.plotter import XYZPlotterNode
-from ..base.session import load_session, save_session, session_fingerprint
+from ..base.opacity_functions import functions_from_document, library
+from ..base.session import (
+    ViewportCamera,
+    graph_from_document,
+    read_session_document,
+    save_session,
+    session_fingerprint,
+    viewports_from_document,
+)
 from ..models.graph import GraphModel
 from ..models.terminal import TerminalModel
 from ..utils.typing import PathLike
@@ -109,6 +117,17 @@ class SessionController(Controller):
         Plain hook ``(GraphModel)`` fired after a load or new-session
         replaced the model — the assembly rewires views and metrics
         here.
+    collect_viewports : callable or None
+        Plain hook ``() -> sequence of ViewportCamera`` called by
+        :meth:`save` (including ``as_copy``): the per-Plotter viewport
+        camera state, read from the live viewports at save time and
+        written as the document's ``viewports``.  Unset saves none.
+    restore_viewports : callable or None
+        Plain hook ``(sequence of ViewportCamera)`` called by
+        :meth:`load` after ``on_graph_replaced`` fired and before the
+        re-evaluation pass, when the file carries viewport entries.
+        Never called by :meth:`new_session` or
+        :meth:`replace_graph_for_history`.
     pass_trigger : callable or None
         Optional override for the Rule 7 re-evaluation trigger:
         ``pass_trigger()`` is called instead of
@@ -149,6 +168,8 @@ class SessionController(Controller):
         self.scheduler = scheduler
         self.dependents = tuple(dependents)
         self.on_graph_replaced: Callable[[GraphModel], None] | None = None
+        self.collect_viewports: Callable[[], Sequence[ViewportCamera]] | None = None
+        self.restore_viewports: Callable[[Sequence[ViewportCamera]], None] | None = None
         self.pass_trigger: Callable[[], None] | None = None
         self.rebind_trigger: Callable[[Graph, GraphModel], None] | None = None
         self.current_path: Path | None = None
@@ -216,7 +237,8 @@ class SessionController(Controller):
 
         def _save() -> Path:
             self._sync_active_camera()
-            return save_session(self.graph_model.base, path)
+            viewports = () if self.collect_viewports is None else self.collect_viewports()
+            return save_session(self.graph_model.base, path, viewports=viewports)
 
         ok, written = self.guard(_save, context="session save")
         if not ok:
@@ -260,9 +282,14 @@ class SessionController(Controller):
         """
 
         def _load() -> tuple[GraphModel, int | None]:
-            graph = load_session(path)
+            doc = read_session_document(path)
+            graph = graph_from_document(doc, source=path)
+            viewports = viewports_from_document(doc, graph, source=path)
+            self._import_opacity_functions(doc, path)
             camera = graph.active_camera_id
             fresh = self._replace_graph(graph)
+            if viewports and self.restore_viewports is not None:
+                self.restore_viewports(viewports)
             if self.pass_trigger is not None:
                 self.pass_trigger()
             elif self.scheduler is not None:
@@ -283,6 +310,15 @@ class SessionController(Controller):
                 self.log("info", f"session loaded: {Path(path)}")
             return loaded
         return None
+
+    def _import_opacity_functions(self, doc: dict, path: PathLike) -> None:
+        """Add the document's embedded opacity functions the library
+        lacks, logging the imported names on one line."""
+        added = library().import_missing(
+            functions_from_document(doc.get("opacity_functions"), str(path))
+        )
+        if added:
+            self.log("info", "imported opacity functions: " + ", ".join(added))
 
     # -- new session ---------------------------------------------------------
 

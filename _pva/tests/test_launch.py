@@ -390,3 +390,42 @@ class TestNoOpPaths:
         target = tmp_path / "does-not-exist.h5"
         opener.open_path(str(target))
         assert session.loaded_paths == []
+
+
+# ---------------------------------------------------------------------------
+# defer_launch_opens: the drain runs after the window's first show
+# ---------------------------------------------------------------------------
+
+
+class TestDeferLaunchOpens:
+    class _Window:
+        def __init__(self) -> None:
+            self.on_first_shown: list[Callable[[], None]] = []
+
+    class _App:
+        def __init__(self) -> None:
+            self.attached: list[object] = []
+
+        def attach_opener(self, opener: object) -> None:
+            self.attached.append(opener)
+
+    def test_nothing_is_attached_before_the_first_show(self, offscreen_qapp) -> None:
+        from _pva.run import defer_launch_opens
+
+        app, window = self._App(), self._Window()
+        defer_launch_opens(app, window)
+        assert app.attached == []
+        assert len(window.on_first_shown) == 1
+
+    def test_attaches_from_the_event_loop_after_first_shown(self, offscreen_qapp) -> None:
+        from PySide6.QtTest import QTest
+
+        from _pva.run import defer_launch_opens
+
+        app, window = self._App(), self._Window()
+        defer_launch_opens(app, window)
+        for callback in window.on_first_shown:  # showEvent runs these
+            callback()
+        assert app.attached == []  # deferred out of showEvent itself
+        QTest.qWait(30)
+        assert len(app.attached) == 1

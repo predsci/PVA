@@ -140,8 +140,8 @@ def test_vslice_refresh_domains_on_dimensionless_scale():
     n = VSliceNode()
     n.refresh_domains({"x": dimensionless_grid()})
     r_param = n.params["r"]
-    assert r_param.minimum == pytest.approx(1.0)
-    assert r_param.maximum == pytest.approx(2.5)
+    assert r_param.minimum == pytest.approx(1.0, abs=1e-4)
+    assert r_param.maximum == pytest.approx(2.5, abs=1e-4)
 
 
 def test_vslice_does_not_declare_stack_only_params():
@@ -291,8 +291,8 @@ class TestVSliceRefreshDomains:
         n = VSliceNode()
         n.refresh_domains({"x": scalar_grid()})
         r_param = n.params["r"]
-        assert r_param.minimum == pytest.approx(1.0)
-        assert r_param.maximum == pytest.approx(2.5)
+        assert r_param.minimum == pytest.approx(1.0, abs=1e-4)
+        assert r_param.maximum == pytest.approx(2.5, abs=1e-4)
         assert r_param.derived == (pytest.approx(1.0), pytest.approx(2.5))
 
     def test_derives_in_the_parameter_current_unit(self):
@@ -300,8 +300,8 @@ class TestVSliceRefreshDomains:
         n.params["theta"].set_unit("deg")
         n.refresh_domains({"x": scalar_grid()})
         theta = n.params["theta"]
-        assert theta.minimum == pytest.approx(np.degrees(0.5))
-        assert theta.maximum == pytest.approx(np.degrees(1.5))
+        assert theta.minimum == pytest.approx(np.degrees(0.5), abs=1e-3)
+        assert theta.maximum == pytest.approx(np.degrees(1.5), abs=1e-3)
         assert theta.derived == (
             pytest.approx(np.degrees(0.5)),
             pytest.approx(np.degrees(1.5)),
@@ -354,14 +354,14 @@ def test_vslice_unit_change_rederives_bounds_and_accepts_new_value():
     n = VSliceNode()
     n.refresh_domains({"x": scalar_grid()})
     r_param = n.params["r"]
-    assert r_param.minimum == pytest.approx(1.0)  # native R_sun bounds
-    assert r_param.maximum == pytest.approx(2.5)
+    assert r_param.minimum == pytest.approx(1.0, abs=1e-4)  # native R_sun bounds
+    assert r_param.maximum == pytest.approx(2.5, abs=1e-4)
 
     r_param.set_unit("AU")
     expected_lo = float(u.Quantity(1.0, u.R_sun).to(u.AU).value)
     expected_hi = float(u.Quantity(2.5, u.R_sun).to(u.AU).value)
-    assert r_param.minimum == pytest.approx(expected_lo)
-    assert r_param.maximum == pytest.approx(expected_hi)
+    assert r_param.minimum == pytest.approx(expected_lo, abs=1e-4)
+    assert r_param.maximum == pytest.approx(expected_hi, abs=1e-4)
     assert r_param.derived == (pytest.approx(expected_lo), pytest.approx(expected_hi))
 
     # A value valid under the new (AU) bounds is accepted -- it would
@@ -403,3 +403,31 @@ def test_surface_full_point_window_keeps_faces():
     out = n.evaluate({"x": _surface()})
     assert isinstance(out, SurfaceDataset)
     assert out.n_faces == 2
+
+
+def _grid_with_remeshed_phi() -> GridDataset:
+    return GridDataset(
+        u.Quantity([1.0, 1.5, 2.0, 2.5], u.R_sun),
+        u.Quantity([0.5, 1.0, 1.5], u.rad),
+        u.Quantity([9.3e-10, 1.0, 2.0, 3.0], u.rad),
+        {"br": u.Quantity(np.arange(48.0).reshape(4, 3, 4), u.G)},
+    )
+
+
+def test_vslice_window_typed_at_exact_zero_keeps_a_round_off_first_point():
+    n = VSliceNode()
+    n.params["phi"].set_unit("rad")
+    n.params.set("phi", (0.0, 1.5))
+    out = n.evaluate({"x": _grid_with_remeshed_phi()})
+    assert out.shape == (4, 3, 2)
+    np.testing.assert_allclose(out.p.value, [9.3e-10, 1.0])
+
+
+def test_vslice_bounds_admit_a_window_typed_at_exact_zero():
+    n = VSliceNode()
+    n.refresh_domains({"x": _grid_with_remeshed_phi()})
+    param = n.params["phi"]
+    param.set_unit("rad")
+    assert param.minimum < 0.0 < 9.3e-10  # the bound sits one tolerance below the data
+    assert param.derived == (pytest.approx(9.3e-10, abs=1e-12), pytest.approx(3.0))
+    param.set((0.0, 1.5))  # accepted, not rejected by a hard minimum of 9e-10

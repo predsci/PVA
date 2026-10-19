@@ -53,7 +53,7 @@ Vector Field (``[r, t, p: generator(reader)] -> generator(reader)``)
     heuristics.  Reuses Read (SCHEMA) rather than a dedicated
     materializer: ``subtype = "reader"``, same as a single-file reader
     or a fileset, so Vector Field's handle flows into the same Read
-    node (``materializers.ReadNode``) -- windows/``remesh``/time all
+    node (``materializers.ReadNode``) -- windows and ``remesh`` all
     forward exactly as they do for those.
 
 Engine identity
@@ -76,15 +76,16 @@ from typing import Any, ClassVar
 
 from ...vendor.cohoweb import INPUT_DATE_FORMAT, QUANTITY_CHOICES, SCID_CHOICES, SCKEYS
 from ..engines.fileset import FileSetEngine
-from ..engines.reader import ReaderEngine
+from ..engines.reader import ReaderEngine, main_mesh_axes
 from ..engines.spacecraft import SpacecraftEngine
 from ..engines.tracer import MAPFL_DEFAULTS, TracerEngine
 from ..engines.vector_field import _DEFAULT_RTOL, Member, VectorFieldEngine
 from ..errors import EngineError, ValidationError
 from ..params import ParamKind, Parameter, ParameterSet
-from ..primitives import FileRef, mjd_from_iso
+from ..primitives import FileRef
 from ..registries import register_node
 from ..timeaxis import SampleSpec
+from ..usedfiles import absolute, engine_files
 from .abc import GeneratorNode, Kind, Port
 
 __all__ = [
@@ -97,13 +98,6 @@ __all__ = [
 # ---------------------------------------------------------------------------
 # Tracer
 # ---------------------------------------------------------------------------
-
-
-#: Read-node-style sequence-selection params declared on Tracer ahead
-#: of its mapfl passthrough layer (module docstring, "time") -- never
-#: forwarded to ``TracerEngine.set_base_params`` (mapfl knows nothing
-#: about them).
-_TRACER_TIME_PARAM_NAMES: tuple[str, str, str] = ("time_mode", "time_index", "time")
 
 
 @register_node(
@@ -131,15 +125,13 @@ class TracerNode(GeneratorNode):
     right after; a build-time ``mapfl_params=`` kwarg would just be an
     immediately-superseded second push).
 
-    Time: while any port is wired to a directory set,
-    ``time_mode`` picks the sequence-selection strategy -- ``'index'``
-    (an axis position, ``time_index``) or ``'value'`` (a point in time,
-    ``time`` -- resolved to the *nearest* sequence only; unlike Read,
-    Tracer never blends two field triples).  A **same-source** time
-    step change (the resolved file changes but the identity key --
-    ``("file", path)`` for a plain reader, ``("fileset", directory,
-    pattern, quantity)`` for a directory set -- does not) swaps the
-    live subprocess's field paths via
+    Time: a Tracer has no time rows.  A port wired to a directory set
+    adopts the sequence that set's reader selected (the reader owns
+    the step rows), so a Tracer follows its readers' selected
+    sequences.  A **same-source** step change (the resolved file changes
+    but the identity key -- ``("file", path)`` for a plain reader,
+    ``("fileset", directory, pattern, quantity)`` for a directory set --
+    does not) swaps the live subprocess's field paths via
     :meth:`~_pva.base.engines.tracer.TracerEngine.set_paths`, **without
     a restart**; a genuine identity change (a rewired/reconfigured
     port, or a different quantity) still schedules the usual
@@ -147,7 +139,7 @@ class TracerNode(GeneratorNode):
     mark_identity_dirty`).
     """
 
-    __slots__ = ("_files", "_source_keys", "_any_fileset")
+    __slots__ = ("_files", "_source_keys")
 
     _PORTS: ClassVar[tuple[str, str, str]] = ("br", "bt", "bp")
 
@@ -165,12 +157,6 @@ class TracerNode(GeneratorNode):
         #: ``("fileset", directory, pattern, quantity)`` -- the class
         #: docstring's same-source/genuine-change distinction.
         self._source_keys: dict[str, tuple[Any, ...]] = {}
-        #: True while any port is currently wired to a
-        #: :class:`~_pva.base.engines.fileset.FileSetEngine` (cached by
-        #: :meth:`refresh_domains`; gates the time params' visibility
-        #: exactly like :class:`~_pva.base.nodes.materializers.
-        #: ReadNode`'s own ``_upstream``-derived gates).
-        self._any_fileset = False
 
     # -- declaration -------------------------------------------------------
 
@@ -185,39 +171,74 @@ class TracerNode(GeneratorNode):
         )
 
     def declare_params(self) -> ParameterSet:
-        params = ParameterSet(
-            (
-                Parameter(
-                    "time_mode",
-                    ParamKind.CHOICE,
-                    "index",
-                    choices=["index", "value"],
-                    label="Time Mode",
-                ),
-                Parameter(
-                    "time_index", ParamKind.INT, None, minimum=0, step=1, label="Time Index"
-                ),
-                Parameter("time", ParamKind.DATETIME, "", label="Time"),
-            )
-        )
+        params = ParameterSet(())
         params.seed_passthrough(MAPFL_DEFAULTS)
         return params
 
     def visible_params(self) -> tuple[str, ...]:
-        if not self._any_fileset:
-            return ()
-        if self.params["time_mode"].value == "index":
-            return ("time_mode", "time_index")
-        return ("time_mode", "time")
+        return ()
 
     # -- domains ---------------------------------------------------------
 
     def refresh_domains(self, inputs: dict[str, object]) -> None:
-        """Cache whether any port is currently wired to a directory
-        set (gates the time params' visibility, class docstring)."""
-        self._any_fileset = any(
-            isinstance(inputs.get(name), FileSetEngine) for name in self._PORTS
-        )
+        """Record the field mesh's radial extent on the engine."""
+        engine = self._engine
+        if engine is not None:
+            self._push_mesh_radii(engine, inputs)  # type: ignore[arg-type]
+
+    def _push_mesh_radii(self, engine: TracerEngine, inputs: dict[str, object]) -> None:
+        """Record the field mesh's main-mesh radial extent (PSI_rsun,
+        the file's own coordinate) on the engine, for its default
+        polarity-boundary radii.  Any
+        probe failure clears it -- never raises."""
+        try:
+            engine.set_mesh_radii(*self._radial_extent(inputs))
+        except Exception:  # noqa: BLE001 -- fall back to the mapfl domain
+            engine.set_mesh_radii(None)
+
+    def _field_reader(self, inputs: dict[str, object], name: str) -> object:
+        """The ``name`` port's reader-shaped payload (a fileset resolved
+        through its probe), or ``None`` when unwired/unprobeable."""
+        payload = inputs.get(name)
+        if isinstance(payload, FileSetEngine):
+            try:
+                return payload.probe(self.inputs[name].component)
+            except Exception:  # noqa: BLE001 -- treated as unknown
+                return None
+        return payload
+
+    def _radial_extent(self, inputs: dict[str, object]) -> tuple[float, float]:
+        """``(lo, hi)`` of the field mesh's radial scale (PSI_rsun): the
+        **actual** main-mesh scale (raw, unremeshed) of the first
+        ``br``/``bt``/``bp`` reader that is on the main mesh in r
+        (``bt``/``bp`` for a MAS B triplet), falling back to the ``br``
+        reader's remeshed (averaged half-mesh) extent when no member
+        reports a main r mesh."""
+        readers = [self._field_reader(inputs, name) for name in self._PORTS]
+        for reader in readers:
+            flags = main_mesh_axes(reader)
+            if flags and flags[0]:
+                return self._r_extent(reader, remesh=False)
+        return self._r_extent(readers[0], remesh=True)
+
+    @staticmethod
+    def _r_extent(payload: object, *, remesh: bool) -> tuple[float, float]:
+        """``(lo, hi)`` of ``payload``'s radial scale, in the file's own
+        radial coordinate (``PSI_rsun`` for a MAS file) -- never
+        converted: mapfl traces in the file's coordinates, so its
+        boundaries must be the raw scale endpoints (astropy's ``R_sun``
+        differs from PSI's by 0.043%, which would shift an exact 1.0 /
+        30.0 mesh to 1.0004 / 30.0129)."""
+        axis_domains = getattr(payload, "axis_domains", None)
+        if axis_domains is None:
+            raise EngineError("br payload carries no radial scale")
+        for domain in axis_domains(remesh=remesh):
+            if domain.name != "r":
+                continue
+            if domain.lo is None or domain.hi is None:
+                break
+            return float(domain.lo), float(domain.hi)
+        raise EngineError("br payload has no radial scale")
 
     # -- engine ------------------------------------------------------------
 
@@ -260,8 +281,7 @@ class TracerNode(GeneratorNode):
                     f"port {name!r} requires a MAS reader handle; got a "
                     "non-MAS directory-set quantity"
                 )
-            seq = self._resolve_sequence(payload)
-            file_ref = payload.reader(quantity, seq).file
+            file_ref = payload.reader(quantity).file
             return file_ref, ("fileset", payload.spec.directory, payload.spec.pattern, quantity)
         # mapfl needs a genuine MAS-format read: model == "mas" alone
         # cannot tell (a raw-mode engine also reports model == "mas"
@@ -277,24 +297,6 @@ class TracerNode(GeneratorNode):
                 f"{'a non-MAS reader' if isinstance(payload, ReaderEngine) else type(payload).__name__}"
             )
         return payload.file, ("file", payload.file.path)
-
-    def _resolve_sequence(self, payload: FileSetEngine) -> int:
-        """The on-disk sequence number ``time_mode`` selects on a
-        wired directory set: ``time_index`` (an axis position,
-        defaulting to 0) or the sequence nearest ``time`` (never
-        blended -- unlike Read, a Tracer swaps whole field files)."""
-        if self.params["time_mode"].value == "index":
-            sequences = payload.sequences
-            index = self.params["time_index"].effective
-            if index is None:
-                index = 0
-            if not (0 <= index < len(sequences)):
-                self._fail(f"time_index {index} outside 0..{len(sequences) - 1}")
-            return sequences[index]
-        iso = self.params["time"].effective
-        if iso is None:
-            self._fail("time is blank and no derived default is available")
-        return payload.time_axis.nearest(mjd_from_iso(iso)).index
 
     def _adopt_files(self, inputs: dict[str, object]) -> bool:
         """Adopt each port's current file, marking identity-dirty on a
@@ -336,15 +338,21 @@ class TracerNode(GeneratorNode):
         """
         swap = self._adopt_files(inputs)
         engine = self.engine
+        self._push_mesh_radii(engine, inputs)  # type: ignore[arg-type]
         if swap:
             engine.set_paths(  # type: ignore[attr-defined]
                 self._files["br"], self._files["bt"], self._files["bp"]
             )
-        forwarded = self.params.forwarded()
-        for name in _TRACER_TIME_PARAM_NAMES:
-            forwarded.pop(name, None)
-        engine.set_base_params(forwarded)  # type: ignore[attr-defined]
+        engine.set_base_params(self.params.forwarded())  # type: ignore[attr-defined]
         return engine  # type: ignore[return-value]
+
+    def used_files(self) -> tuple[tuple[str, str], ...]:
+        """The ``(port, absolute path)`` pairs of the adopted field files."""
+        return tuple(
+            (name, absolute(self._files[name].path))
+            for name in self._PORTS
+            if name in self._files
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -496,6 +504,11 @@ class VectorFieldNode(GeneratorNode):
             self.mark_identity_dirty()
         self._members = members
         return self.engine  # type: ignore[return-value]
+
+    def used_files(self) -> tuple[tuple[str, str], ...]:
+        """The ``(r|t|p, absolute path)`` pairs of the member files
+        (``()`` before the engine exists)."""
+        return engine_files(self._engine)
 
     def build_engine(self) -> VectorFieldEngine:
         if self._members is None:

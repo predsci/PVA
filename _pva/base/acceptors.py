@@ -13,7 +13,7 @@ pays once at startup (the Nodes-menu icon lookup does the same).
 :func:`source_kinds` is shared by the canvas (the right-click branch)
 and the keyboard shortcut path, so they never disagree about which
 kind(s) a given node's output currently carries.  :func:`acceptors_for`
-applies Rule 1 (kind matching, first declared accepting port only) and
+applies Rule 1 (kind matching with adaptation, first declared accepting port only) and
 Rule 2 (currency restrictions) exactly as
 :meth:`~_pva.base.graph.Graph.check_connect` would, without mutating
 anything.  :func:`split_for_menu` is the flat-section-plus-"More"
@@ -22,6 +22,7 @@ partition the menu builder renders.
 
 from __future__ import annotations
 
+from .adapters import admits
 from .errors import ValidationError
 from .nodes.abc import GeneratorNode, Kind, MaterializerNode, kind_of
 from .nodes.holders import EventHolderNode
@@ -106,7 +107,7 @@ def input_port_table(
     return table
 
 
-def source_kinds(node: object) -> tuple[Kind, ...]:
+def source_kinds(node: object, component: str | None = None) -> tuple[Kind, ...]:
     """The kind(s) ``node``'s output currently carries, shared by the
     canvas context-menu branch and the keyboard-shortcut path so they
     never disagree (module docstring).
@@ -118,7 +119,19 @@ def source_kinds(node: object) -> tuple[Kind, ...]:
     -- falls back to the static kinds below); otherwise every kind the
     node's output may take (:meth:`~_pva.base.nodes.abc.Node.
     output_kinds`, Rule 1's polymorphic-output candidates).
+
+    With a ``component`` on a dataset-currency source (a component dot's
+    drag) the kind is ``primitive(array)`` instead: a port that does not
+    resolve the selection itself receives the component already
+    extracted.
     """
+    kinds = _output_kinds(node)
+    if component is not None and any(k.currency == "dataset" for k in kinds):
+        return (Kind("primitive", "array"),)
+    return kinds
+
+
+def _output_kinds(node: object) -> tuple[Kind, ...]:
     if node.output_kind() is None:  # type: ignore[attr-defined]
         return ()
     if node.has_cache:  # type: ignore[attr-defined]
@@ -139,7 +152,7 @@ def _first_accepting_port(
     kind, not the whole candidate tuple)."""
     for port_name, accepted in ports:
         for kind in kinds:
-            if any(a.matches(kind) for a in accepted):
+            if admits(accepted, kind):
                 return port_name, kind
     return None
 

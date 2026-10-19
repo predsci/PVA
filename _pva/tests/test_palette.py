@@ -12,6 +12,14 @@ from _pva.base.nodes import (  # noqa: F401 -- populate NODE_REGISTRY
     snapshot,
 )
 from _pva.base import NODE_REGISTRY
+from _pva.base.paths import groups_dir
+from _pva.base.templates import (
+    Template,
+    TemplateNode,
+    save_template,
+    stock_groups,
+    user_groups,
+)
 from _pva.views import palette
 from _pva.views import menu_tree
 from _pva.tests.helpers import all_actions
@@ -19,7 +27,7 @@ from _pva.tests.helpers import all_actions
 
 def _rank(query: str, limit=None) -> list[str]:
     entries = palette.palette_entries(NODE_REGISTRY)
-    return [e.type_name for e in palette.rank_entries(query, entries, limit)]
+    return [e.name for e in palette.rank_entries(query, entries, limit)]
 
 
 class TestPaletteEntries:
@@ -27,21 +35,21 @@ class TestPaletteEntries:
         # One definition of addable: the palette offers exactly what
         # the menu does, the Snapshot type excluded.
         entries = palette.palette_entries(NODE_REGISTRY)
-        assert {e.type_name for e in entries} == set(
-            all_actions(menu_tree(NODE_REGISTRY))
-        )
-        assert "Snapshot" not in {e.type_name for e in entries}
+        assert {e.name for e in entries} == set(all_actions(menu_tree(NODE_REGISTRY)))
+        assert {e.kind for e in entries} == {"node"}
+        assert all(e.key == e.name for e in entries)
+        assert "Snapshot" not in {e.name for e in entries}
 
     def test_entries_keep_registry_order(self):
         entries = palette.palette_entries(NODE_REGISTRY)
-        names = [e.type_name for e in entries]
+        names = [e.name for e in entries]
         assert names == [n for n in NODE_REGISTRY if n in set(names)]
 
     def test_entry_context_is_the_menu_path(self):
         entry = next(
             e
             for e in palette.palette_entries(NODE_REGISTRY)
-            if e.type_name == "GridVector"
+            if e.name == "GridVector"
         )
         assert entry.context == "Datasets / Grid / Vector"
         assert entry.label.startswith("GridVector")
@@ -120,8 +128,96 @@ class TestRankEntries:
 
     def test_ties_keep_registry_order(self):
         entries = [
-            palette.PaletteEntry("Alpha", ("X",)),
-            palette.PaletteEntry("Alpha", ("Y",)),
+            palette.PaletteEntry("node", "Alpha", "Alpha", ("X",)),
+            palette.PaletteEntry("node", "Alpha2", "Alpha", ("Y",)),
         ]
         ranked = palette.rank_entries("alpha", entries)
         assert [e.menu_path for e in ranked] == [("X",), ("Y",)]
+
+
+def _entry(kind: str, key: str, name: str, path=("X",)) -> palette.PaletteEntry:
+    return palette.PaletteEntry(kind, key, name, tuple(path))
+
+
+class TestGroupEntries:
+    def test_stock_tree_yields_group_entries(self):
+        entries = palette.palette_group_entries(stock_groups(), user_groups())
+        mas = next(e for e in entries if e.key == "stock:Readers/mas_reader")
+        assert mas.kind == "group"
+        assert mas.name == "MAS Reader"
+        assert mas.menu_path == ("Stock", "Readers")
+        assert mas.favorite_key == ("group", "stock:Readers/mas_reader")
+
+    def test_saved_template_under_saved(self):
+        directory = groups_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        save_template(
+            Template(
+                name="My Thing",
+                nodes=(TemplateNode(type="File", title="File", position=(0.0, 0.0)),),
+                edges=(),
+            ),
+            directory,
+        )
+        entries = palette.palette_group_entries(stock_groups(), user_groups())
+        mine = next(e for e in entries if e.name == "My Thing")
+        assert mine.menu_path == ("Saved",)
+        assert mine.key.startswith("user:")
+
+    def test_group_entries_rank_by_name_before_path(self):
+        entries = [
+            _entry("group", "stock:a", "Zebra", ("Stock", "Readers")),
+            _entry("group", "stock:b", "Readers Helper", ("Stock", "Misc")),
+        ]
+        ranked = palette.rank_entries("readers", entries)
+        assert [e.name for e in ranked] == ["Readers Helper", "Zebra"]
+
+
+class TestSectioned:
+    def _entries(self):
+        return [
+            _entry("node", "Slice", "Slice"),
+            _entry("node", "Sphere", "Sphere"),
+            _entry("node", "Surface", "Surface"),
+            _entry("node", "Tracer", "Tracer"),
+            _entry("group", "stock:g1", "Slice Group"),
+            _entry("group", "stock:g2", "Other"),
+        ]
+
+    def test_section_order_and_empty_sections_omitted(self):
+        sections = palette.sectioned_results("", self._entries(), [])
+        assert [t for t, _ in sections] == ["Nodes", "Groups"]
+        only_nodes = palette.sectioned_results("", self._entries()[:4], [])
+        assert [t for t, _ in only_nodes] == ["Nodes"]
+
+    def test_favorites_first_and_also_in_home_section(self):
+        favorites = [("node", "Tracer")]
+        sections = dict(palette.sectioned_results("", self._entries(), favorites))
+        assert [e.name for e in sections["Favorites"]] == ["Tracer"]
+        assert "Tracer" in [e.name for e in sections["Nodes"]]
+        titles = [t for t, _ in palette.sectioned_results("", self._entries(), favorites)]
+        assert titles == ["Favorites", "Nodes", "Groups"]
+
+    def test_empty_query_keeps_store_order(self):
+        favorites = [("node", "Tracer"), ("group", "stock:g2"), ("node", "Slice")]
+        sections = dict(palette.sectioned_results("", self._entries(), favorites))
+        assert [e.name for e in sections["Favorites"]] == ["Tracer", "Other", "Slice"]
+
+    def test_favorites_uncapped_home_sections_capped_per_section(self):
+        entries = [_entry("node", f"N{i}", f"N{i}") for i in range(8)]
+        entries += [_entry("group", f"stock:g{i}", f"G{i}") for i in range(8)]
+        favorites = [("node", f"N{i}") for i in range(5)]
+        sections = dict(palette.sectioned_results("", entries, favorites, limit=3))
+        assert len(sections["Favorites"]) == 5
+        assert len(sections["Nodes"]) == 3
+        assert len(sections["Groups"]) == 3
+
+    def test_query_filters_every_section(self):
+        favorites = [("node", "Tracer"), ("node", "Slice")]
+        sections = dict(palette.sectioned_results("slice", self._entries(), favorites))
+        assert [e.name for e in sections["Favorites"]] == ["Slice"]
+        assert [e.name for e in sections["Nodes"]] == ["Slice"]
+        assert [e.name for e in sections["Groups"]] == ["Slice Group"]
+
+    def test_no_match_no_sections(self):
+        assert palette.sectioned_results("zzzz", self._entries(), [("node", "Slice")]) == []

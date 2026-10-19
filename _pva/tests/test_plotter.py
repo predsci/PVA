@@ -172,8 +172,41 @@ class TestShape:
     def test_declares_the_three_events(self):
         node = PlotterNode()
         assert set(node.events) == {"pick_point", "pick_mesh", "camera"}
-        for event in node.events.values():
-            assert event.kind == Kind("dataset", "stack")
+        assert node.events["pick_point"].kind == Kind("dataset", "stack")
+        assert node.events["camera"].kind == Kind("dataset", "stack")
+        assert node.events["pick_mesh"].kind == Kind("dataset")
+
+    def test_pick_mesh_event_lists_the_five_candidate_kinds(self):
+        event = PlotterNode().events["pick_mesh"]
+        assert event.candidates() == (
+            Kind("dataset"),
+            Kind("dataset", "stack"),
+            Kind("dataset", "grid"),
+            Kind("dataset", "surface"),
+            Kind("dataset", "mesh"),
+        )
+
+    def test_port_kinds_of_a_plot_wired_from_pick_mesh_are_the_candidates(self):
+        from _pva.base import Graph
+        from _pva.base.nodes.holders import MESH_EVENT_KINDS
+        from _pva.base.nodes.leaves import PlotNode
+
+        graph = Graph()
+        plotter, plot = PlotterNode(), PlotNode()
+        graph.add_node(plotter)
+        graph.add_node(plot)
+        graph.connect(plotter.id, plot.id, "in", src_port="pick_mesh")
+        assert graph._port_kinds(plot.id, "in") == MESH_EVENT_KINDS
+
+    def test_pick_mesh_event_still_connects_into_a_stack_only_port(self):
+        from _pva.base import Graph
+        from _pva.base.nodes.accumulator import AccumulatorNode
+
+        graph = Graph()
+        plotter, acc = PlotterNode(), AccumulatorNode()
+        graph.add_node(plotter)
+        graph.add_node(acc)
+        graph.connect(plotter.id, acc.id, "x", src_port="pick_mesh")
 
     def test_pick_mode_and_camera_events_params_retired(self):
         node = PlotterNode()
@@ -208,6 +241,31 @@ class TestRenderOnlyContract:
         graph.mark_dirty(node.id)
         assert seen == [node.id]
         assert not node.dirty  # the node itself stays clean regardless
+
+    def test_scene_connect_requests_a_pass_through_the_edge_hook(self):
+        # The Plotter's own dirty notification routes to no pass; the
+        # viewport controller's edge hook is what drives the wired Plot.
+        from _pva.controllers.viewport import ViewportController
+        from _pva.models import GraphModel, TerminalModel
+        from _pva.tests.helpers import RecordingViewport, StubPlot
+
+        graph = Graph()
+        model = GraphModel(graph)
+        model.subscribe()
+        plotter_id = model.add_node(XYZPlotterNode())
+        plot_id = model.add_node(StubPlot())
+        passes: list[str] = []
+        vc = ViewportController(
+            model, TerminalModel(), request_pass=lambda: passes.append("pass")
+        )
+        vc.viewport = RecordingViewport()
+        vc.auto_evaluate = True
+        passes.clear()
+        model.nodeDirtied.connect(vc.on_node_dirtied)
+        model.edgeAdded.connect(vc.on_edge_added)
+        graph.main_plotter_id = plotter_id
+        model.connect(plot_id, plotter_id, "scene")
+        assert passes == ["pass"]
 
     def test_param_edit_fires_on_dirtied_without_dirtying(self):
         graph = Graph()

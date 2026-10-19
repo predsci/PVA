@@ -1,0 +1,231 @@
+version: 1.0.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [1840, 240]
+- id: 1
+  type: MAS File
+  title: cor br file
+  position: [40, 60]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 2
+  type: MAS File
+  title: cor bt file
+  position: [40, 180]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- id: 3
+  type: MAS File
+  title: cor bp file
+  position: [40, 300]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- id: 4
+  type: Tracer
+  title: Tracer
+  position: [340, 180]
+  ports: {inputs: left, outputs: right}
+- id: 5
+  type: Disc
+  title: Disc
+  position: [660, 60]
+  params:
+    inner: {value: 1.5, unit: R_sun}
+    outer: {value: 2.5, unit: R_sun}
+    r_res: 2
+    c_res: 36
+- id: 6
+  type: From Mesh
+  title: From Mesh
+  position: [960, 60]
+- id: 7
+  type: Trace Forward & Backward
+  title: Trace Forward & Backward
+  position: [1260, 60]
+  exposed: [lps]
+  params:
+    values: polarity
+- id: 8
+  type: Plot
+  title: Plot
+  position: [1560, 60]
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+- id: 9
+  type: Line
+  title: Line
+  position: [660, 300]
+  params:
+    pointa:
+    - 1.05
+    - 1.5708
+    - 0.0
+    pointb:
+    - 1.05
+    - 1.5708
+    - 3.1416
+- id: 10
+  type: Spherical Wedge
+  title: Spherical Wedge
+  position: [960, 300]
+- id: 11
+  type: Trace Forward & Backward
+  title: Trace Forward & Backward
+  position: [1260, 300]
+  exposed: [lps]
+  params:
+    values: polarity
+- id: 12
+  type: Plot
+  title: Plot
+  position: [1560, 300]
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+- id: 13
+  type: Line
+  title: Line
+  position: [660, 540]
+  params:
+    pointa:
+    - 1.05
+    - 1.5708
+    - 0.0
+    pointb:
+    - 1.05
+    - 1.5708
+    - 3.1416
+- id: 14
+  type: Cartesian Grid
+  title: Cartesian Grid
+  position: [960, 540]
+- id: 15
+  type: Trace Forward & Backward
+  title: Trace Forward & Backward
+  position: [1260, 540]
+  exposed: [lps]
+  params:
+    values: polarity
+- id: 16
+  type: Plot
+  title: Plot
+  position: [1560, 540]
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+- id: 17
+  type: Map File
+  title: Map File
+  position: [40, 540]
+  ports: {inputs: top, outputs: bottom}
+  params:
+    source: psi-data-utils
+    dataset: Quantities
+    file: ch_pm
+- id: 18
+  type: Read
+  title: Read All
+  position: [40, 660]
+  ports: {inputs: top, outputs: right}
+- id: 19
+  type: Set Scale
+  title: Radius
+  position: [340, 660]
+  ports: {inputs: left, outputs: top}
+  params:
+    value: 1.0
+- id: 20
+  type: Plot
+  title: Plot
+  position: [340, 540]
+  ports: {inputs: bottom, outputs: right}
+  params:
+    cmap: bwr
+    show_scalar_bar: false
+edges:
+- {src: 1, dst: 4, port: br}
+- {src: 2, dst: 4, port: bt}
+- {src: 3, dst: 4, port: bp}
+- {src: 5, dst: 6, port: x}
+- {src: 6, dst: 7, port: lps}
+- {src: 4, dst: 7, port: tracer}
+- {src: 7, dst: 8, port: in}
+- {src: 9, dst: 10, port: x}
+- {src: 10, dst: 11, port: lps}
+- {src: 4, dst: 11, port: tracer}
+- {src: 11, dst: 12, port: in}
+- {src: 13, dst: 14, port: x}
+- {src: 14, dst: 15, port: lps}
+- {src: 4, dst: 15, port: tracer}
+- {src: 15, dst: 16, port: in}
+- {src: 17, dst: 18, port: reader}
+- {src: 18, dst: 19, port: x}
+- {src: 19, dst: 20, port: in}
+- {src: 8, dst: 0, port: scene}
+- {src: 12, dst: 0, port: scene}
+- {src: 16, dst: 0, port: scene}
+- {src: 20, dst: 0, port: scene}
+groups:
+- {id: 0, name: Tracer, members: [1, 2, 3, 4], collapsed: true, parent: null}
+- {id: 1, name: Disc Launch Points, members: [5, 6, 7, 8], collapsed: false, parent: null}
+- {id: 2, name: Spherical Wedge Launch Points, members: [9, 10, 11, 12], collapsed: false, parent: null}
+- {id: 3, name: Cartesian Grid Launch Points, members: [13, 14, 15, 16], collapsed: false, parent: null}
+- {id: 4, name: Coronal Hole Map, members: [17, 18, 19, 20], collapsed: true, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    Trace (Geometry Launch Points) shows three different ways to turn a shape into a set of field-line launch points, all traced by the same shared Tracer.
+
+    Disc Launch Points builds a flat annulus (a faces-bearing mesh) and converts it with From Mesh, which demotes any mesh back to its own points; Spherical Wedge and Cartesian Grid Launch Points instead start from a single Line and expand each of its points into a small local lattice.
+
+    Any dataset(stack)/dataset(grid) payload -- a shape's points, a grid, a picked point, an ephemeris trajectory -- can feed a trace node's lps port the same way.
+
+    Built from: Groups ▸ Stock ▸ Maps ▸ Coronal Hole Map.
+- id: 1
+  title: Tracer
+  body: The mapfl subprocess, wired to br/bt/bp files, feeding the trace.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Disc Launch Points
+  body: A flat annulus, converted to points by From Mesh and used as launch points.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Spherical Wedge Launch Points
+  body: A Line expanded into a small spherical lattice around each of its points.
+  collapsed: true
+  group: 2
+- id: 4
+  title: Cartesian Grid Launch Points
+  body: A Line expanded into a small Cartesian lattice around each of its points.
+  collapsed: true
+  group: 3
+- id: 5
+  title: Coronal Hole Map
+  body: Photospheric coronal hole map (ch_pm), placed on a sphere of radius 1 R_sun by Set Scale, shown for context.
+  collapsed: true
+  group: 4
+camera: null
+plotter: 0

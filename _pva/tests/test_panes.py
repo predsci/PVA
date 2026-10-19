@@ -43,6 +43,18 @@ class TestPaneFormatting:
         assert "INFO" in text
         assert "(node" not in text
 
+    def test_format_record_pads_the_level_to_seven_columns(self):
+        warning = format_record(LogRecord("warning", None, "app", "slow"))
+        info = format_record(LogRecord("info", None, "app", "ok"))
+        error = format_record(LogRecord("error", None, "app", "bad"))
+        assert "] WARNING app:" in warning
+        assert "] INFO    app:" in info
+        assert "] ERROR   app:" in error
+
+    def test_format_record_html_uses_the_warning_color(self):
+        html_text = format_record_html(LogRecord("warning", 1, "Trace", "slow"))
+        assert style.SEVERITY_COLORS["warning"] in html_text
+
     def test_format_record_html_is_severity_colored_and_escaped(self):
         rec = LogRecord("error", 1, "Log", "<bad & worse>")
         html_text = format_record_html(rec)
@@ -76,6 +88,84 @@ class TestPaneFormatting:
         assert rows["Last pass"] == "42.1 ms"
         assert rows["Failed / skipped"] == "1 / 2"
         assert rows["Cache hits"] == "4"
+
+    def test_format_metrics_last_pass_payload_label_and_scene_rows(self):
+        from _pva.models.metrics import SceneEntry
+
+        summary = PayloadSummary(
+            kind="grid",
+            caption="grid · scalar",
+            variant="scalar",
+            free_axes=("r", "theta", "phi"),
+            nbytes=128,
+        )
+        base = {
+            "node_count": 1,
+            "selected_id": 5,
+            "selected_type": "Plot",
+            "memory_total": 0,
+            "last_pass_duration": None,
+            "failed": 0,
+            "skipped": 0,
+            "cache_hits": {},
+            "selected_payload": summary,
+            "scene_memory": 3 * 1024,
+            "scene_entries": (SceneEntry(2, 100, 40, ("a", "b"), 2048),),
+        }
+        cached = dict(format_metrics({**base, "selected_payload_source": "cached"}))
+        assert cached["Payload"] == "grid · scalar"
+        assert cached["Scene memory"] == "3.0 KB"
+        assert cached["In Plotter 2"] == "100 pts · 40 cells · 2 arrays · 2.0 KB"
+        stale = dict(format_metrics({**base, "selected_payload_source": "last pass"}))
+        assert stale["Payload (last pass, not cached)"] == "grid · scalar"
+        assert "Payload" not in stale
+        labels = [label for label, _ in format_metrics(base)]
+        assert labels.index("Scene memory") == labels.index("Payload memory") + 1
+
+    def test_format_metrics_file_rows(self):
+        from _pva.models.metrics import SceneEntry
+
+        summary = PayloadSummary(
+            kind="grid",
+            caption="grid · scalar",
+            variant="scalar",
+            free_axes=("r", "theta", "phi"),
+            nbytes=128,
+        )
+        base = {
+            "node_count": 1,
+            "selected_id": 5,
+            "selected_type": "Tracer",
+            "memory_total": 0,
+            "last_pass_duration": None,
+            "failed": 0,
+            "skipped": 0,
+            "cache_hits": {},
+            "selected_payload": summary,
+            "selected_payload_source": "cached",
+            "scene_entries": (SceneEntry(2, 100, 40, ("a",), 2048),),
+        }
+        files = (
+            ("file", "/d/a.h5"),
+            ("br", "/d/br1.h5"),
+            ("time table", "/d/times.txt"),
+            ("br", "/d/br2.h5"),
+            ("br", "/d/br3.h5"),
+        )
+        rows = format_metrics({**base, "selected_files": files})
+        labels = [label for label, _ in rows]
+        assert [r for r in rows if r[0].startswith(("File", "Time"))] == [
+            ("File", "/d/a.h5"),
+            ("File br", "/d/br1.h5"),
+            ("Time table", "/d/times.txt"),
+            ("File br (2)", "/d/br2.h5"),
+            ("File br (3)", "/d/br3.h5"),
+        ]
+        assert len(set(labels)) == len(labels)
+        assert labels.index("Payload") < labels.index("File")
+        assert labels.index("File br (3)") < labels.index("In Plotter 2")
+        assert not any(l.startswith("File") for l in
+                       [label for label, _ in format_metrics(base)])
 
     def test_format_metrics_empty_selection_and_no_pass(self):
         rows = dict(
@@ -605,6 +695,36 @@ class TestSearchableEditors:
         combo.setCurrentIndex(target)
         assert node.params["mode"].value == choices[1]
 
+    def test_choice_labels_show_as_text_and_commit_the_raw_value(self, qapp) -> None:
+        from dataclasses import replace
+
+        from _pva.views.editors import make_editor
+
+        node, model, row, choices = self._choice_row(3)
+        labeled = replace(
+            row, choice_labels=((choices[0], "First"), (choices[2], "Third"))
+        )
+        combo, updater = make_editor(labeled, model, on_error=lambda *_args: None)
+        assert [combo.itemText(i) for i in range(combo.count())] == [
+            "First",
+            choices[1],
+            "Third",
+        ]
+        assert [combo.itemData(i) for i in range(combo.count())] == choices
+        combo.setCurrentIndex(2)
+        assert node.params["mode"].value == choices[2]
+        # A repopulation keeps the labels.
+        updater(labeled)
+        assert combo.itemText(0) == "First"
+
+    def test_choice_without_labels_is_unchanged(self, qapp) -> None:
+        from _pva.views.editors import make_editor
+
+        node, model, row, choices = self._choice_row(3)
+        assert row.choice_labels is None
+        combo, _updater = make_editor(row, model, on_error=lambda *_args: None)
+        assert [combo.itemText(i) for i in range(combo.count())] == choices
+
     def test_choice_below_threshold_is_plain_combo(self, qapp) -> None:
         from PySide6.QtWidgets import QComboBox
         from superqt import QSearchableComboBox
@@ -867,6 +987,270 @@ class TestSearchableEditors:
 
 
 @pytest.mark.gui
+class TestFramedVectorEditor:
+    """The framed position VECTOR editor: frame combo, per-component
+    unit buttons, native storage underneath."""
+
+    @staticmethod
+    def _row(*, value=(1.0, math.pi / 2, math.pi)):
+        from _pva.base.nodes.abc import FunctionNode, Kind
+        from _pva.base.params import Parameter, ParameterSet, ParamKind
+        from _pva.models.params import ParameterSetModel
+
+        class _FramedStub(FunctionNode):
+            __slots__ = ()
+
+            def declare_params(self) -> ParameterSet:
+                return ParameterSet(
+                    (
+                        Parameter(
+                            "center",
+                            ParamKind.VECTOR,
+                            value,
+                            length=3,
+                            component_labels=("r", "θ", "φ"),
+                            component_units=("R_sun", "rad", "rad"),
+                            framed=True,
+                        ),
+                    )
+                )
+
+            def output_kind(self) -> Kind:
+                return Kind("dataset")
+
+            def evaluate(self, inputs: dict[str, object]) -> object:
+                return None
+
+        node = _FramedStub()
+        model = ParameterSetModel(node.params)
+        model.subscribe()
+        return node, model
+
+    @classmethod
+    def _editor(cls, qapp, **kwargs):
+        from _pva.views.editors import make_editor
+
+        node, model = cls._row(**kwargs)
+        container, updater = make_editor(
+            model.row("center"), model, on_error=lambda *_args: None
+        )
+        # Mirror the pane: re-announced rows refill the editor.
+        model.parameterChanged.connect(lambda _n: updater(model.row("center")))
+        return node, model, container
+
+    @staticmethod
+    def _parts(container):
+        from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QLabel, QToolButton
+
+        spins = container.findChildren(QDoubleSpinBox)
+        labels = [
+            lbl for lbl in container.findChildren(QLabel) if lbl.property("role") != "muted"
+        ]
+        buttons = [
+            b for b in container.findChildren(QToolButton) if b.property("role") == "unit"
+        ]
+        combo = container.findChildren(QComboBox)[0]
+        return spins, labels, buttons, combo
+
+    def test_rtp_default_shows_radians_regardless_of_angle_setting(
+        self, qapp, settings
+    ) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        settings.set("units.angle", "deg")
+        _node, _model, container = self._editor(qapp)
+        spins, labels, buttons, combo = self._parts(container)
+        assert [round(float(s.value()), 4) for s in spins] == [
+            1.0,
+            round(math.pi / 2, 4),
+            round(math.pi, 4),
+        ]
+        assert [lbl.text() for lbl in labels] == ["r", "θ", "φ"]
+        assert [b.text() for b in buttons] == ["R_sun", "rad", "rad"]
+        assert combo.currentData() == "rtp"
+        assert not [
+            lbl for lbl in container.findChildren(QLabel) if lbl.property("role") == "muted"
+        ]
+
+    def test_length_setting_governs_default_length_unit(self, qapp, settings) -> None:
+        settings.set("units.length", "km")
+        _node, _model, container = self._editor(qapp)
+        spins, _labels, buttons, _combo = self._parts(container)
+        assert float(spins[0].value()) == pytest.approx(695700, rel=1e-3)
+        assert buttons[0].text() == "km"
+
+    def test_unit_buttons_offer_their_family(self, qapp, settings) -> None:
+        _node, _model, container = self._editor(qapp)
+        _spins, _labels, buttons, _combo = self._parts(container)
+        length = [(a.text(), a.isChecked()) for a in buttons[0].menu().actions()]
+        assert length == [("R_sun", True), ("AU", False), ("km", False)]
+        angle = [(a.text(), a.isChecked()) for a in buttons[1].menu().actions()]
+        assert angle == [("deg", False), ("rad", True)]
+
+    def test_picking_a_unit_overrides_only_that_component(self, qapp, settings) -> None:
+        node, _model, container = self._editor(qapp)
+        _spins, _labels, buttons, _combo = self._parts(container)
+        buttons[1].menu().actions()[0].trigger()  # deg
+        spins, _labels, buttons, _combo = self._parts(container)
+        assert node.params["center"].display_units == (None, "deg", None)
+        assert float(spins[1].value()) == pytest.approx(90.0, abs=1e-3)
+        assert node.params["center"].value == pytest.approx((1.0, math.pi / 2, math.pi))
+        assert [b.text() for b in buttons] == ["R_sun", "deg", "rad"]
+
+    def test_frame_combo_items_read_cartesian_spherical_longitude_latitude(
+        self, qapp, settings
+    ) -> None:
+        node, _model, container = self._editor(qapp, value=(2.0, math.pi / 2, 0.0))
+        _spins, _labels, _buttons, combo = self._parts(container)
+        assert [combo.itemText(i) for i in range(combo.count())] == [
+            "Cartesian Coordinates",
+            "Spherical Coordinates",
+            "Longitude-Latitude",
+        ]
+        assert [combo.itemData(i) for i in range(combo.count())] == [
+            "xyz",
+            "rtp",
+            "latlon",
+        ]
+        assert combo.currentData() == "rtp"
+
+    def test_frame_combo_to_xyz_relabels_and_converts(self, qapp, settings) -> None:
+        node, _model, container = self._editor(qapp, value=(2.0, math.pi / 2, 0.0))
+        _spins, _labels, _buttons, combo = self._parts(container)
+        combo.setCurrentIndex(combo.findData("xyz"))
+        spins, labels, buttons, _combo = self._parts(container)
+        assert node.params["center"].frame == "xyz"
+        assert [lbl.text() for lbl in labels] == ["x", "y", "z"]
+        assert [b.text() for b in buttons] == ["R_sun"] * 3
+        assert [round(float(s.value()), 4) for s in spins] == [2.0, 0.0, 0.0]
+
+    def test_frame_change_clears_overrides(self, qapp, settings) -> None:
+        node, _model, container = self._editor(qapp)
+        _spins, _labels, buttons, combo = self._parts(container)
+        buttons[1].menu().actions()[0].trigger()
+        assert node.params["center"].display_units is not None
+        combo.setCurrentIndex(combo.findData("latlon"))
+        assert node.params["center"].display_units is None
+
+    def test_commit_in_xyz_writes_native_rtp(self, qapp, settings) -> None:
+        node, _model, container = self._editor(qapp, value=(1.0, 1.0, 1.0))
+        _spins, _labels, _buttons, combo = self._parts(container)
+        combo.setCurrentIndex(combo.findData("xyz"))
+        spins, *_ = self._parts(container)
+        for spin, value in zip(spins, (2.0, 0.0, 0.0)):
+            spin.setValue(value)
+        assert node.params["center"].value == pytest.approx(
+            (2.0, math.pi / 2, 0.0), abs=1e-9
+        )
+
+    def test_latlon_frame_labels_and_commit(self, qapp, settings) -> None:
+        node, _model, container = self._editor(qapp, value=(1.0, math.pi / 2, math.pi))
+        _spins, _labels, _buttons, combo = self._parts(container)
+        combo.setCurrentIndex(combo.findData("latlon"))
+        spins, labels, _buttons, _combo = self._parts(container)
+        assert [lbl.text() for lbl in labels] == ["r", "lat", "lon"]
+        assert [round(float(s.value()), 4) for s in spins] == [1.0, 0.0, 180.0]
+        spins[1].setValue(45.0)
+        assert node.params["center"].value[1] == pytest.approx(math.pi / 4)
+
+    def test_xyz_partial_blank_fills_from_derived(self, qapp, settings) -> None:
+        node, model, container = self._editor(qapp, value=(2.0, math.pi / 2, 0.0))
+        node.params["center"].set_derived((2.0, math.pi / 2, 0.0))
+        _spins, _labels, _buttons, combo = self._parts(container)
+        combo.setCurrentIndex(combo.findData("xyz"))
+        spins, *_ = self._parts(container)
+        spins[0].set_optional_value(None)
+        spins[1].setValue(1.0)
+        # x blank -> filled from the derived x (2.0); y typed
+        assert node.params["center"].value == pytest.approx(
+            (math.hypot(2.0, 1.0), math.pi / 2, math.atan2(1.0, 2.0)), abs=1e-9
+        )
+
+    def test_external_set_frame_relabels_through_parameter_changed(
+        self, qapp, settings
+    ) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        from _pva.views.panes import ParameterPane
+
+        node, model = self._row()
+        pane = ParameterPane()
+        pane.show_node(node.id, node.title, model)
+        model.set_frame("center", "xyz")
+        texts = {lbl.text() for lbl in pane.findChildren(QLabel)}
+        assert {"x", "y", "z"} <= texts
+
+    def test_each_spin_has_layout_stretch_one(self, qapp, settings) -> None:
+        _node, _model, container = self._editor(qapp)
+        spins, labels, buttons, combo = self._parts(container)
+        box = container.layout().itemAt(0).layout()
+        for spin in spins:
+            assert box.stretch(box.indexOf(spin)) == 1
+        for widget in (*labels, *buttons):
+            assert box.stretch(box.indexOf(widget)) == 0
+        assert box.indexOf(combo) == -1  # the combo sits on the second line
+
+    def test_framed_row_trailing_line_holds_combo_then_pick(
+        self, qapp, settings
+    ) -> None:
+        from PySide6.QtWidgets import QComboBox, QPushButton, QWidget
+
+        from _pva.base.nodes.shapes import SphereNode
+        from _pva.models.params import ParameterSetModel
+        from _pva.views.panes import ParameterPane
+
+        node = SphereNode()
+        model = ParameterSetModel(node.params)
+        model.subscribe()
+        pane = ParameterPane()
+        pane.show_node(node.id, node.title, model)
+        editor = next(
+            w
+            for w in pane.findChildren(QWidget)
+            if getattr(w, "trailing_line", None) is not None
+        )
+        line = editor.trailing_line
+        assert isinstance(line.itemAt(0).widget(), QComboBox)
+        assert line.itemAt(1).spacerItem() is not None
+        trailing_widgets = [line.itemAt(i).widget() for i in range(2, line.count())]
+        assert any(
+            isinstance(w, QPushButton) and w.toolTip() == "Pick from the 3-D view"
+            for w in trailing_widgets
+        )
+        # the card's own line holds only the editor
+        card_layout = editor.parentWidget().layout()
+        card_lines = [
+            card_layout.itemAt(k).layout()
+            for k in range(card_layout.count())
+            if card_layout.itemAt(k).layout() is not None
+            and card_layout.itemAt(k).layout().indexOf(editor) >= 0
+        ]
+        assert len(card_lines) == 1
+        assert card_lines[0].count() == 1
+
+    def test_non_framed_rows_have_no_trailing_line(self, qapp, settings) -> None:
+        from _pva.views.editors import make_editor
+
+        _node, model, row = TestVectorEditor._row(qapp)
+        container, _updater = make_editor(row, model, on_error=lambda *_args: None)
+        assert getattr(container, "trailing_line", None) is None
+
+    def test_non_framed_vector_rows_have_no_combo_or_unit_buttons(
+        self, qapp, settings
+    ) -> None:
+        from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QToolButton
+
+        from _pva.views.editors import make_editor
+
+        _node, model, row = TestVectorEditor._row(qapp)
+        container, _updater = make_editor(row, model, on_error=lambda *_args: None)
+        assert container.findChildren(QComboBox) == []
+        assert container.findChildren(QToolButton) == []
+        box = container.layout()
+        for spin in container.findChildren(QDoubleSpinBox):
+            assert box.stretch(box.indexOf(spin)) == 1
+
+
 class TestVectorEditor:
     """C2: the VECTOR editor -- one spin box per component, prefixed
     with its label and suffixed with its unit, committing the whole
@@ -1133,6 +1517,157 @@ class TestFixedUnitDisplay:
         lo, hi = spins[-2], spins[-1]
         assert lo.optional_value() == pytest.approx(math.radians(10.0))
         assert hi.optional_value() == pytest.approx(math.radians(20.0))
+
+
+@pytest.mark.gui
+class TestDerivedTextEditors:
+    """STR and CHOICE rows show their derived default as a placeholder
+    with an "auto" caption and a reset button once typed."""
+
+    @staticmethod
+    def _pane(qapp, *, choices=("br", "bt"), labels=None):
+        from _pva.base.nodes.abc import FunctionNode, Kind
+        from _pva.base.params import Parameter, ParameterSet, ParamKind
+        from _pva.models.params import ParameterSetModel
+        from _pva.views.panes import ParameterPane
+
+        class _Stub(FunctionNode):
+            __slots__ = ()
+
+            def declare_params(self) -> ParameterSet:
+                return ParameterSet(
+                    (
+                        Parameter("text", ParamKind.STR, None, label="Text"),
+                        Parameter(
+                            "pick",
+                            ParamKind.CHOICE,
+                            None,
+                            choices=list(choices),
+                            choice_labels=labels,
+                            label="Pick",
+                        ),
+                    )
+                )
+
+            def output_kind(self) -> Kind:
+                return Kind("dataset")
+
+            def evaluate(self, inputs: dict[str, object]) -> object:
+                return None
+
+        node = _Stub()
+        node.params["text"].set_derived("MAS_b")
+        node.params["pick"].set_derived(choices[0])
+        model = ParameterSetModel(node.params)
+        model.subscribe()  # updaters refresh via parameterChanged
+        pane = ParameterPane()
+        pane.show_node(node.id, node.title, model)
+        return node, model, pane
+
+    @staticmethod
+    def _card(pane, label):
+        from PySide6.QtWidgets import QLabel
+
+        for card in pane._content.findChildren(QLabel):
+            if card.text() == label and card.property("role") == "param_card_title":
+                widget = card
+                while widget is not None and widget.property("role") not in (
+                    "param_card",
+                    "param_port_card",
+                ):
+                    widget = widget.parentWidget()
+                return widget
+        raise AssertionError(label)
+
+    @staticmethod
+    def _caption(card):
+        from PySide6.QtWidgets import QLabel
+
+        return next(
+            w for w in card.findChildren(QLabel) if w.property("role") == "derived"
+        )
+
+    @staticmethod
+    def _reset(card):
+        from PySide6.QtWidgets import QToolButton
+
+        return next(
+            b for b in card.findChildren(QToolButton) if b.toolTip() == "Reset to auto"
+        )
+
+    def test_str_blank_shows_placeholder_auto_caption_no_reset(self, qapp) -> None:
+        from PySide6.QtWidgets import QLineEdit
+
+        node, model, pane = self._pane(qapp)
+        card = self._card(pane, "Text")
+        assert card.findChild(QLineEdit).placeholderText() == "MAS_b"
+        assert self._caption(card).text() == "auto"
+        assert self._reset(card).isHidden()
+
+    def test_str_typed_shows_reset_and_click_restores_placeholder(self, qapp) -> None:
+        from PySide6.QtWidgets import QLineEdit
+
+        node, model, pane = self._pane(qapp)
+        card = self._card(pane, "Text")
+        edit = card.findChild(QLineEdit)
+        edit.setText("G")
+        edit.editingFinished.emit()
+        assert node.params["text"].value == "G"
+        assert not self._reset(card).isHidden()
+        assert edit.placeholderText() == ""
+        self._reset(card).click()
+        assert node.params["text"].value is None
+        assert edit.text() == ""
+        assert edit.placeholderText() == "MAS_b"
+
+    def test_str_empty_string_counts_as_blank(self, qapp) -> None:
+        node, model, pane = self._pane(qapp)
+        card = self._card(pane, "Text")
+        node.params["text"].set("")
+        model.refresh_structure()
+        assert self._reset(card).isHidden()
+
+    def test_choice_blank_shows_placeholder_and_caption(self, qapp) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        node, model, pane = self._pane(qapp)
+        card = self._card(pane, "Pick")
+        combo = card.findChild(QComboBox)
+        assert combo.currentIndex() == -1
+        assert combo.placeholderText() == "br"
+        assert self._caption(card).text() == "auto"
+
+    def test_choice_select_clears_placeholder_and_reset_returns_blank(
+        self, qapp
+    ) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        node, model, pane = self._pane(qapp)
+        card = self._card(pane, "Pick")
+        combo = card.findChild(QComboBox)
+        combo.setCurrentIndex(combo.findData("bt"))
+        assert node.params["pick"].value == "bt"
+        assert combo.placeholderText() == ""
+        assert not self._reset(card).isHidden()
+        model.reset_auto("pick")
+        assert combo.currentIndex() == -1
+        assert combo.placeholderText() == "br"
+
+    def test_searchable_choice_placeholder_on_line_edit(self, qapp) -> None:
+        from superqt import QSearchableComboBox
+
+        choices = tuple(f"c{i}" for i in range(40))
+        node, model, pane = self._pane(qapp, choices=choices)
+        card = self._card(pane, "Pick")
+        combo = card.findChild(QSearchableComboBox)
+        assert combo.lineEdit().placeholderText() == "c0"
+
+    def test_choice_labels_used_for_placeholder(self, qapp) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        node, model, pane = self._pane(qapp, labels={"br": "Radial B"})
+        card = self._card(pane, "Pick")
+        assert card.findChild(QComboBox).placeholderText() == "Radial B"
 
 
 @pytest.mark.gui
@@ -1538,7 +2073,6 @@ class TestParameterPaneWired:
         assert linked_labels and not linked_labels[0].isHidden()
 
 
-@pytest.mark.gui
 class TestParameterPanePortCaptions:
     """SCHEMA § parameter ports, "port"/"linked" captions:
     the card border, header caption, and caption-label text a catalog
@@ -1857,6 +2391,95 @@ class TestParameterPanePortToggle:
             if label.property("role") == "param_card_title"
         }
         assert any(t.startswith("Launch points (") for t in card_titles)
+
+    @staticmethod
+    def _plot_pane(pin: bool = False):
+        from _pva.base.nodes.leaves import PlotNode
+        from _pva.models.params import ParameterSetModel
+        from _pva.views.panes import ParameterPane
+
+        node = PlotNode()
+        if pin:
+            node.expose_port("colors")
+        model = ParameterSetModel(
+            node.params,
+            node.visible_params,
+            node.port_groups,
+            quiet_port_groups=node.quiet_port_groups,
+        )
+        pane = ParameterPane()
+        pane.show_node(node.id, node.title, model)
+        return node, model, pane
+
+    def test_optional_ports_section_lists_one_card_per_quiet_port(self, qapp) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        _node, _model, pane = self._plot_pane()
+        texts = [label.text() for label in pane._content.findChildren(QLabel)]
+        assert "Optional ports" in texts
+        assert "Colors" in texts  # zero rows: the title carries no "(...)"
+        buttons = [
+            b for b in self._quiet_buttons(pane) if "'colors'" in b.toolTip()
+        ]
+        assert len(buttons) == 1
+
+    def test_quiet_toggle_tooltip_and_signal(self, qapp) -> None:
+        from _pva.views import style
+
+        node, _model, pane = self._plot_pane()
+        (button,) = [b for b in self._quiet_buttons(pane) if "'colors'" in b.toolTip()]
+        assert button.text() == style.icon_glyph("expose")
+        assert button.toolTip().startswith("Show input port 'colors': ")
+        assert "RGB" in button.toolTip()  # the port doc follows
+        seen: list[tuple[int, str]] = []
+        pane.portToggleRequested.connect(lambda nid, port: seen.append((nid, port)))
+        button.click()
+        assert seen == [(node.id, "colors")]
+
+    def test_pinned_quiet_port_reads_unpin(self, qapp) -> None:
+        from _pva.views import style
+
+        _node, _model, pane = self._plot_pane(pin=True)
+        (button,) = [b for b in self._quiet_buttons(pane) if "'colors'" in b.toolTip()]
+        assert button.text() == style.icon_glyph("unexpose")
+        assert button.toolTip().startswith("Hide input port 'colors'")
+
+    def test_node_without_quiet_ports_has_no_section(self, qapp) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        from _pva.base.nodes.shapes import SphereNode
+        from _pva.models.params import ParameterSetModel
+        from _pva.views.panes import ParameterPane
+
+        node = SphereNode()
+        model = ParameterSetModel(
+            node.params,
+            node.visible_params,
+            node.port_groups,
+            quiet_port_groups=node.quiet_port_groups,
+        )
+        pane = ParameterPane()
+        pane.show_node(node.id, node.title, model)
+        texts = [label.text() for label in pane._content.findChildren(QLabel)]
+        assert "Optional ports" not in texts
+
+    def test_pinning_restructures_the_model(self, qapp) -> None:
+        node, model, _pane = self._plot_pane()
+        seen: list[int] = []
+        model.structureChanged.connect(lambda: seen.append(1))
+        node.expose_port("colors")
+        model.refresh_structure()
+        assert len(seen) == 1
+
+    @staticmethod
+    def _quiet_buttons(pane):
+        from PySide6.QtWidgets import QToolButton
+
+        return [
+            b
+            for b in pane._content.findChildren(QToolButton)
+            if b.toolTip().startswith(("Show input port", "Hide input port"))
+        ]
 
     def test_button_reads_unexpose_once_added(self, qapp) -> None:
         from _pva.base.nodes.shapes import SphereNode
@@ -2835,6 +3458,44 @@ class TestMetricsPaneNoLongerTextBound:
         expected_rows = len(format_metrics(metrics.snapshot()))
         assert pane._form.rowCount() == expected_rows
 
+    def test_long_file_path_is_selectable_with_a_tooltip(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import Qt
+
+        from _pva.base import Graph
+        from _pva.models.metrics import MetricsModel
+        from _pva.views import style
+        from _pva.views.panes import MetricsPane
+
+        metrics = MetricsModel(Graph())
+        pane = MetricsPane()
+        pane.set_model(metrics)
+
+        base_snapshot = metrics.snapshot
+        path = "/very/long/" + "directory/" * 12 + "br000001.h5"
+        summary = PayloadSummary(
+            kind="array",
+            caption="x",
+            shape=(4,),
+            dtype="float64",
+            unit="G",
+            nbytes=32,
+        )
+        metrics.snapshot = lambda: {
+            **base_snapshot(),
+            "selected_payload": summary,
+            "selected_files": (("file", path),),
+        }
+        pane.refresh()
+
+        budget = (
+            3 * style.METRICS["pane_margin"] + style.METRICS["scrollbar_size"] + 100
+        )
+        assert pane.minimumSizeHint().width() <= budget
+        value = pane._values["File"]
+        assert value.text() == path
+        assert value.toolTip() == path
+        assert value.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
+
 
 @pytest.mark.gui
 class TestPaneHeaderWidget:
@@ -3142,6 +3803,114 @@ class TestTerminalPaneClearRow:
 
         pane = TerminalPane()
         pane.clear_button.click()  # must not raise
+
+
+@pytest.mark.gui
+class TestTerminalPaneUnread:
+    def _pane(self):
+        from _pva.models.terminal import TerminalModel
+        from _pva.views.panes import TerminalPane
+
+        model = TerminalModel()
+        pane = TerminalPane()
+        pane.set_model(model)
+        return model, pane
+
+    def test_records_increment_per_severity_and_emit(self, qapp) -> None:
+        model, pane = self._pane()
+        seen: list[dict] = []
+        pane.unreadChanged.connect(seen.append)
+        model.append(LogRecord("error", 1, "Reader", "boom"))
+        model.append(LogRecord("warning", 2, "Trace", "slow"))
+        model.append(LogRecord("info", None, "app", "hi"))
+        model.append(LogRecord("info", None, "app", "again"))
+        assert pane.unread == {"error": 1, "warning": 1, "info": 2}
+        assert seen[-1] == {"error": 1, "warning": 1, "info": 2}
+        assert len(seen) == 4
+
+    def test_record_while_the_probe_reports_focus_is_not_counted(self, qapp) -> None:
+        model, pane = self._pane()
+        focused = [True]
+        pane.set_focus_probe(lambda: focused[0])
+        model.append(LogRecord("error", 1, "Reader", "boom"))
+        assert not any(pane.unread.values())
+        focused[0] = False
+        model.append(LogRecord("error", 1, "Reader", "boom"))
+        assert pane.unread["error"] == 1
+        assert "boom" in pane._text.toPlainText()
+
+    def test_unread_returns_a_copy(self, qapp) -> None:
+        model, pane = self._pane()
+        model.append(LogRecord("info", None, "app", "hi"))
+        pane.unread["info"] = 99
+        assert pane.unread["info"] == 1
+
+    def test_mark_read_zeroes_and_emits_once(self, qapp) -> None:
+        model, pane = self._pane()
+        model.append(LogRecord("error", 1, "Reader", "boom"))
+        seen: list[dict] = []
+        pane.unreadChanged.connect(seen.append)
+        pane.mark_read()
+        assert pane.unread == {"error": 0, "warning": 0, "info": 0}
+        assert seen == [{"error": 0, "warning": 0, "info": 0}]
+        pane.mark_read()  # nothing to clear: silent
+        assert len(seen) == 1
+
+    def test_model_cleared_zeroes_the_counts(self, qapp) -> None:
+        model, pane = self._pane()
+        model.append(LogRecord("warning", 2, "Trace", "slow"))
+        model.clear()
+        assert pane.unread == {"error": 0, "warning": 0, "info": 0}
+
+    def test_attaching_a_model_with_records_starts_read(self, qapp) -> None:
+        from _pva.models.terminal import TerminalModel
+        from _pva.views.panes import TerminalPane
+
+        model = TerminalModel()
+        model.append(LogRecord("error", 1, "Reader", "boom"))
+        pane = TerminalPane()
+        pane.set_model(model)
+        assert not any(pane.unread.values())
+
+
+@pytest.mark.gui
+class TestPaneHeaderBadges:
+    def test_badges_show_only_nonzero_counts(self, qapp) -> None:
+        from _pva.views.panes import PaneHeader
+
+        header = PaneHeader("Terminal")
+        header.show()
+        header.set_badges({"error": 2, "warning": 0, "info": 3})
+        badges = header._badges
+        assert not badges["error"].isHidden() and badges["error"].text() == "2"
+        assert badges["warning"].isHidden()
+        assert not badges["info"].isHidden() and badges["info"].text() == "3"
+        diameter = int(style.METRICS["unread_badge_diameter"])
+        for severity, badge in badges.items():
+            assert badge.property("role") == "badge"
+            assert badge.property("severity") == severity
+            # A circle: fixed height, at least as wide as it is tall.
+            assert badge.minimumHeight() == badge.maximumHeight() == diameter
+            assert badge.minimumWidth() == diameter
+
+    def test_badges_hide_again_at_zero(self, qapp) -> None:
+        from _pva.views.panes import PaneHeader
+
+        header = PaneHeader("Terminal")
+        header.show()
+        header.set_badges({"warning": 1})
+        assert not header._badges["warning"].isHidden()
+        header.set_badges({"warning": 0})
+        assert all(b.isHidden() for b in header._badges.values())
+
+    def test_badges_keep_the_pinned_bar_height(self, qapp) -> None:
+        from _pva.views.panes import PaneHeader
+
+        header = PaneHeader("Terminal")
+        header.set_bar_height(28)
+        header.set_badges({"error": 1, "warning": 1, "info": 1})
+        assert header.height() <= 28
+        assert header.sizeHint().height() == 28
 
 
 @pytest.mark.gui

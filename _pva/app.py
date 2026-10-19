@@ -14,12 +14,16 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
-from PySide6.QtCore import Qt
+import shiboken6
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QApplication, QSplitter, QWidget
 from pyvistaqt import MainWindow
 
+from .base.camera_views import CameraViews
+from .base.favorites import Favorites
 from .base.graph import Graph
+from .base.opacity_functions import OpacityFunctions, set_library
 from .base.plotter_theme import load_plotter_theme
 from .base.settings import load_user_settings
 from .controllers import (
@@ -36,6 +40,7 @@ from .controllers import (
     ViewportController,
     chain_callbacks,
 )
+from .controllers.metrics_wiring import bind_metrics
 from .controllers.uinput import PickAdapter
 from .models import (
     GraphModel,
@@ -48,13 +53,14 @@ from .models.payload import payload_summary
 from .views.canvas.feedback import EvaluationFeedback
 from .views.canvas.scene import GraphScene, GraphView
 from .views.docks import ViewportManager
+from .views.favorites_ui import save_selection_as_favorite
 from .views.graph_actions import optimize_layout as _optimize_layout_action
+from .views.graph_actions import select_by_state, wire_edge_routes
 from .views.menubar import build_menus, on_main_plotter_changed
-from .views.menus import ORDER_ACTIONS, ask_group_name, groups_snapshot
+from .views.menus import ORDER_ACTIONS, SELECT_ACTIONS, ask_group_name, groups_snapshot
 from .views.pane_docks import PaneDocks
 from .views.style import (
     APP,
-    FEEDBACK,
     METRICS,
     apply_chrome,
     load_stylesheet,
@@ -62,7 +68,9 @@ from .views.style import (
 )
 from .views.table_view import install_dataset_tables
 from .views.viewport import PlotViewport
+from .views.viewport_cameras import collect_viewport_cameras, restore_viewport_cameras
 from .views.viewport_host import ViewportHost
+from .views.wheel_guard import WheelGuard
 
 __all__ = ["PvaCore", "build_core", "PvaMainWindow", "build_app"]
 
@@ -132,6 +140,7 @@ class PvaCore:
         old_metrics = self.metrics_model
         fresh_metrics = MetricsModel(fresh.base)
         fresh_metrics.subscribe()
+        bind_metrics(fresh_metrics, fresh, self.viewport_ctrl)
         self.metrics_model = fresh_metrics
         self.dispatch.metrics_model = fresh_metrics
         self.editing.metrics_model = fresh_metrics
@@ -156,7 +165,7 @@ class PvaCore:
                 node.dispose()
 
 
-def build_core() -> PvaCore:
+def build_core(camera_views: CameraViews | None = None) -> PvaCore:
     """Assemble the widget-free half: models + scheduler/worker/
     dispatch + controllers, fully wired (dirty events, commits,
     pending sync, session graph replacement, the load-time pass
@@ -165,7 +174,10 @@ def build_core() -> PvaCore:
     Loads the user's persisted settings and plotter-theme overrides
     first, before anything else -- a bad ``settings.yaml`` resets to
     defaults, a bad ``plotter.toml`` key is skipped, each reported to
-    the terminal once it exists, rather than taking the app down."""
+    the terminal once it exists, rather than taking the app down.
+
+    ``camera_views`` is the saved-views store the Animate controller
+    resolves an animation's named camera view through."""
     _settings, settings_problem = load_user_settings()
     plotter_problem = load_plotter_theme()
     graph = Graph()
@@ -214,6 +226,7 @@ def build_core() -> PvaCore:
         evaluate_now=dispatch.evaluate_now,
         evaluate_many=dispatch.evaluate_many,
     )
+    bind_metrics(metrics_model, graph_model, viewport_ctrl)
     session.pass_trigger = viewport_ctrl.request_auto_pass
     session.rebind_trigger = dispatch.rebind
     macros = MacroController(
@@ -226,6 +239,7 @@ def build_core() -> PvaCore:
         dispatch=dispatch,
         viewport_for_plotter=viewport_ctrl.viewport_for_plotter,
         terminal_model=terminal_model,
+        camera_views=camera_views,
     )
     history = HistoryController(graph_model, session, terminal_model)
     editing.history = history
@@ -270,7 +284,7 @@ class PvaMainWindow(MainWindow):
     """The PVA main window (SCHEMA "GUI surfaces"): graph canvas | 3-D
     viewport central widget, above five dockable bottom panes
     (Parameters / Terminal / tabbed Metrics/Canvas/Camera group);
-    File / Edit / Nodes / Groups / View / Capture / Macros menus. The
+    File / Edit / Nodes / Groups / Favorites / View / Macros / Help menus. The
     worker thread starts on first show and stops on close."""
 
     # stage_hook: called after each major construction stage below
@@ -291,12 +305,17 @@ class PvaMainWindow(MainWindow):
         app = QApplication.instance()
         if app is not None:
             apply_chrome(app)
+            WheelGuard.install(app)
         notify = stage_hook or (lambda: None)
-        self.core = build_core()
+        self.camera_views = CameraViews.load()
+        set_library(OpacityFunctions.load())
+        self.core = build_core(camera_views=self.camera_views)
         notify()
         self.core.viewport_ctrl.auto_evaluate = True
         self._worker_started = False
+        self.on_first_shown: list[Callable[[], None]] = []
         self._palette_pos: tuple[float, float] | None = None
+        self.favorites = Favorites.load()
         self._build_canvas_and_viewport()
         notify()
         self._build_layout()
@@ -311,8 +330,7 @@ class PvaMainWindow(MainWindow):
         self._wire_viewport_manager(self.core.graph_model)
         self.viewport_manager.sync()  # extra Plotters from a fresh load
         notify()
-        self.resize(int(APP["window_width"]), int(APP["window_height"]))
-        self.pane_docks.restore_layout()
+        QTimer.singleShot(0, self._apply_initial_geometry)
         if show:
             self.show()
 
@@ -329,12 +347,7 @@ class PvaMainWindow(MainWindow):
         self.scene = self._make_scene(self.core.graph_model)
         self.graph_view = GraphView(self.scene)
         self.feedback = EvaluationFeedback(self.scene, parent=self)
-        self.feedback_relay = FeedbackRelay(
-            self.scene,
-            self.feedback,
-            flash_cap=int(FEEDBACK["flash_cap"]),
-            flash_stagger_ms=int(FEEDBACK["flash_stagger_ms"]),
-        )
+        self.feedback_relay = FeedbackRelay(self.scene, self.feedback)
 
     def _make_scene(self, graph_model: GraphModel) -> GraphScene:
         """One canvas scene over ``graph_model``, validator/topology
@@ -344,6 +357,7 @@ class PvaMainWindow(MainWindow):
             validator=self.core.editing.validate_connect,
             can_deep_copy=self.core.editing.can_deep_copy,
             templates_provider=partial(groups_snapshot, self._template_error),
+            favorites=self.favorites,
         )
         scene.on_error = self._template_error
         scene.connectRequested.connect(self._on_connect_requested)
@@ -351,6 +365,8 @@ class PvaMainWindow(MainWindow):
         scene.groupCollapseToggled.connect(self.core.editing.set_group_collapsed)
         scene.cacheToggleRequested.connect(self.core.editing.set_force_cache)
         scene.graphActionRequested.connect(self._on_graph_action)
+        scene.nudgeRequested.connect(self.core.editing.move_selection)
+        scene.portSideRequested.connect(self.core.editing.place_port)
         scene.addRequested.connect(
             lambda type_name, x, y: self._on_add_node(type_name, (x, y))
         )
@@ -364,6 +380,7 @@ class PvaMainWindow(MainWindow):
         scene.dragStarted.connect(self.core.editing.begin_drag)
         scene.dragMoved.connect(self.core.editing.record_drag_move)
         scene.dragEnded.connect(self.core.editing.end_drag)
+        wire_edge_routes(scene, self.core.editing)
         return scene
 
     def _template_error(self, message: str) -> None:
@@ -403,6 +420,8 @@ class PvaMainWindow(MainWindow):
             self,
             editing=self.core.editing,
             arm_pick=self.core.uinput.arm_plotter_pick,
+            camera_views=self.camera_views,
+            make_camera_node=self.core.editing.add_camera_node,
         )
         self.parameter_pane = self.pane_docks.parameter_pane
         self.terminal_pane = self.pane_docks.terminal_pane
@@ -410,6 +429,15 @@ class PvaMainWindow(MainWindow):
         self.canvas_tab = self.pane_docks.canvas_tab
         self.camera_tab = self.pane_docks.camera_tab
         self.core.editing.camera_seed = self.camera_tab.node_seed
+        self.core.session.collect_viewports = partial(
+            collect_viewport_cameras, self.core.viewport_ctrl, self.camera_tab
+        )
+        self.core.session.restore_viewports = partial(
+            restore_viewport_cameras,
+            self.core.viewport_ctrl,
+            self.camera_tab,
+            log=self.core.session.log,
+        )
         self.canvas_tab.graphActionRequested.connect(self._on_graph_action)
         self.canvas_tab.set_auto_execute(self.core.viewport_ctrl.auto_evaluate)
         self.canvas_tab.autoExecuteToggled.connect(
@@ -422,7 +450,7 @@ class PvaMainWindow(MainWindow):
         self.parameter_pane.portToggleRequested.connect(self.core.editing.toggle_port_exposed)
 
     def _build_menus(self) -> None:
-        """File / Edit / Nodes / Groups / View / Capture / Macros and
+        """File / Edit / Nodes / Groups / Favorites / View / Macros / Help and
         cross-menu wiring -- moved to ``views/menubar.py`` (app.py line
         budget; the Macros menu needed the room)."""
         build_menus(self)
@@ -470,9 +498,6 @@ class PvaMainWindow(MainWindow):
         local = viewport.mapFromGlobal(QCursor.pos()) if pos is not None else viewport.rect().center()
         self._palette_pos = pos if pos is not None else tuple(self.graph_view.mapToScene(local).toTuple())
         self.quick_add.popup_at(viewport.mapToGlobal(local))
-
-    def _on_palette_accepted(self, type_name: str) -> None:
-        self._on_add_node(type_name, self._palette_pos)
 
     def _on_connect_requested(
         self, src: int, dst: int, port: str, component: object, src_port: object = None
@@ -523,7 +548,7 @@ class PvaMainWindow(MainWindow):
     def _on_graph_action(self, action: str) -> None:
         """The shared Actions menu (pane dropdown + node context menu):
         evaluate / run / copy / deep copy / delete / group / ungroup /
-        save group / set as main plotter / optimize layout / stacking
+        save group / favorite group / set as main plotter / optimize layout / stacking
         order (view-only) over the current selection.  ``run`` is
         explicit -- it evaluates everything currently stale regardless
         of the Auto execution switch."""
@@ -547,6 +572,8 @@ class PvaMainWindow(MainWindow):
             name = ask_group_name(self)
             if name is not None:
                 editing.save_selection_as_template(name)
+        elif action == "favorite_group":
+            save_selection_as_favorite(self)
         elif action == "set_main_plotter":
             selection = self.core.graph_model.selection
             if selection:
@@ -555,6 +582,8 @@ class PvaMainWindow(MainWindow):
             _optimize_layout_action(self)
         elif action in ORDER_ACTIONS:
             self.scene.restack(action)
+        elif action in SELECT_ACTIONS:
+            select_by_state(self, action)
 
     def _on_action_requested(self, node_id: int, name: str) -> None:
         self.core.editing.request_action(node_id, name)
@@ -585,7 +614,7 @@ class PvaMainWindow(MainWindow):
         self.pane_docks.rebind(fresh, self.core.metrics_model)
         self.groups_menu.set_selection_state(0, False)
         self.macros_menu.rebind(fresh)
-        self.capture_menu.rebind(fresh)
+        self.export_menu.rebind(fresh)
         self.dataset_tables.rebind(fresh)
         for node in fresh.base.nodes():
             if node.has_cache:
@@ -618,14 +647,37 @@ class PvaMainWindow(MainWindow):
 
     # -- lifecycle -----------------------------------------------------------
 
+    def _apply_initial_geometry(self) -> None:
+        """Size the window from the style defaults and restore the saved
+        pane layout (``PaneDocks.restore_layout``) -- deferred one
+        event-loop turn after construction rather than done inline in
+        ``__init__``.
+
+        On macOS a hidden top-level whose child already created a native
+        window (the VTK viewport's ``winId()``) loses any resize or
+        ``restoreGeometry`` applied before its first polish pass and
+        snaps back to Qt's default 640 x 480; the window would then open
+        at that size on every launch and save it back on quit.  Applied
+        after that pass, while still hidden, the geometry sticks and a
+        maximized or fullscreen state round-trips, including un-zooming
+        afterwards.
+        """
+        if not shiboken6.isValid(self):
+            return
+        self.resize(int(APP["window_width"]), int(APP["window_height"]))
+        self.pane_docks.restore_layout()
+
     def showEvent(self, event: Any) -> None:  # noqa: N802 (Qt API)
         """Start the evaluation worker thread on first show — from here
         on every trigger signal is queued to the worker and the GUI
-        thread never evaluates."""
+        thread never evaluates — then run the ``on_first_shown``
+        callbacks (after the worker starts, so their passes queue)."""
         super().showEvent(event)
         if not self._worker_started:
             self._worker_started = True
             self.core.worker.start()
+            for callback in self.on_first_shown:
+                callback()
 
     def closeEvent(self, event: Any) -> None:  # noqa: N802 (Qt API)
         """Pending-settings guard, pane-layout save, then worker/plotter

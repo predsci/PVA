@@ -335,6 +335,11 @@ class GraphEditingController(Controller):
         #: drag began -- :meth:`end_drag` discards a drag's snapshot
         #: when this stays False (a press that never became a drag).
         self._drag_moved = False
+        #: The coalescing key of an in-progress connector route drag
+        #: (:meth:`begin_route_drag`) and whether it changed anything.
+        self._route_key: Any = None
+        self._route_moved = False
+        self._route_start: Any = None
         #: The coalescing key of an in-progress selection-level batch
         #: (:meth:`_begin_batch`) -- when set, every :meth:`_record` /
         #: :meth:`_mutate` call (including one made by a per-item method
@@ -488,12 +493,24 @@ class GraphEditingController(Controller):
         """SCHEMA § Plot relevance: a fresh edge into the selected
         node's port may change which declared rows apply (``Node.
         on_input_kinds`` already ran, inside ``Graph.connect`` --
-        this refreshes the pane)."""
+        this refreshes the pane); a wire into a hidden quiet port also
+        makes its dot appear."""
+        self._refresh_ports(edge.dst)
         self._refresh_relevance_if_selected(edge.dst)
 
     def _on_edge_removed(self, edge: DataEdge) -> None:
         """The disconnect counterpart of :meth:`_on_edge_added`."""
+        self._refresh_ports(edge.dst)
         self._refresh_relevance_if_selected(edge.dst)
+
+    def _refresh_ports(self, node_id: int) -> None:
+        """Re-derive ``node_id``'s drawn input ports (a quiet port
+        shows while wired); a no-op for a node no longer modeled."""
+        try:
+            model = self.graph_model.node_model(node_id)
+        except KeyError:
+            return
+        model.refresh_ports()
 
     def _on_node_removed(self, node_id: int) -> None:
         """A removed node may have been a producer into the selected
@@ -878,6 +895,64 @@ class GraphEditingController(Controller):
         ok, node_id = self._mutate("Add Event Holder", _add, context="add event holder")
         return node_id if ok else None
 
+    def add_camera_node(self, plotter_id: int) -> int | None:
+        """The Camera tab's "-> Node" pick: add a Camera node seeded
+        from the live camera (:meth:`_new_node`), wire it into
+        ``plotter_id``'s ``scene`` port, make it the active view, and
+        select it (SCHEMA § Camera tab, "Saved views").
+
+        The node lands one ``holder_offset`` to the *left* of the
+        Plotter (it is a producer into ``scene``, so its edge runs left
+        to right like every other edge), stacked one ``cascade_step``
+        down per Camera node already feeding that Plotter.  Every other
+        active Camera node feeding the same Plotter is switched off, so
+        the new one is the sole active view.  All-or-nothing under one
+        undo entry.
+
+        Returns
+        -------
+        int or None
+            The new node's id, or ``None`` on a guarded failure
+            (unknown id or a non-Plotter node).
+        """
+
+        def _add() -> int:
+            graph: Graph = self.graph_model.base
+            if plotter_id not in graph:
+                raise ValidationError(f"no node with id {plotter_id} in the graph")
+            plotter = graph.node(plotter_id)
+            if not isinstance(plotter, PlotterNode):
+                raise ValidationError(
+                    f"node {plotter_id} is a {type(plotter).__name__}, not a Plotter"
+                )
+            existing = [
+                graph.node(edge.src)
+                for edge in graph.producers(plotter_id)
+                if edge.port == "scene" and isinstance(graph.node(edge.src), CameraNode)
+            ]
+            px, py = plotter.position
+            node = self._new_node(CameraNode)
+            node.position = (
+                px - self._holder_offset,
+                py + len(existing) * self._cascade_step,
+            )
+            node_id = self.graph_model.add_node(node)
+            try:
+                graph.check_connect(node_id, plotter_id, "scene")
+            except PvaError:
+                self.graph_model.remove_node(node_id)
+                raise
+            self.graph_model.connect(node_id, plotter_id, "scene")
+            for other in existing:
+                if other.params["active"].value:
+                    other.params.set("active", False)
+            node.params.set("active", True)
+            self.graph_model.select(node_id)
+            return node_id
+
+        ok, node_id = self._mutate("Add Camera Node", _add, context="add camera node")
+        return node_id if ok else None
+
     def _add_batch(
         self,
         nodes: Sequence[Node],
@@ -1164,13 +1239,106 @@ class GraphEditingController(Controller):
         )
         return edge if ok else None
 
+    # -- connector routes and cuts -------------------------------------------
+
+    def set_edge_route(
+        self, edge: DataEdge, points: Iterable[tuple[float, float]] | None
+    ) -> bool:
+        """Set (``None`` or no points clears) the angled route of
+        ``edge`` as one "Reroute" entry, coalesced per edge."""
+        ok, _ = self._mutate(
+            "Reroute",
+            lambda: self.graph_model.set_edge_route(edge, points),
+            key=("route", edge),
+            context="reroute",
+        )
+        return ok
+
+    def reset_edge_route(self, edge: DataEdge) -> bool:
+        """Drop ``edge``'s route, returning it to the automatic path."""
+        return self.set_edge_route(edge, None)
+
+    def begin_route_drag(self, edge: DataEdge) -> None:
+        """Arm coalescing for an interactive segment drag (the scene's
+        ``routeDragStarted``): the pre-drag snapshot is captured now,
+        before the first live route write."""
+        if self.history is None:
+            return
+        self._route_key = ("route", edge)
+        self._route_moved = False
+        self._route_start = (edge, self.graph_model.edge_route(edge))
+        self.history.record("Reroute", key=self._route_key)
+
+    def record_route_drag_move(self) -> None:
+        """The drag's first reported move: marks that it changed
+        something, so :meth:`end_route_drag` keeps the snapshot."""
+        if self._route_key is not None:
+            self._route_moved = True
+
+    def end_route_drag(self) -> None:
+        """The drag's release: discard the snapshot when nothing moved
+        (or the route ended where it began), then close the coalesce."""
+        if self.history is not None and self._route_key is not None:
+            edge, start = self._route_start
+            unchanged = not self._route_moved or (
+                edge in self.graph_model.base.data_edges()
+                and self.graph_model.edge_route(edge) == start
+            )
+            if unchanged:
+                self.history.discard_last()
+            self.history.end_coalesce()
+        self._route_key = None
+        self._route_moved = False
+        self._route_start = None
+
+    def cut_edges(self, keys: Iterable[tuple[Any, ...]]) -> int:
+        """Disconnect every edge named by ``keys`` (``(src, dst, port,
+        component, src_port)`` tuples) as one "Cut Connections" entry.
+
+        Returns
+        -------
+        int
+            How many edges were actually disconnected.
+        """
+        wanted = frozenset(tuple(key) for key in keys)
+        if not wanted:
+            return 0
+        graph: Graph = self.graph_model.base
+        edges = [
+            edge
+            for edge in graph.data_edges()
+            if (edge.src, edge.dst, edge.port, edge.component, edge.src_port)
+            in wanted
+        ]
+        if not edges:
+            return 0
+        key = ("cut", wanted)
+        self._record("Cut Connections", key=key)
+        self._begin_batch(key)
+        try:
+            cut = 0
+            for edge in edges:
+                if (
+                    self.request_disconnect(
+                        edge.dst, edge.port, edge.component, src=edge.src
+                    )
+                    is not None
+                ):
+                    cut += 1
+            if not cut and self.history is not None:
+                self.history.discard_last()
+            return cut
+        finally:
+            self._end_batch()
+
     # -- catalog ports (SCHEMA § parameter ports) ----------------------------
 
     def set_port_exposed(self, node_id: int, port: str, exposed: bool) -> bool:
         """Add or remove catalog port ``port`` on ``node_id`` (the
         pane's ⊕/⊖ button).
 
-        Adding is one plain mutation ("Add Port <port>"). Removing
+        Adding is one plain mutation ("Add Port <port>"; "Show Port
+        <port>" / "Hide Port <port>" for a quiet port). Removing
         disconnects every producer edge into ``port`` first
         (:meth:`request_disconnect`), batched under the *same* undo
         key as the removal itself (:meth:`_begin_batch`) -- exactly one
@@ -1186,6 +1354,9 @@ class GraphEditingController(Controller):
             failure (unknown node/port) or a no-op (already in the
             requested state).
         """
+        graph_base: Graph = self.graph_model.base
+        quiet = node_id in graph_base and port in graph_base.node(node_id).quiet_ports()
+        add_verb, remove_verb = ("Show", "Hide") if quiet else ("Add", "Remove")
         if exposed:
 
             def _expose() -> None:
@@ -1195,14 +1366,14 @@ class GraphEditingController(Controller):
                     )
 
             ok, _ = self._mutate(
-                f"Add Port {port}", _expose, node_id=node_id, context="expose port"
+                f"{add_verb} Port {port}", _expose, node_id=node_id, context="expose port"
             )
             self._refresh_relevance_if_selected(node_id)
             return ok
 
         graph: Graph = self.graph_model.base
         key = ("port", node_id, port)
-        self._record(f"Remove Port {port}", key=key)
+        self._record(f"{remove_verb} Port {port}", key=key)
         self._begin_batch(key)
         try:
             disconnected = False
@@ -1222,7 +1393,7 @@ class GraphEditingController(Controller):
                 return self.graph_model.set_port_exposed(node_id, port, False)
 
             ok, changed = self._mutate(
-                f"Remove Port {port}", _unexpose, node_id=node_id, context="remove port"
+                f"{remove_verb} Port {port}", _unexpose, node_id=node_id, context="remove port"
             )
             if not (disconnected or (ok and changed)):
                 if self.history is not None:
@@ -1959,6 +2130,41 @@ class GraphEditingController(Controller):
         )
         return ok
 
+    def move_selection(self, dx: float, dy: float) -> bool:
+        """Shift every node in the current selection by ``(dx, dy)`` --
+        display-only, never dirties (the canvas's Cmd+arrow nudge).  An
+        empty selection or a zero delta is a silent no-op that records
+        nothing.  Consecutive calls over the same selection coalesce
+        into one "Move" entry (key ``("nudge", selection)``).
+
+        A selected group is every transitive member selected, so a
+        group, a nested group, and a collapsed card all follow without a
+        group-specific branch.  Ids no longer in the graph are skipped.
+
+        Returns
+        -------
+        bool
+            True on success (including the no-op cases), False on a
+            guarded rejection (logged).
+        """
+        selection = tuple(self.graph_model.selection)
+        if not selection or (dx == 0.0 and dy == 0.0):
+            return True
+
+        def _move() -> None:
+            graph: Graph = self.graph_model.base
+            for node_id in selection:
+                if node_id not in graph:
+                    continue
+                model = self.graph_model.node_model(node_id)
+                x, y = model.position
+                model.set_position(x + dx, y + dy)
+
+        ok, _ = self._mutate(
+            "Move", _move, key=("nudge", selection), context="move selection"
+        )
+        return ok
+
     def set_group_port_sides(
         self, group_id: int, input_side: str, output_side: str
     ) -> bool:
@@ -1989,6 +2195,111 @@ class GraphEditingController(Controller):
                 raise ValidationError(str(exc)) from exc
 
         ok, _ = self._mutate("Group Port Sides", _set, context="group port sides")
+        return ok
+
+    def set_node_port_sides(
+        self,
+        node_ids: Sequence[int],
+        input_side: str | None,
+        output_side: str | None,
+        *,
+        keep_overrides: bool = False,
+    ) -> bool:
+        """Set the role-default port sides of every node in
+        ``node_ids`` (the Canvas tab's Ports combos) as one undo step;
+        any per-port override is cleared unless ``keep_overrides``
+        (the Port card moving the output).  A side of ``None`` keeps
+        each node's current one.  Display-only, never dirties.
+
+        Returns
+        -------
+        bool
+            True on success, False on a guarded rejection (logged).
+
+        Raises via :meth:`~_pva.controllers.abc.Controller.guard`
+        --------------------------------------------------------------
+        ValidationError
+            An unknown node id, or an illegal side.
+        """
+        ids = tuple(node_ids)
+
+        def _set() -> None:
+            for node_id in ids:
+                model = self.graph_model.node_model(node_id)
+                overrides = model.port_sides if keep_overrides else {}
+                try:
+                    model.set_port_sides(
+                        model.input_side if input_side is None else input_side,
+                        model.output_side if output_side is None else output_side,
+                    )
+                    for name, side in overrides.items():
+                        model.set_port_side(name, side)
+                except ValueError as exc:
+                    raise ValidationError(str(exc)) from exc
+
+        ok, _ = self._mutate(
+            "Port Sides", _set, key=("port_sides", ids), context="node port sides"
+        )
+        return ok
+
+    def set_port_side(self, node_id: int, name: str, side: str) -> bool:
+        """Place input ``name`` of ``node_id`` on ``side`` (the Canvas
+        tab's Port card).  Display-only, never dirties.
+
+        Returns
+        -------
+        bool
+            True on success, False on a guarded rejection (logged).
+
+        Raises via :meth:`~_pva.controllers.abc.Controller.guard`
+        --------------------------------------------------------------
+        ValidationError
+            An unknown node id or port name, or an illegal side.
+        """
+
+        def _set() -> None:
+            model = self.graph_model.node_model(node_id)
+            try:
+                model.set_port_side(name, side)
+            except ValueError as exc:
+                raise ValidationError(str(exc)) from exc
+
+        ok, _ = self._mutate(
+            "Port Side",
+            _set,
+            key=("port_side", node_id, name),
+            node_id=node_id,
+            context="port side",
+        )
+        return ok
+
+    def place_port(self, node_id: int, role: str, name: str, side: str) -> bool:
+        """Place the selected port on ``side``: an input moves alone, an
+        output moves the node's output side with its per-port overrides
+        kept (the Port card and the port-side chords).  Display-only,
+        never dirties.
+
+        Returns
+        -------
+        bool
+            True on success, False on a guarded rejection (logged).
+
+        Raises via :meth:`~_pva.controllers.abc.Controller.guard`
+        --------------------------------------------------------------
+        ValidationError
+            An unknown role, node id or port name, or an illegal side.
+        """
+        if role == "input":
+            return self.set_port_side(node_id, name, side)
+        if role == "output":
+            return self.set_node_port_sides(
+                [node_id], None, side, keep_overrides=True
+            )
+
+        def _reject() -> None:
+            raise ValidationError(f"unknown port role {role!r}")
+
+        ok, _ = self.guard(_reject, node_id=node_id, context="port side")
         return ok
 
     # -- layout (SCHEMA, "GUI surfaces" -- Canvas tab "Optimize Layout") -----
@@ -2077,6 +2388,9 @@ class GraphEditingController(Controller):
             return True
 
         def _layout() -> None:
+            for edge in graph.data_edges():
+                if graph.edge_route(edge) is not None:
+                    self.graph_model.set_edge_route(edge, None)
             owner = self._layout_owner_map(graph, units)
             edges = self._layout_unit_edges(graph, owner)
 
@@ -2505,7 +2819,12 @@ class GraphEditingController(Controller):
             # current ``scene`` wiring even if nothing routed through
             # ``ViewportController`` since the last topology change.
             refresh_pick_targets(graph, ids[0])
-        model = ParameterSetModel(node.params, node.visible_params, node.port_groups)
+        model = ParameterSetModel(
+            node.params,
+            node.visible_params,
+            node.port_groups,
+            quiet_port_groups=node.quiet_port_groups,
+        )
         if self.history is not None:
             history = self.history
             node_id = ids[0]
@@ -2514,7 +2833,7 @@ class GraphEditingController(Controller):
             )
             model.on_edit_failed = history.discard_last
         model.subscribe()
-        self._last_note = self.describe_selection(ids).note
+        self._last_note = self.describe_selection((ids[0],)).note
         self._set_current_params(model)
 
     def _set_current_params(self, model: ParameterSetModel | None) -> None:

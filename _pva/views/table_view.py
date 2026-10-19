@@ -6,8 +6,8 @@ one :class:`~_pva.base.tabular.Table`; :class:`DatasetTableWindow` is
 the non-modal window (info header, an axis bar for a pinned grid
 slab, the table itself); :class:`DatasetTables` is the owner -- single
 instance per ``(node_id, component)``, modeled on
-:class:`~_pva.views.capture_ui.CaptureMenu`'s
-:meth:`~_pva.views.capture_ui.CaptureMenu.open_animate_editor`: when
+:class:`~_pva.views.capture_ui.ExportMenu`'s
+:meth:`~_pva.views.capture_ui.ExportMenu.open_animate_editor`: when
 the node's cache does not currently hold the requested payload, it
 pins the cache (unless already pinned), demands one evaluation, and
 opens the window once that pass lands it -- reported to the terminal
@@ -211,7 +211,7 @@ class DatasetTableWindow(QDialog):
         *,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent, Qt.WindowType.Tool)
+        super().__init__(parent, Qt.WindowType.Window)
         self._component = component
         self._payload: object = None
         self._pins: dict[str, int] = {}

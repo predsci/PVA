@@ -1,4 +1,4 @@
-"""CaptureMenu: the Capture menu's Qt half (SCHEMA, "Capture", "Animations").
+"""ExportMenu: the File ▸ Export submenu's Qt half (SCHEMA, "Capture", "Animations").
 
 Mirrors :class:`~_pva.views.session_ui.SessionFiles`' injection style
 (the app wires callables in, this module never reaches into ``app.py``
@@ -10,14 +10,14 @@ Pyvista-free at import time: the injected ``viewport_for_plotter``/
 ``current_plotter_id``/``main_plotter_id`` callables are the only way
 this module's screenshot actions ever touch a live viewport, so this
 module never imports ``_pva.app`` or pyvista at module level.  The one
-exception is :meth:`CaptureMenu.open_animate_editor`, which imports
+exception is :meth:`ExportMenu.open_animate_editor`, which imports
 :class:`~_pva.views.animate_ui.AnimateEditor` (pulls in pyvista
 transitively through ``controllers/animate.py`` -> ``base/plot3d.py``)
 lazily, inside the method itself, so constructing a bare
-:class:`CaptureMenu` -- and every screenshot action -- stays exactly as
-cheap and pyvista-free as before.  "Capture Viewport" saves immediately
-to the resolved screenshots folder under a timestamped name; "Capture
-Viewport As…" is the one dialog this module owns
+:class:`ExportMenu` -- and every screenshot action -- stays exactly as
+cheap and pyvista-free as before.  "Screenshot" saves immediately
+to the resolved screenshots folder under a timestamped name; "Screenshot
+As…" is the one dialog this module owns
 (:mod:`~_pva.views.session_ui` owns every *session* file dialog, not
 this one). Every screenshot outcome -- success, a missing/dead
 viewport, an uncreatable folder, or a raised screenshot error -- logs
@@ -47,11 +47,12 @@ from .keymap import apply_shortcut
 
 if TYPE_CHECKING:
     from ..app import PvaMainWindow
+    from ..base.camera_views import CameraViews
     from ..controllers.animate import AnimateController
     from ..models.graph import GraphModel
     from .animate_ui import AnimateEditor
 
-__all__ = ["CaptureMenu"]
+__all__ = ["ExportMenu"]
 
 
 class _Screenshottable(Protocol):
@@ -69,15 +70,15 @@ class _Screenshottable(Protocol):
     ) -> Path: ...
 
 
-class CaptureMenu(QMenu):
-    """The Capture menu (SCHEMA, "Capture"): Capture Viewport / Capture
-    Viewport As… / Open Screenshots Folder.
+class ExportMenu(QMenu):
+    """The Export submenu of File (SCHEMA, "Capture"): Screenshot /
+    Screenshot As… / Animate… / Media Folder.
 
     Parameters
     ----------
     window : QWidget
-        The main window -- only used as the dialog parent for Capture
-        Viewport As… (not forwarded as this ``QMenu``'s own Qt parent,
+        The main window -- only used as the dialog parent for Screenshot
+        As… (not forwarded as this ``QMenu``'s own Qt parent,
         so a plain stand-in works for :meth:`for_window`'s own tests).
     current_plotter_id : callable
         ``() -> int | None`` -- the Camera tab's currently selected
@@ -96,6 +97,9 @@ class CaptureMenu(QMenu):
         ``log(source, message, ok)``, routed to the Terminal pane by
         the caller (``app.py``'s ``PvaMainWindow._log``); defaults to a
         no-op.
+    camera_views : CameraViews, optional
+        The saved-views store forwarded to the Animate editor's Camera
+        selector.
     """
 
     def __init__(
@@ -109,14 +113,17 @@ class CaptureMenu(QMenu):
         log: Callable[[str, str, bool], None] | None = None,
         animate: AnimateController | None = None,
         graph_model: Callable[[], GraphModel] | None = None,
+        camera_views: CameraViews | None = None,
     ) -> None:
-        # Not forwarded as this QMenu's own Qt parent -- the menu bar
-        # takes ownership once ``bar.addMenu`` adds it, so the Qt
-        # parent is left unset here; ``window`` is kept only as the
-        # dialog parent for Capture Viewport As… and the Animate
+        # Not forwarded as this QMenu's own Qt parent -- the File menu
+        # adds this submenu via ``FileMenu(export_menu=)``, and
+        # ``QMenu.addMenu`` does not reparent, so ``window.export_menu``
+        # (``views/menubar.py``) is the reference that keeps it alive;
+        # ``window`` is kept only as the
+        # dialog parent for Screenshot As… and the Animate
         # editor's parent, so ``for_window`` stays testable against a
         # bare stand-in.
-        super().__init__("Capture")
+        super().__init__("Export")
         self._window = window
         self._current_plotter_id = current_plotter_id
         self._viewport_for_plotter = viewport_for_plotter
@@ -125,14 +132,15 @@ class CaptureMenu(QMenu):
         self._log = log if log is not None else (lambda source, message, ok: None)
         self._animate = animate
         self._graph_model = graph_model
+        self._camera_views = camera_views
         self._animate_editor: AnimateEditor | None = None
 
-        capture_action = QAction("Capture Viewport", self)
+        capture_action = QAction("Screenshot", self)
         apply_shortcut(capture_action, "capture.viewport")
         capture_action.triggered.connect(lambda *_a: self.capture_viewport())
         self.addAction(capture_action)
 
-        capture_as_action = QAction("Capture Viewport As…", self)
+        capture_as_action = QAction("Screenshot As…", self)
         apply_shortcut(capture_as_action, "capture.viewport_as")
         capture_as_action.triggered.connect(lambda *_a: self.capture_viewport_as())
         self.addAction(capture_as_action)
@@ -144,13 +152,13 @@ class CaptureMenu(QMenu):
 
         self.addSeparator()
 
-        open_folder_action = QAction("Open Screenshots Folder", self)
+        open_folder_action = QAction("Media Folder", self)
         open_folder_action.triggered.connect(lambda *_a: self.open_screenshots_folder())
         self.addAction(open_folder_action)
 
     @classmethod
-    def for_window(cls, window: PvaMainWindow) -> CaptureMenu:
-        """Build a :class:`CaptureMenu` wired to a real
+    def for_window(cls, window: PvaMainWindow) -> ExportMenu:
+        """Build an :class:`ExportMenu` wired to a real
         :class:`~_pva.app.PvaMainWindow` -- the one production call
         site (``app.py``'s ``_build_menus``)."""
         return cls(
@@ -161,12 +169,13 @@ class CaptureMenu(QMenu):
             log=window._log,
             animate=window.core.animate,
             graph_model=lambda: window.core.graph_model,
+            camera_views=getattr(window, "camera_views", None),
         )
 
     # -- viewport resolution -------------------------------------------------
 
     def resolve_viewport(self) -> tuple[int | None, _Screenshottable | None]:
-        """The Plotter id / viewport a Capture action should act on:
+        """The Plotter id / viewport an Export action should act on:
         the Camera tab combo's current selection, falling back to the
         main Plotter when nothing is selected there."""
         pid = self._current_plotter_id()
@@ -215,7 +224,7 @@ class CaptureMenu(QMenu):
         default_name = capture_filename(directory, stem=CAPTURE_STEM).name
         path_str, _filter = QFileDialog.getSaveFileName(
             self._window,
-            "Capture Viewport As",
+            "Screenshot As",
             str(directory / default_name),
             "PNG images (*.png)",
         )
@@ -252,6 +261,7 @@ class CaptureMenu(QMenu):
             self._animate,
             main_plotter_id=self._main_plotter_id,
             viewport_for_plotter=self._viewport_for_plotter,
+            camera_views=self._camera_views,
             parent=self._window,
         )
         editor.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)

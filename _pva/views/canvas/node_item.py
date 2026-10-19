@@ -67,6 +67,7 @@ from ..style import (
     METRICS,
     Z_NODE,
     Z_PORT,
+    paint_card_glow,
     paint_card_shadow,
     port_color,
     qta_icon,
@@ -82,8 +83,10 @@ from .card_layout import (
     body_height,
     card_layout,
     component_offset,
-    port_positions,
+    grid_snap,
+    port_positions_by_side,
     side_normal,
+    snap_point,
 )
 
 if TYPE_CHECKING:
@@ -117,7 +120,7 @@ _PAYLOAD_CURRENCY: dict[str, str] = {
     #: reader or a fileset.
     "vector_field": "generator",
     #: A `~_pva.base.primitives.TimeStamp` (the DateTime controller's
-    #: payload, and Read/Tracer's ``time`` drive port).
+    #: payload, and a reader's ``time`` drive port).
     "time": "primitive",
 }
 
@@ -237,16 +240,41 @@ class PortDot(QGraphicsItem):
         self.kind = kind
         self.optional = optional
         self.highlighted = False
+        self.selected = False
         self.setZValue(Z_PORT)
         self.setToolTip(port_tooltip(name, doc))
 
+    def _radius(self) -> float:
+        """The dot's base radius (components are scaled)."""
+        return _M["port_r"] * (
+            _M["component_port_scale"] if self.role == "component" else 1.0
+        )
+
+    def ring_path(self) -> QPainterPath:
+        """The selection ring outline: a circle for inputs, a diamond
+        for outputs and components (matching the dot glyph)."""
+        path = QPainterPath()
+        halo = _M["port_halo"] / 2
+        if self.role in ("output", "component"):
+            ring = _diamond(self._radius() * float(_M["port_diamond_scale"]) + halo)
+            path.addPolygon(ring)
+            path.closeSubpath()
+        else:
+            ring_r = self._radius() + halo
+            path.addEllipse(QPointF(0, 0), ring_r, ring_r)
+        return path
+
     def boundingRect(self) -> QRectF:  # noqa: N802 (Qt API)
-        # An output/component dot's diamond circumradius (port_r *
-        # component_port_scale? * port_diamond_scale, e.g. 5 * 1.25 =
-        # 6.25 at the shipped defaults) stays under this circle-sized
-        # halo (port_r + port_halo = 8) -- no separate diamond case
-        # needed here.
-        m = _M["port_r"] + _M["port_halo"]
+        # The larger of the circle-sized halo and the selection ring's
+        # circumradius plus half its pen, read live so a style change
+        # never leaves a stale (clipping) rect.
+        reach = self._radius() + _M["port_halo"] / 2
+        if self.role in ("output", "component"):
+            reach = (
+                self._radius() * float(_M["port_diamond_scale"]) + _M["port_halo"] / 2
+            )
+        pen_w = float(_M["selection_border_width"])
+        m = max(_M["port_r"] + _M["port_halo"], reach + pen_w / 2)
         return QRectF(-m, -m, 2 * m, 2 * m)
 
     def paint(
@@ -266,9 +294,7 @@ class PortDot(QGraphicsItem):
             color = QColor(_C["event_port"])
         else:
             color = port_color(self.kind)
-        radius = _M["port_r"] * (
-            _M["component_port_scale"] if self.role == "component" else 1.0
-        )
+        radius = self._radius()
         pens = resolved_pens()
         painter.setPen(pens.port_highlight if self.highlighted else pens.port_outline)
         if self.optional:
@@ -278,8 +304,7 @@ class PortDot(QGraphicsItem):
         # Outputs/components draw as a diamond (square rotated 45°) so
         # they read as distinct from an input's circle even at a
         # glance, independent of which side a port sits on;
-        # optional is an input-only flag, so
-        # the ring below stays circular unconditionally.
+        # optional is an input-only flag.
         if self.role in ("output", "component"):
             painter.drawPolygon(_diamond(radius * float(_M["port_diamond_scale"])))
         else:
@@ -290,6 +315,18 @@ class PortDot(QGraphicsItem):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             inset = _M["port_ring_inset"]
             painter.drawEllipse(QPointF(0, 0), radius - inset, radius - inset)
+        if self.selected:
+            # Selection ring just outside the dot.
+            painter.setPen(pens.selection_border)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(self.ring_path())
+
+    def set_selected(self, on: bool) -> None:
+        """Toggle the selected-port ring (the Canvas tab's Port card
+        edits the selected port)."""
+        if on != self.selected:
+            self.selected = on
+            self.update()
 
     def set_highlight(self, on: bool) -> None:
         """Toggle the drag-to-connect compatibility highlight."""
@@ -567,10 +604,9 @@ class _CardPaintMixin:
     and calls these with its own rects.
 
     Mixed onto a :class:`~PySide6.QtWidgets.QGraphicsObject` subclass;
-    ``self._flash`` / ``self._error_outline`` are read via ``getattr``
-    with a ``False`` default so a group item (which tracks neither -- a
-    group never itself evaluates) can share :meth:`_border_pen`
-    unchanged.
+    ``self._error_outline`` is read via ``getattr`` with a ``False``
+    default so a group item (which does not track it -- a group never
+    itself evaluates) can share :meth:`_border_pen` unchanged.
     """
 
     def _border_pen(
@@ -579,14 +615,12 @@ class _CardPaintMixin:
         *,
         group: bool = False,
     ) -> QPen:
-        """The card border pen: persistent error red > completion-flash
-        hue > selection > the plain border (``group`` picks
-        ``group_border`` over ``card_border``)."""
+        """The card border pen: persistent error red > selection > the
+        plain border (``group`` picks ``group_border`` over
+        ``card_border``)."""
         pens = resolved_pens()
         if getattr(self, "_error_outline", False):
             return pens.feedback_error
-        if getattr(self, "_flash", False):
-            return pens.feedback_hue
         if selected:
             return pens.selection_border
         return pens.group_border if group else pens.card_border
@@ -810,7 +844,11 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
             )
         self._layout_ports()
 
-        self.setPos(*model.position)
+        self._syncing_pos = True
+        try:
+            self.setPos(*model.position)
+        finally:
+            self._syncing_pos = False
         self.setToolTip(tooltip_text(type(node).type_name, self.node_id))
 
     # -- shared construction bookkeeping (also used by PlotterItem) --------
@@ -843,7 +881,7 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
         self._selected_component: str | None = None
         self._table_icon = TableIconItem(self)
         self._editor: _TitleEditor | None = None
-        self._flash = False
+        self._glow = 0.0
         self._error_outline = False
         self._icon: QIcon = type_icon(
             type(model.base).type_name, color=_C["title_icon"]
@@ -863,18 +901,25 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
         sides, each counting its inputs plus the output when it lands
         there too (a side with everything on
         top/bottom needs no vertical body at all, hence ``max`` rather
-        than a sum of every side).  Every declared input port is a
-        real, always-visible dot (SCHEMA § parameter ports --
-        there is no hidden-dot filtering left)."""
-        n_visible = len(self.in_ports)
-        n_left = n_visible if self.model.input_side == "left" else 0
-        n_right = n_visible if self.model.input_side == "right" else 0
-        if self.out_port is not None:
-            if self.model.output_side == "left":
-                n_left += 1
-            elif self.model.output_side == "right":
-                n_right += 1
-        return max(n_left, n_right)
+        than a sum of every side).  Counts the *drawn* input dots
+        (``model.visible_inputs()``): a quiet port is drawn only while
+        it is relevant, wired or pinned."""
+        sides = self._port_names_by_side(include_output=self.out_port is not None)
+        return max(len(sides["left"]), len(sides["right"]))
+
+    def _port_names_by_side(
+        self, *, include_output: bool = True
+    ) -> dict[str, list[str]]:
+        """The port names on each side: the drawn inputs, in declared
+        order, at their effective sides,
+        then the output (named ``"output"``, which no input port can
+        be) at its own."""
+        sides: dict[str, list[str]] = {"left": [], "top": [], "right": [], "bottom": []}
+        for name in self.in_ports:
+            sides[self.model.effective_input_side(name)].append(name)
+        if include_output:
+            sides[self.model.output_side].append("output")
+        return sides
 
     def _body_h(self) -> float:
         return body_height(self._busiest_side_count(), _M)
@@ -1001,39 +1046,39 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
 
     def _layout_ports(self) -> None:
         """Re-place every input dot and the output dot from
-        :func:`~.card_layout.port_positions`:
+        :func:`~.card_layout.port_positions_by_side`:
         called on construction and whenever anything that shifts a
         port's slot changes -- the port/output side themselves
         (:meth:`_on_port_sides`), the card's height (payload arrival/
         expand-collapse, :meth:`set_payload` / :meth:`set_expanded`),
         since a bottom-side port's ``y`` tracks the card height -- or
         the input-port set itself (:meth:`rebuild_in_ports`, SCHEMA §
-        parameter ports).  Every declared port is a real,
-        always-visible dot; there is no hidden-dot filtering left.
+        parameter ports).  Every drawn port is a real dot; which ports are
+        drawn is decided by :meth:`_build_in_ports`.
         """
-        names = list(self.in_ports)
-        positions, out_pos = port_positions(
-            len(names),
-            self.model.input_side,
-            self.model.output_side,
+        placed = port_positions_by_side(
+            self._port_names_by_side(include_output=self.out_port is not None),
             self._body_h(),
             self._height(),
             _M,
         )
-        for name, pos in zip(names, positions, strict=True):
-            self.in_ports[name].setPos(*pos)
+        for name, dot in self.in_ports.items():
+            dot.setPos(*placed[name])
         if self.out_port is not None:
-            self.out_port.setPos(*out_pos)
+            self.out_port.setPos(*placed["output"])
 
     def _build_in_ports(self) -> None:
-        """(Re)build :attr:`in_ports` from the live node's current
-        ``inputs`` mapping: one hollow-when-``optional`` dot per entry,
+        """(Re)build :attr:`in_ports` from the live node's currently
+        visible inputs (``model.visible_inputs()`` -- a quiet port is
+        drawn only while relevant, wired or pinned): one
+        hollow-when-``optional`` dot per entry,
         colored per accepted kind (first accepted kind's hue).  Shared
         by ``__init__`` and :meth:`rebuild_in_ports` (SCHEMA § parameter
         ports) -- assumes :attr:`in_ports` is already empty
         (the caller tears down any prior dots first)."""
         node = self.model.base
-        for port in node.inputs.values():
+        for name in self.model.visible_inputs():
+            port = node.inputs[name]
             dot = PortDot(
                 self,
                 self.node_id,
@@ -1047,22 +1092,25 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
 
     def rebuild_in_ports(self) -> None:
         """Rebuild every input dot from scratch after a catalog port
-        was exposed or unexposed (``model.portsChanged``, SCHEMA §
-        parameter ports): removes the old :class:`PortDot`
-        items, re-derives :attr:`in_ports` from the node's current
-        ``inputs`` via :meth:`_build_in_ports`, then re-lays out the
+        was exposed or unexposed, or a quiet port appeared or went away
+        (``model.portsChanged``, SCHEMA § parameter ports): removes the
+        old :class:`PortDot` items, re-derives :attr:`in_ports` from the node's visible
+        inputs via :meth:`_build_in_ports`, then re-lays out the
         card (the payload boxes too -- adding/removing a port can
         change the body height they sit below).  Emits
         ``expandedChanged`` unconditionally, reusing the existing
         signal exactly like :meth:`set_expanded`, so the scene re-paths
         every edge touching this node and refits any enclosing group's
         boundary dots."""
+        # The card height follows the port count: announce the geometry
+        # change before the old dots go, so the scene index drops the
+        # old outline rather than the shrunken one.
+        self.prepareGeometryChange()
         for dot in self.in_ports.values():
             if dot.scene() is not None:
                 dot.scene().removeItem(dot)
             dot.setParentItem(None)
         self.in_ports = {}
-        self.prepareGeometryChange()
         self._build_in_ports()
         self._rebuild_boxes()
         self._layout_ports()
@@ -1094,14 +1142,12 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
         portless -- where the dot would sit if this node had one)."""
         if self.out_port is not None:
             return self.out_port.anchor()
-        _, out_pos = port_positions(
-            len(self.in_ports),
-            self.model.input_side,
-            self.model.output_side,
+        out_pos = port_positions_by_side(
+            self._port_names_by_side(),
             self._body_h(),
             self._height(),
             _M,
-        )
+        )["output"]
         return self.mapToScene(QPointF(*out_pos))
 
     def output_normal(self) -> QPointF:
@@ -1111,28 +1157,23 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
 
     def input_anchor(self, port: str) -> QPointF:
         """The anchor of input port ``port``: the dot's own anchor when
-        the port has one; otherwise the input-side body midpoint --
-        where a lone input would sit (:func:`~.card_layout.
-        port_positions` with a single input) -- covering a port that
+        the port has one; otherwise the body midpoint of the port's
+        effective side -- where it would sit alone (:func:`~.card_layout.
+        port_positions_by_side` with that port only) -- covering a port that
         is not currently exposed (an unexposed catalog port, SCHEMA §
         parameter ports) or otherwise not declared at all."""
         dot = self.in_ports.get(port)
         if dot is not None:
             return dot.anchor()
-        positions, _ = port_positions(
-            1,
-            self.model.input_side,
-            self.model.output_side,
-            self._body_h(),
-            self._height(),
-            _M,
-        )
-        return self.mapToScene(QPointF(*positions[0]))
+        side = self.model.effective_input_side(port)
+        pos = port_positions_by_side(
+            {side: [port]}, self._body_h(), self._height(), _M
+        )[port]
+        return self.mapToScene(QPointF(*pos))
 
     def input_normal(self, port: str) -> QPointF:
-        """Every input's outward unit normal (``model.input_side``)
-        -- all inputs share one side."""
-        return QPointF(*side_normal(self.model.input_side))
+        """Input ``port``'s outward unit normal (its effective side)."""
+        return QPointF(*side_normal(self.model.effective_input_side(port)))
 
     def component_anchor(self, component: str | None) -> QPointF:
         """A component edge's source anchor: the inner box when expanded,
@@ -1290,10 +1331,12 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
 
     # -- feedback styling ---------------------------------------------------
 
-    def set_flash(self, on: bool) -> None:
-        """Toggle the completion border flash (evaluation feedback)."""
-        if on != self._flash:
-            self._flash = on
+    def set_glow(self, level: float) -> None:
+        """Set the evaluation glow's level (0..1, ``0`` = none); repaints
+        only when the level changes."""
+        level = max(0.0, min(1.0, float(level)))
+        if level != self._glow:
+            self._glow = level
             self.update()
 
     def set_error_outline(self, on: bool) -> None:
@@ -1314,6 +1357,8 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
         rect = self._card_rect()
         selected = self.isSelected()
 
+        if self._glow > 0:
+            paint_card_glow(painter, rect, _M["card_radius"], self._glow)
         paint_card_shadow(painter, rect, _M["card_radius"])
         painter.setPen(self._border_pen(selected))
         body = QPainterPath()
@@ -1483,6 +1528,14 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
     def itemChange(  # noqa: N802 (Qt API)
         self, change: QGraphicsItem.GraphicsItemChange, value: Any
     ) -> Any:
+        if (
+            change == QGraphicsItem.GraphicsItemChange.ItemPositionChange
+            and not self._syncing_pos
+        ):
+            spacing = grid_snap("nodes")
+            if spacing is not None:
+                x, y = snap_point(value.x(), value.y(), spacing)
+                return QPointF(x, y)
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
             if not self._syncing_pos:
                 # Position drags write back through the model.

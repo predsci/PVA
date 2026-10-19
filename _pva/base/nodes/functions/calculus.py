@@ -56,7 +56,7 @@ import numpy as np
 from astropy import units as u
 
 from ... import geometry, nullpoints
-from ...align import REMEDY, scales_close
+from ...align import REMEDY, scale_mismatch_detail, scales_close
 from ...dataset import AXIS_NAMES, VECTOR_COMPONENTS, GridDataset
 from ...errors import AlignmentError, ValidationError
 from ...mesh import MeshDataset
@@ -513,8 +513,9 @@ class _VectorAlgebraBase(FunctionNode):
         for ax, name in enumerate(AXIS_NAMES):
             if a.shape[ax] > 1 and not scales_close(a.scales[ax], b.scales[ax], rtol):
                 raise AlignmentError(
-                    f"axis {name}: the two grids' scales do not match "
-                    f"elementwise (rtol={rtol})",
+                    f"axis {name}: shapes agree but the two grids' scales are "
+                    "outside tolerance: "
+                    f"{scale_mismatch_detail(a.scales[ax], b.scales[ax], rtol)}",
                     remedy=REMEDY,
                 )
         return a, self._uniform(a, "a"), self._uniform(b, "b")

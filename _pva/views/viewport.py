@@ -37,11 +37,14 @@ rtp -> Cartesian at this same boundary), screenshots for the
 Exporter's screenshot kind, and the pick-mode arming API for ``uinput``
 primitives (armed picks fire on pyvista's default right-click gesture
 or on Cmd/Ctrl+left-click, coexisting with left-drag trackball
-rotation).  Both pick modes hand their callback a
+rotation).  Point picking hands its callback a
 :class:`~_pva.base.picking.PickHits` -- one hit (index 0, the nearest)
-with "Pick through" off, every actor/mesh crossed along the pick ray,
+with "Pick through" off, every actor crossed along the pick ray,
 nearest first, with it on (the ``cell``/``point`` pickers only; the
-hardware picker has no multi-hit API and ignores the option).
+hardware picker has no multi-hit API and ignores the option).  Mesh
+picking hands its callback a :class:`~_pva.base.picking.MeshPick` --
+the owning Plot's source dataset (the committed spec's ``data``);
+with pick-through on, the nearest crossed Plot's.
 
 Actor lifecycle: :meth:`~PlotViewport.remove_actor` is the in-pass
 primitive -- ``execute_spec`` calls it to drop a node's previous actor
@@ -84,7 +87,7 @@ from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
-from ..base.picking import PickHits, order_by_distance
+from ..base.picking import MeshPick, PickHits, order_by_distance
 from ..base.plot3d import (
     PvaPlotMixin,
     apply_camera_spec,
@@ -136,9 +139,13 @@ __all__ = [
 #: kwargs, parsed ``target`` mesh) -- mirrors ``controllers.viewport.
 #: PickChord``; duplicated here rather than imported so this views
 #: module never depends on the controllers layer.  ``callback``
-#: receives a :class:`~_pva.base.picking.PickHits` per firing.
+#: receives a :class:`~_pva.base.picking.PickHits` (point) or
+#: :class:`~_pva.base.picking.MeshPick` (mesh) per firing.
 PickChord = tuple[
-    str, "Callable[[PickHits], None] | None", Mapping[str, object], "int | None"
+    str,
+    "Callable[[PickHits], None] | Callable[[MeshPick], None] | None",
+    Mapping[str, object],
+    "int | None",
 ]
 
 
@@ -306,15 +313,6 @@ def _split_pick_through(
     return opts, flag and opts.get("picker") != "hardware"
 
 
-def _actor_points(actor: Any) -> np.ndarray | None:
-    """A picked actor's mesh points (``actor.mapper.dataset.points``),
-    or ``None`` when the actor carries no mesh to read them from."""
-    mesh = getattr(getattr(actor, "mapper", None), "dataset", None)
-    if mesh is None:
-        return None
-    return np.asarray(mesh.points, dtype=float)
-
-
 # ---------------------------------------------------------------------------
 # Chord keys: the application-wide held-digit tracker
 # ---------------------------------------------------------------------------
@@ -479,7 +477,7 @@ class _PickArming:
         The owning viewport's coordinate frame --
         ``"cartesian"`` (default) or ``"spherical"``: on
         ``"spherical"``, :meth:`apply_camera` applies ``position`` /
-        ``up`` / ``focal`` raw (no :func:`spherical_to_cartesian`), and
+        ``focal`` raw (no :func:`spherical_to_cartesian`), and
         ignores ``focus_mode``/``p_angle`` altogether -- LOS/FOV and
         p-angle-relative-to-solar-north are meaningless without real
         solar-frame Cartesian geometry ("no transform anywhere").
@@ -491,20 +489,30 @@ class _PickArming:
         filtering; ``None`` (the default) makes every targeted chord
         ignore every pick (headless callers that never inject one
         never arm a targeted chord in the first place).
+    source_for : callable, optional
+        ``source_for(node_id) -> dataset | None`` -- the owning
+        :class:`PlotViewport`'s :meth:`~PlotViewport.source_for`, the
+        committed spec's source dataset for a Plot node.  Mesh picks
+        fire it (via :meth:`_mesh_source`); ``None`` (the default)
+        makes every mesh pick fire nothing.
 
-    Every point/mesh pick callback receives a
-    :class:`~_pva.base.picking.PickHits`, not a bare tuple/array: one
-    hit (index 0) with the holder's "Pick through" option off, every
-    actor/mesh the ray crosses (nearest first, by camera distance)
-    with it on -- read from the live picker's ``GetProp3Ds`` /
-    ``GetPickedPositions`` (:meth:`_ray_hits`), unavailable on the
-    hardware picker (:func:`_split_pick_through` disables pick-through
-    outright in that case).  With a ``target`` set, pick-through fires
-    on an occluded target (filtered from the whole ray, not just the
-    nearest hit); nothing fires when nothing on the ray resolves to
-    it.  The picked-point/mesh highlight (``show_point``/``show``)
-    stays pyvista's own nearest-hit marker regardless -- pick-through
-    only changes what the event payload carries.
+    A point pick callback receives a :class:`~_pva.base.picking.
+    PickHits`, not a bare tuple/array: one hit (index 0) with the
+    holder's "Pick through" option off, every actor the ray crosses
+    (nearest first, by camera distance) with it on -- read from the
+    live picker's ``GetProp3Ds`` / ``GetPickedPositions``
+    (:meth:`_ray_hits`), unavailable on the hardware picker
+    (:func:`_split_pick_through` disables pick-through outright in that
+    case).  A mesh pick callback receives a :class:`~_pva.base.picking.
+    MeshPick`: the picked actor's owning Plot and that Plot's source
+    dataset; with pick-through on, the nearest crossed Plot that
+    resolves to a known source.  With a ``target`` set, pick-through
+    fires on an occluded target (filtered from the whole ray, not just
+    the nearest hit); nothing fires when nothing on the ray resolves to
+    it, nor when the actor has no owning Plot.  The picked-point/mesh
+    highlight (``show_point``/``show``) stays pyvista's own nearest-hit
+    marker regardless -- pick-through only changes what the event
+    payload carries.
     """
 
     def __init__(
@@ -514,11 +522,13 @@ class _PickArming:
         letterbox: Callable[[float | None], None] | None = None,
         frame: str = "cartesian",
         node_for_actor: Callable[[Any], int | None] | None = None,
+        source_for: Callable[[int], object | None] | None = None,
     ) -> None:
         self.plotter = plotter
         self._letterbox = letterbox
         self.frame = frame
         self._node_for_actor = node_for_actor
+        self._source_for = source_for
         self._pick_armed = False
         #: True while the one-shot ⌖ pick is armed (:meth:`arm_pick`)
         #: -- takes precedence over any chord: while armed, the
@@ -779,9 +789,24 @@ class _PickArming:
         base = {"callback": _picked, "show_message": message, "use_picker": True}
         _call_with_fallback(self.plotter.enable_point_picking, base, opts)
 
+    def _mesh_source(self, actor: Any) -> MeshPick | None:
+        """The :class:`~_pva.base.picking.MeshPick` for a picked
+        ``actor``: its owning Plot id (:attr:`_node_for_actor`) and that
+        Plot's source dataset (:attr:`_source_for`), or ``None`` when
+        either is unavailable."""
+        if self._node_for_actor is None or self._source_for is None or actor is None:
+            return None
+        node_id = self._node_for_actor(actor)
+        if node_id is None:
+            return None
+        data = self._source_for(node_id)
+        if data is None:
+            return None
+        return MeshPick(node_id, data)
+
     def _enable_mesh_picking(
         self,
-        callback: Callable[[PickHits], None],
+        callback: Callable[[MeshPick], None],
         *,
         options: Mapping[str, object] | None = None,
         target: int | None = None,
@@ -799,27 +824,25 @@ class _PickArming:
                 ray = self._ray_hits(picker, target) if picker is not None else None
                 if ray is not None:
                     actors, _positions = ray
-                    groups = [
-                        pts for a in actors if (pts := _actor_points(a)) is not None
-                    ]
-                    if not groups:
-                        return
-                    callback(PickHits.concatenate(groups))
+                    for a in actors:
+                        pick = self._mesh_source(a)
+                        if pick is not None:
+                            callback(pick)
+                            return
                     return
             if not self._matches_target(target, actor):
                 return
-            points = _actor_points(actor)
-            if points is None:
-                return
-            callback(PickHits.nearest(points))
+            pick = self._mesh_source(actor)
+            if pick is not None:
+                callback(pick)
 
         # ``use_actor=True`` (mesh picking's own equivalent of
         # ``use_picker`` -- it has no raw picker to hand the callback)
         # rides in ``base`` for the same reason as point picking's
         # ``use_picker`` above; the callback receives the picked actor
         # itself rather than its mesh, so target resolution needs
-        # nothing further and the mesh comes from the actor's own
-        # mapper.
+        # nothing further and the payload comes from the viewport's
+        # kept spec for the owning Plot.
         base = {
             "callback": _picked,
             "show": False,
@@ -1024,6 +1047,10 @@ class PlotViewport(QWidget):
         if isinstance(self.plotter, QWidget):
             self._layout.addWidget(self.plotter)
         self._actors: dict[int, pv.Actor] = {}
+        #: The committed spec behind each actor, keyed by Plot id --
+        #: kept so a mesh pick can fire the Plot's source dataset
+        #: (:meth:`source_for`).
+        self._specs: dict[int, RenderSpec] = {}
         self._base_opacity: dict[int, float] = {}
         self._pending: set[int] = set()
         self._sun_actor: pv.Actor | None = None
@@ -1032,8 +1059,8 @@ class PlotViewport(QWidget):
         # remove-then-re-add on a parameter edit must not re-fit).
         self._has_fit = False
         #: The letterbox's current aspect, or ``None`` while no
-        #: letterbox is armed -- transient viewport state, never
-        #: persisted.
+        #: letterbox is armed -- saved with the session's ``viewports``
+        #: entry by the window and re-armed on load.
         self._letterbox_aspect: float | None = None
         #: The Plotter node's own ``background`` param, if set -- wins
         #: over the plotter theme's background (:meth:`set_background`
@@ -1045,6 +1072,7 @@ class PlotViewport(QWidget):
             letterbox=self.set_letterbox,
             frame=frame,
             node_for_actor=self.node_for_actor,
+            source_for=self.source_for,
         )
         if isinstance(self.plotter, QObject):
             self.plotter.installEventFilter(self)
@@ -1176,6 +1204,17 @@ class PlotViewport(QWidget):
         """The currently armed letterbox aspect, or ``None``."""
         return self._letterbox_aspect
 
+    def mark_fitted(self) -> None:
+        """Mark the view as already fitted, so no actor refits it.
+
+        Used after a session restore applies a saved camera pose, so the
+        loaded graph's first actor keeps it.  Sets the one-shot
+        ``_has_fit`` flag and pyvista's own ``camera_set`` flag (which a
+        later ``add_actor`` with the default ``reset_camera`` consults).
+        """
+        self._has_fit = True
+        self.plotter.camera_set = True
+
     def set_letterbox(self, aspect: float | None) -> None:
         """Arm (``aspect`` a positive finite float) or clear (``None``
         or a degenerate value) the letterbox: the wrapper layout's
@@ -1238,6 +1277,7 @@ class PlotViewport(QWidget):
         actor = method(*args, **kwargs)
         self._has_fit = True
         self._actors[spec.node_id] = actor
+        self._specs[spec.node_id] = spec
         prop = actor.GetProperty()
         self._base_opacity[spec.node_id] = (
             float(prop.GetOpacity()) if hasattr(prop, "GetOpacity") else 1.0
@@ -1256,6 +1296,7 @@ class PlotViewport(QWidget):
         node's pending flag across the swap.  Use :meth:`drop_node` to
         also discard the pending flag (node deletion, scene clear)."""
         actor = self._actors.pop(node_id, None)
+        self._specs.pop(node_id, None)
         self._base_opacity.pop(node_id, None)
         if actor is not None:
             self.plotter.remove_actor(actor)
@@ -1282,9 +1323,20 @@ class PlotViewport(QWidget):
         self._pending.clear()
         self.plotter.render()
 
+    def source_for(self, node_id: int) -> object | None:
+        """The source dataset of the spec last committed for
+        ``node_id`` (``spec.data``), or ``None`` when it has none --
+        injected into :class:`_PickArming` (``source_for=``)."""
+        spec = self._specs.get(node_id)
+        return None if spec is None else spec.data
+
     def actor_for(self, node_id: int) -> pv.Actor | None:
         """The live actor for ``node_id``, or None."""
         return self._actors.get(node_id)
+
+    def actor_ids(self) -> tuple[int, ...]:
+        """The node ids that currently have a live actor."""
+        return tuple(self._actors)
 
     # -- pending dimming -----------------------------------------------------
 
@@ -1340,8 +1392,8 @@ class PlotViewport(QWidget):
         transparent_background: bool | None = None,
     ) -> Path:
         """Capture the viewport to ``path`` (PNG) -- shared by the
-        Exporter's (still-deferred) screenshot kind and the Capture
-        menu (SCHEMA, "Capture"); returns the written path.
+        Exporter's (still-deferred) screenshot kind and the Export
+        submenu (SCHEMA, "Capture"); returns the written path.
 
         ``scale``/``transparent_background`` are keyword-only so the
         Exporter's existing call shape (positional ``path`` only) is
@@ -1408,11 +1460,14 @@ class PlotViewport(QWidget):
         chords : mapping of str to (str, callable, mapping, int or None)
             ``{chord: (mode, callback, options, target)}`` -- ``mode``
             is ``'point'`` or ``'mesh'``; ``callback`` receives a
-            :class:`~_pva.base.picking.PickHits` per firing -- one hit
-            (index 0) with the holder's "Pick through" option off,
-            every actor (``'point'``) or mesh (``'mesh'``) the ray
-            crosses, nearest first, with it on (the hardware picker
-            has no multi-hit API and ignores the option regardless);
+            :class:`~_pva.base.picking.PickHits` per ``'point'`` firing
+            -- one hit (index 0) with the holder's "Pick through"
+            option off, every actor the ray crosses, nearest first,
+            with it on (the hardware picker has no multi-hit API and
+            ignores the option regardless) -- or a
+            :class:`~_pva.base.picking.MeshPick` per ``'mesh'`` firing,
+            the owning Plot's source dataset (the nearest crossed
+            Plot's with pick-through on);
             ``options`` is the winning holder's own ``pick_options()``
             (``base/arming.py``'s ``ChordArming.options``, including
             ``pick_through`` itself -- popped back out here before any

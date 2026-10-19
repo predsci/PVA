@@ -95,7 +95,7 @@ import numpy as np
 from astropy import units as u
 
 from ...dataset import GridDataset, StackDataset
-from ...errors import ValidationError
+from ...errors import EvaluationError, ValidationError
 from ...geometry import (
     rtp_native,
     rtp_to_xyz,
@@ -117,7 +117,9 @@ from ...registries import register_node
 from .._vectors import (
     _POSITION_VECTOR,
     _direction_frame_param,
+    _direction_port,
     _direction_sph_param,
+    _triple_from_payload,
 )
 from ..abc import FunctionNode, Kind, Port
 from ._scaffold import evaluation_error, get_input, guard, require
@@ -408,16 +410,54 @@ class _MeshFilterBase(FunctionNode):
         return "cartesian"
 
     def _spherical_normal_at(
-        self, sph_name: str, origin_name: str = "origin"
+        self,
+        sph_name: str,
+        origin_name: str = "origin",
+        triple: tuple[float, float, float] | None = None,
     ) -> np.ndarray:
-        """``sph_name``'s local-basis (v_r, v_θ, v_φ) triple, rotated to
-        Cartesian at ``origin_name``'s own (θ, φ) -- the rtp origin
-        *before* its xyz conversion
-        (:func:`~_pva.base.geometry.spherical_basis_to_xyz`; Clip Plane
-        / Slice Plane's ``normal_sph`` while ``direction_frame`` is
-        spherical, module docstring)."""
+        """``sph_name``'s local-basis (v_r, v_θ, v_φ) triple (or the
+        wired ``triple`` in its place), rotated to Cartesian at
+        ``origin_name``'s own (θ, φ) -- the rtp origin *before* its xyz
+        conversion (:func:`~_pva.base.geometry.spherical_basis_to_xyz`;
+        Clip Plane / Slice Plane's ``normal_sph`` while
+        ``direction_frame`` is spherical, module docstring)."""
         origin_rtp = self._vector(origin_name)
-        return spherical_basis_to_xyz(self._vector(sph_name), origin_rtp[1], origin_rtp[2])
+        if triple is None:
+            triple = self._vector(sph_name)
+        return spherical_basis_to_xyz(triple, origin_rtp[1], origin_rtp[2])
+
+    def _normal_triple(
+        self, wired: object | None, name: str
+    ) -> tuple[float, float, float]:
+        """The wired ``name`` port's 3-element dimensionless triple, else
+        the ``name`` parameter's effective triple."""
+        if wired is None:
+            return self._vector(name)
+        try:
+            return _triple_from_payload(wired, name)
+        except EvaluationError as exc:
+            self._fail(str(exc), cause=exc)
+
+    def _plane_normal(
+        self, wired: object | None
+    ) -> np.ndarray | tuple[float, float, float]:
+        """A plane filter's normal: raw axes while ``space`` is
+        spherical or the frame is Cartesian, else the local-basis
+        triple rotated at ``origin``.  A wired ``normal`` port supplies
+        the triple read in that same frame."""
+        if self._space() == "cartesian" and self._direction_frame() == "spherical":
+            triple = (
+                self._normal_triple(wired, "normal") if wired is not None else None
+            )
+            return self._spherical_normal_at("normal_sph", triple=triple)
+        return self._normal_triple(wired, "normal")
+
+    def _evaluate_plane(self, inputs: dict[str, object]) -> object:
+        """``evaluate`` for the plane filters, which read the optional
+        ``normal`` port."""
+        with guard(self):
+            x = get_input(self, inputs, "x")
+            return self._apply(to_mesh(x), inputs.get("normal"))
 
     # -- evaluation ------------------------------------------------------
 
@@ -557,9 +597,18 @@ class ClipPlaneNode(_MeshFilterBase):
     typed in the local spherical basis at ``origin`` instead of raw
     axes while ``space`` is ``cartesian`` (``direction_frame``, module
     docstring); a spherical-space ``normal`` has no Cartesian meaning
-    to rotate, so the frame toggle only shows in Cartesian space."""
+    to rotate, so the frame toggle only shows in Cartesian space.  The
+    optional ``normal`` port takes a 3-element array read in the
+    current frame (raw axes in spherical space) and overrides both
+    rows while connected."""
 
     __slots__ = ()
+
+    def declare_ports(self) -> Iterable[Port]:
+        return (*super().declare_ports(), _direction_port("normal", "Normal"))
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return self._evaluate_plane(inputs)
 
     def declare_params(self) -> ParameterSet:
         return ParameterSet(
@@ -585,13 +634,10 @@ class ClipPlaneNode(_MeshFilterBase):
     def _refresh_mesh_domains(self, ds: MeshDataset) -> None:
         self._derive_origin_centre(ds)
 
-    def _apply(self, ds: MeshDataset) -> MeshDataset:
+    def _apply(self, ds: MeshDataset, wired: object | None = None) -> MeshDataset:
         space = self._space()
         origin = self._position("origin", space)
-        if space == "cartesian" and self._direction_frame() == "spherical":
-            normal = self._spherical_normal_at("normal_sph")
-        else:
-            normal = self._vector("normal")
+        normal = self._plane_normal(wired)
         invert = self._bool("invert")
         return self._run(
             ds, lambda mesh: mesh.clip(normal=normal, origin=origin, invert=invert)
@@ -657,9 +703,18 @@ class SlicePlaneNode(_MeshFilterBase):
     in the local spherical basis at ``origin`` instead of raw axes
     while ``space`` is ``cartesian`` (``direction_frame``, module
     docstring); a spherical-space ``normal`` has no Cartesian meaning
-    to rotate, so the frame toggle only shows in Cartesian space."""
+    to rotate, so the frame toggle only shows in Cartesian space.  The
+    optional ``normal`` port takes a 3-element array read in the
+    current frame (raw axes in spherical space) and overrides both
+    rows while connected."""
 
     __slots__ = ()
+
+    def declare_ports(self) -> Iterable[Port]:
+        return (*super().declare_ports(), _direction_port("normal", "Normal"))
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return self._evaluate_plane(inputs)
 
     def declare_params(self) -> ParameterSet:
         return ParameterSet(
@@ -684,13 +739,10 @@ class SlicePlaneNode(_MeshFilterBase):
     def _refresh_mesh_domains(self, ds: MeshDataset) -> None:
         self._derive_origin_centre(ds)
 
-    def _apply(self, ds: MeshDataset) -> MeshDataset:
+    def _apply(self, ds: MeshDataset, wired: object | None = None) -> MeshDataset:
         space = self._space()
         origin = self._position("origin", space)
-        if space == "cartesian" and self._direction_frame() == "spherical":
-            normal = self._spherical_normal_at("normal_sph")
-        else:
-            normal = self._vector("normal")
+        normal = self._plane_normal(wired)
         return self._run(ds, lambda mesh: mesh.slice(normal=normal, origin=origin))
 
 

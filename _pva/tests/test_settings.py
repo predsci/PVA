@@ -245,7 +245,7 @@ class TestPersistence:
         from _pva.base.paths import pva_home
 
         s = Settings()
-        assert s.path == pva_home() / "settings.yaml"
+        assert s.path == pva_home() / "user-settings" / "settings.yaml"
 
 
 # ---------------------------------------------------------------------------
@@ -336,7 +336,7 @@ class TestSettingSpecs:
         assert spec.maximum is None
 
     def test_capture_specs(self):
-        """Capture menu settings (SCHEMA, "Capture"): a blank-default
+        """Export screenshot settings (SCHEMA, "Capture"): a blank-default
         DIRECTORY folder (a str with a Browse… button), an INT scale
         bounded 1..4, and a yes/no CHOICE for transparency (no BOOL
         settings kind exists)."""
@@ -386,14 +386,15 @@ class TestSettingSpecs:
         assert "capture.jobs" not in Settings.CREATION_KEYS
 
     def test_evaluation_slow_warning_spec_and_default(self):
-        """Slow-node terminal warning: a FLOAT bounded at 0, 0 meaning
-        disabled."""
+        """Slow-computation terminal warning: a FLOAT bounded at 0, 0
+        meaning disabled; whole-second steps."""
         from _pva.base.settings import SettingKind
 
         spec = SETTING_SPECS["evaluation.slow_warning"]
         assert spec.kind is SettingKind.FLOAT
         assert spec.minimum == 0.0
-        assert Settings.DEFAULTS["evaluation.slow_warning"] == 30.0
+        assert spec.step == 1.0
+        assert Settings.DEFAULTS["evaluation.slow_warning"] == 3.0
         assert "evaluation.slow_warning" in Settings.LIVE_KEYS
         assert "evaluation.slow_warning" not in Settings.CREATION_KEYS
 
@@ -584,6 +585,15 @@ class TestDimStaleBoolSetting:
         assert s.get("render.dim_stale") is True
 
 
+class TestConfirmReloadSetting:
+    def test_spec_and_default(self):
+        from _pva.base.settings import SettingKind
+
+        spec = SETTING_SPECS["editing.confirm_reload"]
+        assert spec.kind is SettingKind.BOOL
+        assert Settings.DEFAULTS["editing.confirm_reload"] is True
+
+
 class TestValidate:
     def test_validate_does_not_mutate_on_success(self):
         s = Settings()
@@ -623,7 +633,7 @@ class TestLoadUserSettings:
     def test_reads_pva_home(self, pva_home):
         settings_mod._SettingsSingleton.instance = None
         try:
-            cfg = pva_home / "settings.yaml"
+            cfg = pva_home / "user-settings" / "settings.yaml"
             cfg.parent.mkdir(parents=True, exist_ok=True)
             cfg.write_text(yaml.safe_dump({"tracer.n": 7}))
             settings, message = load_user_settings()
@@ -636,7 +646,7 @@ class TestLoadUserSettings:
     def test_bad_file_resets_to_defaults_with_message(self, pva_home):
         settings_mod._SettingsSingleton.instance = None
         try:
-            cfg = pva_home / "settings.yaml"
+            cfg = pva_home / "user-settings" / "settings.yaml"
             cfg.parent.mkdir(parents=True, exist_ok=True)
             cfg.write_text(yaml.safe_dump({"tracer.n": -1}))
             settings, message = load_user_settings()
@@ -660,7 +670,7 @@ class TestLoadUserSettings:
         # never takes the app down.
         settings_mod._SettingsSingleton.instance = None
         try:
-            cfg = pva_home / "settings.yaml"
+            cfg = pva_home / "user-settings" / "settings.yaml"
             cfg.parent.mkdir(parents=True, exist_ok=True)
             cfg.write_text(yaml.safe_dump({"render.colormap": "not_a_colormap"}))
             settings, message = load_user_settings()
@@ -681,7 +691,7 @@ class TestLoadUserSettings:
         # base/recents.py's load_recents already tolerates malformed YAML.
         settings_mod._SettingsSingleton.instance = None
         try:
-            cfg = pva_home / "settings.yaml"
+            cfg = pva_home / "user-settings" / "settings.yaml"
             cfg.parent.mkdir(parents=True, exist_ok=True)
             cfg.write_text("tracer.n: [unclosed")
             settings, message = load_user_settings()

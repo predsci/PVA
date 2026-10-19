@@ -19,9 +19,16 @@ from _pva.base.nodes import (  # noqa: F401 -- populate NODE_REGISTRY
 from _pva.base import NODE_REGISTRY
 from _pva.base.templates import Template, TemplateNode, TemplateTree, save_template
 from _pva.views import menu_tree
-from _pva.views import ACTION_SPECS, ORDER_ACTIONS, ORDER_SPECS, action_enablement
+from _pva.views import (
+    ACTION_SPECS,
+    ORDER_ACTIONS,
+    ORDER_SPECS,
+    SELECT_ACTIONS,
+    SELECT_SPECS,
+    action_enablement,
+)
 from _pva.views import groups_menu_spec, GroupsMenu
-from _pva.views import ask_group_name, ask_name, load_template_or_report, groups_snapshot
+from _pva.views import ask_group_name, ask_name, ask_save_name, load_template_or_report, groups_snapshot
 from _pva.views import FileMenu, recent_entries
 from _pva.views import build_add_menu
 from _pva.tests.helpers import all_actions
@@ -165,7 +172,7 @@ class TestMenuTree:
         assert set(datasets["Point Generation"]["actions"]) == {
             "Fibonacci Sphere",
             "Cartesian Grid",
-            "Spherical Grid",
+            "Spherical Wedge",
         }
         function_menus = tree["submenus"]["Functions"]["submenus"]
         assert "Point Generation" not in function_menus
@@ -238,6 +245,35 @@ class TestMenuTree:
             "Text Exporter",
         }
         assert export_menu["submenus"] == {}
+
+    def test_integer_primitives_follow_their_float_twins(self):
+        tree = menu_tree(NODE_REGISTRY)
+        actions = list(tree["submenus"]["Primitives"]["actions"])
+        order = [
+            name
+            for name in actions
+            if name
+            in {
+                "Number",
+                "Integer",
+                "DateTime",
+                "Constant",
+                "Vector",
+                "Integer Vector",
+                "Range",
+                "Integer Range",
+            }
+        ]
+        assert order == [
+            "Number",
+            "Integer",
+            "DateTime",
+            "Constant",
+            "Vector",
+            "Integer Vector",
+            "Range",
+            "Integer Range",
+        ]
 
     def test_array_constructors_grouped_under_primitives_array(self):
         tree = menu_tree(NODE_REGISTRY)
@@ -320,6 +356,34 @@ class TestBuildAddMenuClickTracking:
                 on_holder=lambda t: None,
             )
         )
+        from _pva.base.favorites import Favorites
+        from _pva.views import build_canvas_menu
+        from _pva.views.favorites_ui import FavoritesMenu
+
+        menus.append(
+            build_actions_menu(
+                action_enablement(1, False),
+                lambda key: None,
+                on_favorite=lambda: None,
+            )
+        )
+        favorites_menu = FavoritesMenu(
+            Favorites([("node", "Slice")], autosave=False),
+            NODE_REGISTRY,
+            lambda *a, **kw: None,
+        )
+        menus.append(favorites_menu)
+        canvas_menu = build_canvas_menu(
+            NODE_REGISTRY,
+            lambda t: None,
+            lambda p: None,
+            TemplateTree(),
+            TemplateTree(),
+            favorite_nodes=["Slice"],
+            favorites_shown=True,
+        )
+        menus.append(canvas_menu)
+        menus += canvas_menu.findChildren(QMenu)
         for menu in menus:
             for action in menu.actions():
                 assert action.icon().isNull(), (menu.title(), action.text())
@@ -404,6 +468,10 @@ class TestActionsMenu:
             "send_backward": False,
             "send_forward": False,
             "send_to_front": False,
+            "select_stale": True,
+            "select_cached": True,
+            "select_evaluating": True,
+            "select_errors": True,
         }
 
     def test_one_selected_ineligible_disables_only_deep_copy(self):
@@ -423,6 +491,10 @@ class TestActionsMenu:
             "send_backward": True,
             "send_forward": True,
             "send_to_front": True,
+            "select_stale": True,
+            "select_cached": True,
+            "select_evaluating": True,
+            "select_errors": True,
         }
 
     def test_run_graph_action_present_and_always_enabled(self):
@@ -450,6 +522,10 @@ class TestActionsMenu:
             "send_backward": True,
             "send_forward": True,
             "send_to_front": True,
+            "select_stale": True,
+            "select_cached": True,
+            "select_evaluating": True,
+            "select_errors": True,
         }
 
     def test_main_plotter_candidate_true_enables_set_main_plotter(self):
@@ -507,6 +583,38 @@ class TestActionsMenu:
         # No live shortcut on the menu copy -- only the GraphView
         # QShortcuts are live (SCHEMA, "Groups" -- Stacking order).
         assert actions[back_index].shortcut().isEmpty()
+
+    def test_select_specs_labels_and_actions(self):
+        assert dict(SELECT_SPECS) == {
+            "select_stale": "Select Stale",
+            "select_cached": "Select Cached",
+            "select_evaluating": "Select Evaluating",
+            "select_errors": "Select Errors",
+        }
+        assert SELECT_ACTIONS == frozenset(dict(SELECT_SPECS))
+
+    def test_select_actions_enabled_without_a_selection(self):
+        for n_selected in (0, 1, 3):
+            enablement = action_enablement(n_selected, False)
+            assert all(enablement[key] for key in SELECT_ACTIONS)
+
+    def test_actions_menu_has_select_block_after_order_block(self, offscreen_qapp):
+        from _pva.views import build_actions_menu
+
+        for with_note in (False, True):
+            kwargs = {"on_note": lambda: None} if with_note else {}
+            menu = build_actions_menu(
+                action_enablement(0, False), lambda key: None, None, **kwargs
+            )
+            actions = menu.actions()
+            labels = [a.text() for a in actions]
+            assert labels.index("Select Stale") > labels.index("Send to Front")
+            first = labels.index("Select Stale")
+            assert actions[first - 1].isSeparator()
+            assert all(
+                actions[labels.index(label)].isEnabled()
+                for _, label in SELECT_SPECS
+            )
 
     def test_grouped_selection_enables_both_group_and_ungroup(self):
         """Nesting means an already-grouped selection may still
@@ -571,6 +679,30 @@ class TestActionsMenu:
         actions = menu.actions()
         labels = [a.text() for a in actions if not a.isSeparator()]
         assert labels[-1] == "Add Note"
+        assert actions[-2].isSeparator()
+        actions[-1].trigger()
+        assert picked == [None]
+
+    def test_actions_menu_without_on_favorite_unchanged(self, offscreen_qapp):
+        from _pva.views import build_actions_menu
+
+        menu = build_actions_menu(action_enablement(1, False), lambda key: None, None)
+        labels = [a.text() for a in menu.actions()]
+        assert not any("Favorites" in label for label in labels)
+
+    def test_actions_menu_with_on_favorite_appends_labeled_entry(self, offscreen_qapp):
+        from _pva.views import build_actions_menu
+
+        picked: list[None] = []
+        menu = build_actions_menu(
+            action_enablement(1, False),
+            lambda key: None,
+            None,
+            on_favorite=lambda: picked.append(None),
+            favorite_label="Remove from Favorites",
+        )
+        actions = menu.actions()
+        assert actions[-1].text() == "Remove from Favorites"
         assert actions[-2].isSeparator()
         actions[-1].trigger()
         assert picked == [None]
@@ -710,14 +842,15 @@ class TestAskName:
 
         captured: dict[str, object] = {}
 
-        def fake_get_text(parent, title, label):
+        def fake_get_text(parent, title, label, text=""):
             captured["title"] = title
             captured["label"] = label
+            captured["text"] = text
             return "  My Template  ", True
 
         monkeypatch.setattr(QInputDialog, "getText", staticmethod(fake_get_text))
         assert ask_name(None, "Save as Template") == "My Template"
-        assert captured == {"title": "Save as Template", "label": "Name:"}
+        assert captured == {"title": "Save as Template", "label": "Name:", "text": ""}
 
     def test_cancelled_is_none(self, offscreen_qapp, monkeypatch) -> None:
         from PySide6.QtWidgets import QInputDialog
@@ -740,7 +873,7 @@ class TestAskName:
 
         captured: dict[str, object] = {}
 
-        def fake_get_text(parent, title, label):
+        def fake_get_text(parent, title, label, text=""):
             captured["title"] = title
             return "Group", True
 
@@ -767,14 +900,7 @@ class TestGroupsMenu:
         submenus = {m.title(): m for m in menu._stock_menu.findChildren(QMenu)}
         assert "Readers" in submenus
         reader_labels = {a.text() for a in submenus["Readers"].actions()}
-        assert reader_labels == {
-            "Custom Reader",
-            "Geometry File Reader",
-            "HDF 1D Reader",
-            "MAS Reader",
-            "POT3D Reader",
-            "Table DAT Reader",
-        }
+        assert reader_labels == {"MAS Reader", "POT3D Reader"}
         top_level = [a.text() for a in menu._stock_menu.actions() if a.menu() is None]
         assert top_level == []
 
@@ -970,6 +1096,48 @@ class TestBuildCanvasMenu:
         layout_action.trigger()
         assert picked == [None]
 
+    def test_canvas_menu_favorites_submenu_lists_nodes_then_groups(self, qapp) -> None:
+        from pathlib import Path
+
+        from PySide6.QtWidgets import QMenu
+
+        from _pva.views.menus import build_canvas_menu
+
+        added: list[str] = []
+        templates: list[Path] = []
+        path = Path("/tmp/mas_reader.pyvt")
+        menu = build_canvas_menu(
+            NODE_REGISTRY,
+            added.append,
+            templates.append,
+            TemplateTree(),
+            TemplateTree(),
+            favorite_nodes=["Slice"],
+            favorite_groups=[("Readers / MAS Reader", path)],
+            favorites_shown=True,
+        )
+        favorites = next(m for m in menu.findChildren(QMenu) if m.title() == "Favorites")
+        actions = favorites.actions()
+        assert [a.text() for a in actions if not a.isSeparator()] == [
+            "Slice",
+            "Readers / MAS Reader",
+        ]
+        assert actions[1].isSeparator()
+        actions[0].trigger()
+        actions[2].trigger()
+        assert added == ["Slice"]
+        assert templates == [path]
+
+    def test_canvas_menu_favorites_absent_unless_shown(self, qapp) -> None:
+        from PySide6.QtWidgets import QMenu
+
+        from _pva.views.menus import build_canvas_menu
+
+        menu = build_canvas_menu(
+            NODE_REGISTRY, lambda t: None, lambda p: None, TemplateTree(), TemplateTree()
+        )
+        assert "Favorites" not in [m.title() for m in menu.findChildren(QMenu)]
+
     def test_canvas_menu_omits_optimize_layout_without_callback(self, qapp) -> None:
         from _pva.views.menus import build_canvas_menu
 
@@ -977,6 +1145,168 @@ class TestBuildCanvasMenu:
             NODE_REGISTRY, lambda t: None, lambda p: None, TemplateTree(), TemplateTree()
         )
         assert "Optimize Layout" not in [a.text() for a in menu.actions()]
+
+
+# -----------------------------------------------------------------------------
+# Favorites menu and helpers
+# -----------------------------------------------------------------------------
+
+
+class TestFavoritesMenu:
+    @staticmethod
+    def _menu(favorites=None, calls=None, groups_provider=None):
+        from _pva.base.favorites import Favorites
+        from _pva.views.favorites_ui import FavoritesMenu
+
+        calls = calls if calls is not None else []
+        return FavoritesMenu(
+            favorites if favorites is not None else Favorites(autosave=False),
+            NODE_REGISTRY,
+            lambda *a, **kw: calls.append((a, kw)),
+            groups_provider=groups_provider,
+        )
+
+    @staticmethod
+    def _mas_row():
+        from _pva.base.templates import stock_groups_dir
+
+        path = stock_groups_dir() / "Readers" / "mas_reader.pyvt"
+        return ("stock:Readers/mas_reader", "Readers / MAS Reader", path)
+
+    def test_title_and_none_placeholder(self, offscreen_qapp):
+        menu = self._menu()
+        assert menu.title() == "Favorites"
+        assert [a.text() for a in menu.actions() if not a.isSeparator()] == [
+            "(none)",
+            "Clear Favorites",
+        ]
+        assert not menu.actions()[0].isEnabled()
+        assert not menu.actions()[-1].isEnabled()
+
+    def test_rows_nodes_separator_groups(self, offscreen_qapp):
+        menu = self._menu()
+        menu.set_rows(["Slice", "Tracer"], [self._mas_row()])
+        actions = menu.actions()
+        assert [a.text() for a in actions if not a.isSeparator()] == [
+            "Slice",
+            "Tracer",
+            "Readers / MAS Reader",
+            "Clear Favorites",
+        ]
+        assert actions[2].isSeparator()
+        assert actions[-2].isSeparator()
+
+    def test_node_pick_cascades_after_hide(self, offscreen_qapp):
+        calls: list = []
+        menu = self._menu(calls=calls)
+        menu.set_rows(["Slice"], [])
+        menu.aboutToHide.emit()
+        menu.actions()[0].trigger()
+        assert calls == [(("Slice", None), {"cascade": True})]
+
+    def test_group_pick_emits_template(self, offscreen_qapp):
+        menu = self._menu()
+        menu.set_rows([], [self._mas_row()])
+        got: list = []
+        menu.templateRequested.connect(got.append)
+        menu.actions()[0].trigger()
+        assert [t.name for t in got] == ["MAS Reader"]
+
+    def test_bad_group_reports_error(self, offscreen_qapp, tmp_path):
+        menu = self._menu()
+        errors: list[str] = []
+        menu.on_error = errors.append
+        menu.set_rows([], [("user:gone", "Gone", tmp_path / "gone.pyvt")])
+        got: list = []
+        menu.templateRequested.connect(got.append)
+        menu.actions()[0].trigger()
+        assert got == []
+        assert errors
+
+    def test_about_to_show_rebuild_prunes_missing(self, offscreen_qapp):
+        from _pva.base.favorites import Favorites
+
+        favorites = Favorites(
+            [("node", "Slice"), ("node", "NoSuchType"), ("group", "user:gone")],
+            autosave=False,
+        )
+        menu = self._menu(favorites, groups_provider=lambda: (TemplateTree(), TemplateTree()))
+        menu.aboutToShow.emit()
+        assert [a.text() for a in menu.actions() if not a.isSeparator()] == [
+            "Slice",
+            "Clear Favorites",
+        ]
+
+    def test_clear_favorites_empties_store_and_menu(self, offscreen_qapp):
+        from _pva.base.favorites import Favorites
+
+        favorites = Favorites([("node", "Slice"), ("group", "user:gone")], autosave=False)
+        menu = self._menu(favorites, groups_provider=lambda: (TemplateTree(), TemplateTree()))
+        menu.aboutToShow.emit()
+        clear = menu.actions()[-1]
+        assert clear.text() == "Clear Favorites" and clear.isEnabled()
+        clear.trigger()
+        assert favorites.entries == []
+        menu.aboutToShow.emit()
+        assert [a.text() for a in menu.actions() if not a.isSeparator()] == [
+            "(none)",
+            "Clear Favorites",
+        ]
+        assert not menu.actions()[-1].isEnabled()
+
+    def test_clear_enabled_for_stale_only_store(self, offscreen_qapp):
+        # Every entry prunes at display time, so the rows show "(none)",
+        # yet the file still holds entries -- Clear must stay available.
+        from _pva.base.favorites import Favorites
+
+        favorites = Favorites([("node", "NoSuchType")], autosave=False)
+        menu = self._menu(favorites, groups_provider=lambda: (TemplateTree(), TemplateTree()))
+        menu.aboutToShow.emit()
+        assert menu.actions()[0].text() == "(none)"
+        assert menu.actions()[-1].isEnabled()
+
+
+class TestFavoriteHelpers:
+    def test_node_favorite_label_flips(self):
+        from _pva.base.favorites import Favorites
+        from _pva.views import node_favorite_label
+
+        favorites = Favorites(autosave=False)
+        assert node_favorite_label(favorites, "Slice") == "Add to Favorites"
+        favorites.add(("node", "Slice"))
+        assert node_favorite_label(favorites, "Slice") == "Remove from Favorites"
+
+    def test_node_favorite_option_toggles(self):
+        from _pva.base.favorites import Favorites
+        from _pva.views.favorites_ui import node_favorite_option
+
+        favorites = Favorites(autosave=False)
+        label, callback = node_favorite_option(favorites, "Slice")
+        assert label == "Add to Favorites"
+        callback()
+        assert ("node", "Slice") in favorites
+
+    def test_favorite_rows_prunes_and_resolves(self):
+        from _pva.base.favorites import Favorites
+        from _pva.base.templates import stock_groups
+        from _pva.views import favorite_rows
+
+        favorites = Favorites(
+            [
+                ("node", "Slice"),
+                ("node", "NoSuchType"),
+                ("group", "stock:Readers/mas_reader"),
+                ("group", "stock:Readers/missing"),
+            ],
+            autosave=False,
+        )
+        nodes, groups = favorite_rows(
+            favorites, NODE_REGISTRY, stock_groups(), TemplateTree()
+        )
+        assert nodes == ["Slice"]
+        assert [(k, label) for k, label, _p in groups] == [
+            ("stock:Readers/mas_reader", "Readers / MAS Reader")
+        ]
 
 
 # -----------------------------------------------------------------------------
@@ -1026,6 +1356,80 @@ def _open_recent_menu(menu):
     return _find_action(menu, "Open Recent").menu()
 
 
+class TestHelpMenu:
+    def test_title_actions_and_shortcut(self, offscreen_qapp):
+        from _pva.views.menus import HelpMenu
+
+        menu = HelpMenu()
+        assert menu.title() == "Help"
+        assert [a.text() for a in menu.actions()] == [
+            "PyVisual Help",
+            "",
+            "Report an Issue…",
+        ]
+        assert menu.actions()[1].isSeparator()
+        assert _find_action(menu, "PyVisual Help").shortcut().toString()
+
+    def test_actions_emit_their_signals(self, offscreen_qapp):
+        from _pva.views.menus import HelpMenu
+
+        menu = HelpMenu()
+        seen: list[str] = []
+        menu.helpRequested.connect(lambda: seen.append("help"))
+        _find_action(menu, "PyVisual Help").trigger()
+        assert seen == ["help"]
+        menu.feedbackRequested.connect(lambda: seen.append("feedback"))
+        _find_action(menu, "Report an Issue…").trigger()
+        assert seen == ["help", "feedback"]
+
+
+class TestOpenLink:
+    def test_logs_opened_or_error_through_the_seam(self, monkeypatch):
+        from _pva.views import menubar, menus
+        from _pva.views.branding import DOCS_URL
+
+        lines: list[tuple] = []
+
+        class FakeWindow:
+            def _log(self, source, message, ok=True):
+                lines.append((source, message, ok))
+
+        opened: list[str] = []
+        monkeypatch.setattr(menus, "open_external_url", lambda u: opened.append(u) or True)
+        menubar._open_link(FakeWindow(), DOCS_URL)
+        monkeypatch.setattr(menus, "open_external_url", lambda u: False)
+        menubar._open_link(FakeWindow(), DOCS_URL)
+        assert opened == [DOCS_URL]
+        assert lines == [
+            ("help", f"opened {DOCS_URL}", True),
+            ("help", f"could not open {DOCS_URL}", False),
+        ]
+
+
+class TestOpenPvaHome:
+    def test_creates_the_folder_opens_it_and_logs(self, monkeypatch, tmp_path):
+        from _pva.views import menubar, menus
+
+        home = tmp_path / "pva_home"
+        monkeypatch.setenv("PVA_HOME", str(home))
+        lines: list[tuple] = []
+
+        class FakeWindow:
+            def _log(self, source, message, ok=True):
+                lines.append((source, message, ok))
+
+        opened: list[str] = []
+        monkeypatch.setattr(menus, "open_external_url", lambda u: opened.append(u) or True)
+        menubar._open_pva_home(FakeWindow())
+        assert home.is_dir()
+        assert opened == [home.as_uri()]
+        assert lines == [("file", f"opened {home}", True)]
+
+        monkeypatch.setattr(menus, "open_external_url", lambda u: False)
+        menubar._open_pva_home(FakeWindow())
+        assert lines[-1] == ("file", f"could not open {home}", False)
+
+
 class TestFileMenu:
     def test_title_and_action_order(self, offscreen_qapp):
         menu = FileMenu()
@@ -1034,13 +1438,72 @@ class TestFileMenu:
         assert texts == [
             "New Session",
             "New from Template",
+            "Browse Templates…",
             "Open Session…",
             "Open Recent",
+            "Reload Session",
             "Save Session",
             "Save Session As…",
             "Save as Template…",
+            "Export",
+            "Download All Assets…",
+            "PVA Home",
             "Settings…",
         ]
+        actions = menu.actions()
+
+        def before(text: str) -> bool:
+            idx = next(i for i, a in enumerate(actions) if a.text() == text)
+            return actions[idx - 1].isSeparator()
+
+        assert not before("Browse Templates…")
+        assert not before("Open Session…")
+        assert before("Save Session")
+        assert before("Export")
+        assert before("Download All Assets…")
+        assert not before("PVA Home")
+        assert before("Settings…")
+
+    def test_browse_templates_emits(self, offscreen_qapp):
+        menu = FileMenu()
+        seen: list[bool] = []
+        menu.browseTemplatesRequested.connect(lambda: seen.append(True))
+        _find_action(menu, "Browse Templates…").trigger()
+        assert seen == [True]
+
+    def test_export_menu_is_inserted_as_submenu(self, offscreen_qapp):
+        from PySide6.QtWidgets import QMenu
+
+        export = QMenu("Export")
+        menu = FileMenu(export_menu=export)
+        action = _find_action(menu, "Export")
+        assert action.menu() is export
+        assert action.isEnabled()
+
+    def test_export_placeholder_is_disabled(self, offscreen_qapp):
+        menu = FileMenu()
+        action = _find_action(menu, "Export")
+        assert action.menu() is not None
+        assert not action.isEnabled()
+
+    def test_download_assets_emits_and_flips_text(self, offscreen_qapp):
+        menu = FileMenu()
+        action = _find_action(menu, "Download All Assets…")
+        seen: list[bool] = []
+        menu.downloadAssetsRequested.connect(lambda: seen.append(True))
+        action.trigger()
+        assert seen == [True]
+        menu.set_download_running(True)
+        assert action.text() == "Cancel Asset Download"
+        menu.set_download_running(False)
+        assert action.text() == "Download All Assets…"
+
+    def test_pva_home_emits(self, offscreen_qapp):
+        menu = FileMenu()
+        seen: list[bool] = []
+        menu.pvaHomeRequested.connect(lambda: seen.append(True))
+        _find_action(menu, "PVA Home").trigger()
+        assert seen == [True]
 
     def test_settings_has_preferences_role(self, offscreen_qapp):
         menu = FileMenu()
@@ -1053,6 +1516,19 @@ class TestFileMenu:
         assert action.shortcut().toString()
         seen: list[bool] = []
         menu.saveTemplateRequested.connect(lambda: seen.append(True))
+        action.trigger()
+        assert seen == [True]
+
+    def test_reload_follows_open_recent_disabled_and_emits(self, offscreen_qapp):
+        menu = FileMenu()
+        texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+        assert texts.index("Reload Session") == texts.index("Open Recent") + 1
+        action = menu.reload_action
+        assert not action.isEnabled()
+        assert action.shortcut().toString()
+        seen: list[bool] = []
+        menu.reloadRequested.connect(lambda: seen.append(True))
+        action.setEnabled(True)
         action.trigger()
         assert seen == [True]
 
@@ -1368,3 +1844,88 @@ class TestHolderMenu:
         assert labels == [f"Add {name}" for name in HOLDER_TYPES]
         menu.actions()[0].trigger()
         assert picked == [HOLDER_TYPES[0]]
+
+
+class TestAskSaveName:
+    """``ask_save_name`` -- name prompt plus an overwrite check against
+    ``target(name)``; ``confirm_replace`` is a module attribute so it
+    is monkeypatched here (never a real modal)."""
+
+    @staticmethod
+    def _script(monkeypatch, answers: list[tuple[str, bool]], prefilled: list[str]):
+        from PySide6.QtWidgets import QInputDialog
+
+        def fake_get_text(parent, title, label, text=""):
+            prefilled.append(text)
+            return answers.pop(0)
+
+        monkeypatch.setattr(QInputDialog, "getText", staticmethod(fake_get_text))
+
+    def test_fresh_name_never_confirms(self, offscreen_qapp, monkeypatch, tmp_path) -> None:
+        from _pva.views import menus
+
+        self._script(monkeypatch, [("Fresh", True)], [])
+        monkeypatch.setattr(
+            menus, "confirm_replace", lambda *a: pytest.fail("confirm_replace called")
+        )
+        assert ask_save_name(None, "T", lambda n: tmp_path / f"{n}.x", "group") == "Fresh"
+
+    def test_existing_target_confirmed_returns_name(
+        self, offscreen_qapp, monkeypatch, tmp_path
+    ) -> None:
+        from _pva.views import menus
+
+        (tmp_path / "Taken.x").write_text("")
+        asked: list[tuple[Path, str]] = []
+
+        def fake_confirm(parent, path, what):
+            asked.append((path, what))
+            return True
+
+        monkeypatch.setattr(menus, "confirm_replace", fake_confirm)
+        self._script(monkeypatch, [("Taken", True)], [])
+        assert ask_save_name(None, "T", lambda n: tmp_path / f"{n}.x", "template") == "Taken"
+        assert asked == [(tmp_path / "Taken.x", "template")]
+
+    def test_declined_replace_reprompts_with_name_prefilled(
+        self, offscreen_qapp, monkeypatch, tmp_path
+    ) -> None:
+        from _pva.views import menus
+
+        (tmp_path / "Taken.x").write_text("")
+        monkeypatch.setattr(menus, "confirm_replace", lambda *a: False)
+        prefilled: list[str] = []
+        self._script(monkeypatch, [("Taken", True), ("Other", True)], prefilled)
+        assert ask_save_name(None, "T", lambda n: tmp_path / f"{n}.x", "group") == "Other"
+        assert prefilled == ["", "Taken"]
+
+    def test_cancel_after_declined_replace_is_none(
+        self, offscreen_qapp, monkeypatch, tmp_path
+    ) -> None:
+        from _pva.views import menus
+
+        (tmp_path / "Taken.x").write_text("")
+        monkeypatch.setattr(menus, "confirm_replace", lambda *a: False)
+        self._script(monkeypatch, [("Taken", True), ("Taken", False)], [])
+        assert ask_save_name(None, "T", lambda n: tmp_path / f"{n}.x", "group") is None
+
+    def test_group_name_collides_through_slug(self, offscreen_qapp, monkeypatch) -> None:
+        # "My Group" and "my-group!" normalize to the same .pyvt -- the
+        # second spelling must still trip the overwrite prompt.
+        from _pva.base.paths import ensure_dir, groups_dir
+        from _pva.base.templates import template_path
+        from _pva.views import menus
+
+        existing = template_path(ensure_dir(groups_dir()), "My Group")
+        existing.write_text("")
+        asked: list[Path] = []
+
+        def fake_confirm(parent, path, what):
+            asked.append(path)
+            assert what == "group"
+            return True
+
+        monkeypatch.setattr(menus, "confirm_replace", fake_confirm)
+        self._script(monkeypatch, [("my-group!", True)], [])
+        assert ask_group_name(None) == "my-group!"
+        assert asked == [existing]

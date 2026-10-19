@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 
 import pytest
 
@@ -36,6 +37,37 @@ class TestKeymap:
         assert keymap.key_sequences("graph.group")[0].toString() == "Ctrl+G"
         assert keymap.key_sequences("graph.ungroup")[0].toString() == "Ctrl+Shift+G"
 
+    def test_nudge_commands_bound(self):
+        commands = [
+            f"graph.nudge_{d}{suffix}"
+            for suffix in ("", "_far")
+            for d in ("left", "right", "up", "down")
+        ]
+        assert len(commands) == 8
+        assert keymap.key_sequences("graph.nudge_left")[0].toString() == "Ctrl+Left"
+        assert (
+            keymap.key_sequences("graph.nudge_left_far")[0].toString()
+            == "Ctrl+Shift+Left"
+        )
+        labels = {label for category, label, _keys in keymap.shortcut_rows()
+                  if category == "Graph"}
+        for command in commands:
+            assert keymap.key_sequences(command)
+            category, label = keymap.COMMAND_LABELS[command]
+            assert category == "Graph"
+            assert label in labels
+
+    def test_port_side_commands_bound(self):
+        for name, arrow in (
+            ("left", "Left"),
+            ("right", "Right"),
+            ("up", "Up"),
+            ("down", "Down"),
+        ):
+            command = f"graph.port_{name}"
+            assert keymap.key_sequences(command)[0].toString() == f"Alt+{arrow}"
+            assert keymap.COMMAND_LABELS[command][0] == "Graph"
+
     def test_order_commands_bound(self):
         assert keymap.key_sequences("graph.send_backward")[0].toString() == "Ctrl+["
         assert keymap.key_sequences("graph.send_forward")[0].toString() == "Ctrl+]"
@@ -55,7 +87,7 @@ class TestKeymap:
         assert viewport == ["Ctrl+Shift+P"]
         assert viewport_as == ["Ctrl+Alt+Shift+P"]
         assert animate == ["Ctrl+Shift+A"]
-        assert keymap.COMMAND_LABELS["capture.animate"] == ("Capture", "Animate…")
+        assert keymap.COMMAND_LABELS["capture.animate"] == ("Export", "Animate…")
         # Never a bare Ctrl/Cmd+digit app-wide shortcut.
         assert not any(seq[-1].isdigit() for seq in (*viewport, *viewport_as, *animate))
 
@@ -78,6 +110,11 @@ class TestKeymap:
         assert "session.new" in keymap.KEYMAP
         assert "session.save_as" in keymap.KEYMAP
         assert "settings.open" in keymap.KEYMAP
+
+    def test_help_command_bound_and_labeled(self):
+        assert "help.docs" in keymap.KEYMAP
+        assert keymap.COMMAND_LABELS["help.docs"] == ("Help", "PyVisual Help")
+        assert "Help" in keymap._CATEGORY_ORDER
 
     def test_undo_redo_commands_bound(self):
         # Undo/Redo is StandardKey-only, so unresolvable headless
@@ -182,6 +219,7 @@ class TestNewBindings:
         keymap.add_command("MAS File"): "Ctrl+R",
         "graph.save_group": "Ctrl+Alt+G",
         "session.save_template": "Ctrl+Alt+S",
+        "session.reload": "Ctrl+Alt+R",
         "graph.copy": "Ctrl+D",
         "graph.deep_copy": "Ctrl+Shift+D",
         "graph.select_all": "Ctrl+A",
@@ -210,6 +248,8 @@ class TestNewBindings:
         for command in keymap.KEYMAP:
             for sequence in keymap.key_sequences(command):
                 text = sequence.toString()
+                if re.fullmatch(r"F\d+", text.rsplit("+", 1)[-1]):
+                    continue  # function keys (F1 Help) are not digit chords
                 assert not text[-1].isdigit(), (command, text)
 
     def test_old_fit_all_key_is_now_unbound(self):
@@ -247,6 +287,12 @@ class TestBoundCommand:
 
 
 class TestPlotterBindings:
+    def test_wheel_rows_name_both_zoom_modes(self):
+        rows = dict(keymap.PLOTTER_BINDINGS)
+        tail = ": dolly, or view angle when the Camera tab's switch is on"
+        assert rows["Wheel Up"] == "Zoom in (mouse wheel / trackpad)" + tail
+        assert rows["Wheel Down"] == "Zoom out (mouse wheel / trackpad)" + tail
+
     def test_non_empty(self):
         assert len(keymap.PLOTTER_BINDINGS) > 0
 
@@ -266,6 +312,10 @@ class TestPlotterBindings:
         plotter_keys = {keys for keys, _description in keymap.PLOTTER_BINDINGS}
         assert plotter_keys <= viewport_rows
         assert "—" in viewport_rows  # the leading "built into the plotter" row
+
+    def test_view_recall_row_is_listed(self):
+        rows = dict(keymap.PLOTTER_BINDINGS)
+        assert rows["1 … 9"] == "Recall saved camera view 1-9 (Camera tab)"
 
     def test_no_onchar_rows_remain(self):
         # QtPlot3d suppresses CharEvent outright, so no PLOTTER_BINDINGS
@@ -329,6 +379,22 @@ class TestShortcutRows:
         row_set = set(rows)
         for category, keys, description in keymap.GESTURES:
             assert (category, description, keys) in row_set
+
+    def test_connector_gesture_rows_are_listed(self):
+        rows = keymap.shortcut_rows()
+        mouse = {(keys, label) for cat, label, keys in rows if cat == "Mouse & trackpad"}
+        assert ("⌥ + right-drag", "Cut every connector the line crosses") in mouse
+        assert ("Drag a link segment", "Shift an angled connector") in mouse
+        assert ("Double-click a link", "Add or remove a break point") in mouse
+        assert ("Right-click a link", "Disconnect / Reset path") in mouse
+
+    def test_favorite_gesture_row_listed_under_canvas(self):
+        rows = [
+            row
+            for row in keymap.shortcut_rows()
+            if row[0] == "Canvas" and "favorite" in row[1].lower()
+        ]
+        assert rows
 
     def test_multi_sequence_commands_show_every_sequence(self, offscreen_qapp):
         # graph.evaluate binds both Return and Enter; graph.delete binds

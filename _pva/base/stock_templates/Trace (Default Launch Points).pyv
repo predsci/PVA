@@ -1,0 +1,131 @@
+version: 1.0.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [930, 240]
+- id: 1
+  type: MAS File
+  title: cor br file
+  position: [70, 120]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 2
+  type: MAS File
+  title: cor bt file
+  position: [70, 240]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- id: 3
+  type: MAS File
+  title: cor bp file
+  position: [70, 360]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- id: 4
+  type: Tracer
+  title: Tracer
+  position: [370, 240]
+  ports: {inputs: left, outputs: right}
+- id: 5
+  type: Trace Forward & Backward
+  title: Trace Forward & Backward
+  position: [650, 60]
+  ports: {inputs: left, outputs: bottom}
+  params:
+    values: polarity
+- id: 6
+  type: Plot
+  title: Plot
+  position: [650, 180]
+  ports: {inputs: top, outputs: right}
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+- id: 7
+  type: Map File
+  title: Map File
+  position: [40, 660]
+  ports: {inputs: top, outputs: bottom}
+  params:
+    source: psi-data-utils
+    dataset: Quantities
+    file: ch_pm
+- id: 8
+  type: Read
+  title: Read All
+  position: [40, 780]
+  ports: {inputs: top, outputs: right}
+- id: 9
+  type: Set Scale
+  title: Radius
+  position: [340, 780]
+  ports: {inputs: left, outputs: top}
+  params:
+    value: 1.0
+- id: 10
+  type: Plot
+  title: Plot
+  position: [340, 660]
+  ports: {inputs: bottom, outputs: right}
+  params:
+    cmap: bwr
+    show_scalar_bar: false
+edges:
+- {src: 1, dst: 4, port: br}
+- {src: 2, dst: 4, port: bt}
+- {src: 3, dst: 4, port: bp}
+- {src: 4, dst: 5, port: tracer}
+- {src: 5, dst: 6, port: in}
+- {src: 7, dst: 8, port: reader}
+- {src: 8, dst: 9, port: x}
+- {src: 9, dst: 10, port: in}
+- {src: 6, dst: 0, port: scene}
+- {src: 10, dst: 0, port: scene}
+groups:
+- {id: 0, name: Trace Forward & Backward, members: [5, 6], collapsed: false, parent: null}
+- {id: 1, name: Tracer, members: [1, 2, 3, 4], collapsed: true, parent: 0}
+- {id: 2, name: Coronal Hole Map, members: [7, 8, 9, 10], collapsed: true, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    The simplest tracing template: Trace Forward & Backward with no launch points wired in, so it falls back to its own n/r parameters -- a deterministic Fibonacci lattice of n points on a sphere of radius r.
+
+    "values" is set to polarity, so each field line is colored by whether it is: Closed, Open (with polarity determined at the inner boundary), Disconnected, or raised an Error (i.e. whether the fieldline did not "reach" a boundary).
+
+    The r0/r1 (the boundary radii used to decide the polarity of open field lines) are left blank and derive automatically from the wired Tracer's own domain once the graph refreshes.
+
+    Raise n for a denser lattice, or change r to launch from a different shell; switch values to length to color by field-line length instead of polarity.
+
+    Built from: Groups ▸ Stock ▸ Tracing ▸ Trace Forward & Backward; Groups ▸ Stock ▸ Maps ▸ Coronal Hole Map.
+- id: 1
+  title: Trace Forward & Backward
+  body: One forward-and-backward trace, colored by polarity.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Tracer
+  body: The mapfl subprocess, wired to br/bt/bp files, feeding the trace.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Coronal Hole Map
+  body: Photospheric coronal hole map (ch_pm), placed on a sphere of radius 1 R_sun by Set Scale, shown for context.
+  collapsed: true
+  group: 2
+camera: null
+plotter: 0

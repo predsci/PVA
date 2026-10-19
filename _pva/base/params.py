@@ -35,15 +35,30 @@ import numpy as np
 from ..utils.parse import parse_numbers
 from ..utils.typing import PlainData
 from .errors import ValidationError
+from .opacity_functions import CUSTOM_PREFIX
 from .patterns import validate_pattern
 
 __all__ = [
+    "FRAME_FAMILIES",
+    "VECTOR_FRAMES",
     "ParamKind",
     "PORTABLE_KINDS",
     "Parameter",
     "ParameterSet",
     "normalize_color",
 ]
+
+#: The unit family of each component of a framed position VECTOR, per
+#: frame: radius / distance components are lengths, the rest angles.
+FRAME_FAMILIES: dict[str, tuple[str, str, str]] = {
+    "rtp": ("length", "angle", "angle"),
+    "xyz": ("length", "length", "length"),
+    "latlon": ("length", "angle", "angle"),
+}
+
+#: The frames a framed VECTOR can be displayed in (``rtp`` is the
+#: stored native frame and the default).
+VECTOR_FRAMES: tuple[str, ...] = tuple(FRAME_FAMILIES)
 
 
 class ParamKind(enum.Enum):
@@ -60,6 +75,7 @@ class ParamKind(enum.Enum):
     RANGE = "range"
     INTRANGE = "intrange"
     VECTOR = "vector"
+    INTVECTOR = "intvector"
     BUTTON = "button"
     #: A solid color: a normalized ``"#rrggbb"`` string, or ``None`` /
     #: ``""`` (blank -- like STR/PATH).  See :func:`normalize_color`.
@@ -124,6 +140,7 @@ PORTABLE_KINDS = frozenset(
         ParamKind.RANGE,
         ParamKind.INTRANGE,
         ParamKind.VECTOR,
+        ParamKind.INTVECTOR,
         ParamKind.DATETIME,
     }
 )
@@ -134,6 +151,9 @@ _UNWIRED: Any = object()
 
 #: Kinds a width lock applies to (:meth:`Parameter.set_lock`).
 _RANGE_KINDS = frozenset({ParamKind.RANGE, ParamKind.INTRANGE})
+
+#: Kinds holding a fixed-length tuple of components.
+_VECTOR_KINDS = frozenset({ParamKind.VECTOR, ParamKind.INTVECTOR})
 
 #: Scalar types accepted as integers (bool excluded explicitly).
 _INT_TYPES = (int, np.integer)
@@ -189,6 +209,14 @@ class Parameter:
         ``None`` means blank ("leave the engine default").
     choices : sequence, optional
         Legal values for CHOICE / MULTICHOICE (required for those kinds).
+    choice_labels : mapping, optional
+        CHOICE only: display text per choice (value -> text).  The
+        stored value stays the raw choice; a choice without an entry
+        displays ``str(choice)``.  Every key must be one of ``choices``.
+    editor : str, optional
+        Names a specialized editor the parameter form offers beside the
+        generic one (``"opacity_function"`` adds an "Edit..." button to a
+        NUMCHOICE).  Presentation only.
     minimum, maximum : int, float, or str, optional
         Inclusive bounds for numeric kinds (applied per-endpoint on
         RANGE, per-component on VECTOR); for DATETIME these are ISO
@@ -211,6 +239,14 @@ class Parameter:
         component -- display only, unlike a numeric parameter's
         ``unit`` (VECTOR carries no Quantity conversion; the forwarded
         value is the plain tuple).
+    framed : bool, optional
+        VECTOR only: a position (r, θ, φ) row whose *display* frame
+        (``rtp`` / ``xyz`` / ``latlon``, :data:`FRAME_FAMILIES`) and
+        per-component display units are switchable
+        (:meth:`set_frame`, :meth:`set_display_units`).  Requires
+        ``length == 3`` and a non-``None`` ``component_units`` entry per
+        component; the stored value and the forwarded tuple always stay
+        native ``(R_sun, rad, rad)``.
     step : int or float, optional
         Editor step hint; enforced by the widget, not by :meth:`set`.
     label : str, optional
@@ -277,6 +313,8 @@ class Parameter:
         "port",
         "default",
         "choices",
+        "choice_labels",
+        "editor",
         "minimum",
         "maximum",
         "step",
@@ -291,6 +329,9 @@ class Parameter:
         "length",
         "component_labels",
         "component_units",
+        "framed",
+        "frame",
+        "display_units",
         "fields",
         "_notify",
     )
@@ -302,6 +343,8 @@ class Parameter:
         value: Any = None,
         *,
         choices: Sequence[Any] | None = None,
+        choice_labels: Mapping[Any, str] | None = None,
+        editor: str | None = None,
         minimum: int | float | str | None = None,
         maximum: int | float | str | None = None,
         step: int | float | None = None,
@@ -315,6 +358,7 @@ class Parameter:
         length: int | None = None,
         component_labels: Sequence[str] | None = None,
         component_units: Sequence[str | None] | None = None,
+        framed: bool = False,
         port: bool | None = None,
         fields: Sequence[Parameter] | None = None,
     ) -> None:
@@ -322,6 +366,10 @@ class Parameter:
         self.kind = kind
         self.pickable = bool(pickable)
         self.choices = list(choices) if choices is not None else None
+        self.choice_labels = (
+            dict(choice_labels) if choice_labels is not None else None
+        )
+        self.editor = editor
         self.minimum = minimum
         self.maximum = maximum
         self.step = step
@@ -358,13 +406,24 @@ class Parameter:
 
         if kind in (ParamKind.CHOICE, ParamKind.MULTICHOICE) and not self.choices:
             raise ValidationError(f"parameter {name!r}: {kind.name} requires choices")
+        if self.choice_labels is not None:
+            if kind is not ParamKind.CHOICE:
+                raise ValidationError(
+                    f"parameter {name!r}: choice_labels requires a CHOICE kind"
+                )
+            for key in self.choice_labels:
+                if key not in self.choices:  # type: ignore[operator]
+                    raise ValidationError(
+                        f"parameter {name!r}: choice_labels key {key!r} "
+                        f"not in choices {self.choices!r}"
+                    )
         if kind is ParamKind.BUTTON and value is not None:
             raise ValidationError(f"parameter {name!r}: BUTTON holds no value")
 
-        if kind is ParamKind.VECTOR:
+        if kind in _VECTOR_KINDS:
             if length is None or length < 1:
                 raise ValidationError(
-                    f"parameter {name!r}: VECTOR requires a positive length"
+                    f"parameter {name!r}: {kind.name} requires a positive length"
                 )
             if component_labels is not None and len(component_labels) != length:
                 raise ValidationError(
@@ -389,12 +448,31 @@ class Parameter:
             ):
                 raise ValidationError(
                     f"parameter {name!r}: length/component_labels/"
-                    f"component_units apply only to VECTOR parameters "
+                    f"component_units apply only to VECTOR/INTVECTOR parameters "
                     f"({kind.name} given)"
                 )
             self.length = None
             self.component_labels = None
             self.component_units = None
+
+        if framed:
+            if kind not in _VECTOR_KINDS:
+                raise ValidationError(
+                    f"parameter {name!r}: framed applies only to VECTOR "
+                    f"parameters ({kind.name} given)"
+                )
+            if (
+                length != 3
+                or self.component_units is None
+                or any(unit is None for unit in self.component_units)
+            ):
+                raise ValidationError(
+                    f"parameter {name!r}: framed requires length 3 and a "
+                    "component unit for every component"
+                )
+        self.framed = bool(framed)
+        self.frame: str = "rtp"
+        self.display_units: tuple[str | None, ...] | None = None
 
         if kind is ParamKind.QUANTITIES:
             if fields is None:
@@ -590,6 +668,13 @@ class Parameter:
         self.minimum = minimum
         self.maximum = maximum
 
+    def choice_label(self, choice: Any) -> str:
+        """The display text of ``choice``: its :attr:`choice_labels`
+        entry, else ``str(choice)``."""
+        if self.choice_labels is not None and choice in self.choice_labels:
+            return self.choice_labels[choice]
+        return str(choice)
+
     def narrow_choices(self, choices: Sequence[Any]) -> None:
         """Replace CHOICE/MULTICHOICE :attr:`choices` quietly (no change
         hook).
@@ -731,6 +816,72 @@ class Parameter:
         if self._notify is not None:
             self._notify(self)
 
+    def set_frame(self, frame: str) -> None:
+        """Choose the display frame of a framed VECTOR (one of
+        :data:`VECTOR_FRAMES`), clearing the per-component display-unit
+        overrides (they belong to the previous frame).
+
+        Display state only: unlike :meth:`set_unit`, the change hook
+        does *not* fire -- a frame switch never dirties the node or
+        re-runs anything downstream.
+
+        Raises
+        ------
+        ValidationError
+            If the parameter is not framed or ``frame`` is unknown.
+        """
+        if not self.framed:
+            raise ValidationError(f"parameter {self.name!r}: not a framed VECTOR")
+        if frame not in FRAME_FAMILIES:
+            raise ValidationError(
+                f"parameter {self.name!r}: unknown frame {frame!r} "
+                f"(expected one of {list(FRAME_FAMILIES)})"
+            )
+        self.frame = frame
+        self.display_units = None
+
+    def set_display_units(self, units: Sequence[str | None] | None) -> None:
+        """Override the display unit of individual components of a
+        framed VECTOR (``None`` entries keep the frame default);
+        ``None`` or all-``None`` clears the overrides.  Each override
+        must belong to the component's unit family in the current
+        frame.  Display state only -- the change hook does not fire.
+
+        Raises
+        ------
+        ValidationError
+            If the parameter is not framed, ``units`` is not length 3,
+            or an entry is not a unit of the component's family.
+        """
+        if not self.framed:
+            raise ValidationError(f"parameter {self.name!r}: not a framed VECTOR")
+        if units is None or all(unit is None for unit in units):
+            self.display_units = None
+            return
+        if len(units) != 3:
+            raise ValidationError(
+                f"parameter {self.name!r}: display_units must have length 3"
+            )
+        families = FRAME_FAMILIES[self.frame]
+        checked: list[str | None] = []
+        for unit, family in zip(units, families):
+            if unit is None:
+                checked.append(None)
+                continue
+            if not isinstance(unit, str):
+                raise ValidationError(
+                    f"parameter {self.name!r}: display unit {unit!r} must be "
+                    "a string or null"
+                )
+            physical = str(_parse_unit(self.name, unit).physical_type)
+            if physical != ("length" if family == "length" else "angle"):
+                raise ValidationError(
+                    f"parameter {self.name!r}: display unit {unit!r} is not "
+                    f"a {family} unit"
+                )
+            checked.append(unit)
+        self.display_units = tuple(checked)
+
     def forwarded_value(self) -> Any:
         """The value as forwarded to the engine call.
 
@@ -828,7 +979,9 @@ class Parameter:
         if kind is ParamKind.INTRANGE:
             return self._validate_pair(value, _INT_TYPES, int, "INTRANGE")
         if kind is ParamKind.VECTOR:
-            return self._validate_vector(value)
+            return self._validate_vector(value, _REAL_TYPES, float)
+        if kind is ParamKind.INTVECTOR:
+            return self._validate_vector(value, _INT_TYPES, int)
         if kind is ParamKind.COLOR:
             return self._validate_color(value)
         if kind is ParamKind.NUMCHOICE:
@@ -1007,10 +1160,12 @@ class Parameter:
 
     def _validate_numchoice(self, value: Any) -> float | str | None:
         """NUMCHOICE validator: a real number within bounds, or a str --
-        either a member of :attr:`choices` (kept verbatim) or a numeric
-        literal (bounds-checked); an empty/whitespace str blanks the
-        parameter (returns ``None``, not ``""`` -- unlike STR/PATH/COLOR,
-        NUMCHOICE has no separate blank-string state)."""
+        either a member of :attr:`choices` (kept verbatim), a numeric
+        literal (bounds-checked), or an ``@name`` custom-opacity
+        reference (kept verbatim, resolved when the node evaluates); an
+        empty/whitespace str blanks the parameter (returns ``None``, not
+        ``""`` -- unlike STR/PATH/COLOR, NUMCHOICE has no separate
+        blank-string state)."""
         name = self.name
         if isinstance(value, (bool, np.bool_)):
             raise ValidationError(
@@ -1026,6 +1181,8 @@ class Parameter:
                 return None
             if self.choices is not None and stripped in self.choices:
                 return stripped
+            if stripped.startswith(CUSTOM_PREFIX) and len(stripped) > 1:
+                return stripped
             try:
                 out = float(stripped)
             except ValueError:
@@ -1039,11 +1196,18 @@ class Parameter:
             f"parameter {name!r}: expected a number or str, got {value!r}"
         )
 
-    def _validate_vector(self, value: Any) -> tuple[float, ...]:
-        """VECTOR validator: str legacy parse (comma/space-separated
-        "r,t,p"), else any non-string sequence (ndarray included),
-        each coerced to a plain ``float`` -- shape ``(length,)``,
-        real non-bool components only, per-component bounds via
+    def _validate_vector(
+        self,
+        value: Any,
+        elem_types: tuple[type, ...],
+        convert: Callable[[Any], int | float],
+    ) -> tuple[int | float, ...]:
+        """VECTOR/INTVECTOR validator: str legacy parse
+        (comma/space-separated "r,t,p"), else any non-string sequence
+        (ndarray included), each coerced to a plain ``float`` (VECTOR) or
+        ``int`` (INTVECTOR) -- shape ``(length,)``, non-bool components
+        of ``elem_types`` only (a parsed string component must be
+        integral for INTVECTOR), per-component bounds via
         :meth:`_check_bounds`."""
         name = self.name
         assert self.length is not None  # VECTOR always carries a length
@@ -1064,13 +1228,22 @@ class Parameter:
                 f"parameter {name!r}: expected {self.length} component"
                 f"{'s' if self.length != 1 else ''}, got {len(seq)}"
             )
-        out: list[float] = []
+        integer = elem_types is _INT_TYPES
+        out: list[int | float] = []
         for item in seq:
-            if isinstance(item, (bool, np.bool_)) or not isinstance(item, _REAL_TYPES):
+            if (
+                integer
+                and isinstance(value, str)
+                and isinstance(item, float)
+                and item.is_integer()
+            ):
+                item = int(item)
+            if isinstance(item, (bool, np.bool_)) or not isinstance(item, elem_types):
                 raise ValidationError(
-                    f"parameter {name!r}: components must be real numbers, got {item!r}"
+                    f"parameter {name!r}: components must be "
+                    f"{'integers' if integer else 'real numbers'}, got {item!r}"
                 )
-            num = float(item)
+            num = convert(item)
             self._check_bounds(num)
             out.append(num)
         return tuple(out)
@@ -1331,7 +1504,8 @@ class ParameterSet:
         is copied (shallow — values are plain scalars, pairs, or sets),
         and the enabled flag follows (port-shadowed rows re-enable when
         the copy's ports differ).  A RANGE/INTRANGE parameter's
-        ``lock`` and ``symmetric`` flags are copied too, and so is
+        ``lock`` and ``symmetric`` flags are copied too (a framed VECTOR's
+        display ``frame`` and ``display_units`` likewise), and so is
         ``default`` (the clone path must not leave a stale
         constructor default behind — ``derived`` is presentation-only
         and never copied).  Passthrough entries copy **only when
@@ -1376,6 +1550,9 @@ class ParameterSet:
                 param.set_lock(source.lock)
             if is_range and source.symmetric != param.symmetric:
                 param.set_symmetric(source.symmetric)
+            if param.framed and source.framed:
+                param.set_frame(source.frame)
+                param.set_display_units(source.display_units)
         for param in self._passthrough:
             if param.name not in other:
                 continue
@@ -1541,6 +1718,7 @@ def _freeze_value(param: Parameter) -> PlainData:
         ParamKind.RANGE,
         ParamKind.INTRANGE,
         ParamKind.VECTOR,
+        ParamKind.INTVECTOR,
         ParamKind.STRLIST,
     ):
         plain: PlainData = list(value)

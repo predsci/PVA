@@ -1,19 +1,25 @@
 """Extract: pull one component out of a dataset as a bare array.
 
 ``ExtractNode [dataset] -> primitive(array)`` (SCHEMA, Functions >
-Extract) — the deliberate exit from dataset-space: axis identity is
+Extract) — the explicit exit from dataset-space (a component edge or a
+whole dataset into a plain port also yields an array): axis identity is
 dropped and the result is a bare `Array` (feed it to Augmenters,
 constructors, ``lps``, Exporters).  The extracted component keeps its
 unit, and — for scales — its axis orientation tag (``scale_r`` extracts
 as shape ``(nr, 1, 1)``).  Component *names* travel only inside datasets
-(value-array names); a bare Array carries no name of its own.
+(value-array names); a bare Array carries no name of its own.  A dataset
+whose values carry the mesh vocabulary triple ``X_r``, ``X_t``, ``X_p``
+also offers ``X``, which extracts the three as one ``(3, *point_shape)``
+array (a one-point stack gives ``(3, 1)``); the scalar choices stay.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 
+from ...adapters import component_array
 from ...dataset import GridDataset, StackDataset
+from ...mesh import vector_groups
 from ...params import Parameter, ParamKind, ParameterSet
 from ...primitives import Array
 from ...registries import register_node
@@ -42,9 +48,11 @@ class ExtractNode(FunctionNode):
     Parameters (declared)
     ---------------------
     component : CHOICE
-        The component to extract; blank -> the default (a scalar grid's
-        ``values``, a single-value stack's value array).  The domain
-        narrows to the actual upstream components on ``refresh_domains``.
+        The component to extract (or a vector group ``X`` of an
+        ``X_r`` / ``X_t`` / ``X_p`` triple); blank -> the default (a
+        scalar grid's ``values``, a single-value stack's value array).
+        The domain narrows to the actual upstream components on
+        ``refresh_domains``.
     """
 
     __slots__ = ()
@@ -55,6 +63,7 @@ class ExtractNode(FunctionNode):
                 "x",
                 (Kind("dataset"),),
                 doc="The dataset to extract a component from",
+                resolves_component=True,
             ),
         )
 
@@ -73,7 +82,13 @@ class ExtractNode(FunctionNode):
         return Kind("primitive", "array")
 
     def refresh_domains(self, inputs: dict[str, object]) -> None:
-        refresh_component_param(self.params["component"], inputs.get("x"))
+        ds = inputs.get("x")
+        extra = (
+            vector_groups(ds.components())
+            if isinstance(ds, (GridDataset, StackDataset))
+            else ()
+        )
+        refresh_component_param(self.params["component"], ds, extra=extra)
 
     def evaluate(self, inputs: dict[str, object]) -> Array:
         with guard(self):
@@ -86,4 +101,4 @@ class ExtractNode(FunctionNode):
             selection = self.params["component"].value
             if not selection:
                 selection = default_component(self, x)
-            return Array(x.component(selection))
+            return component_array(x, selection)

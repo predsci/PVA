@@ -69,8 +69,11 @@ def wired_value_for(param: Parameter, payload: Any) -> Any:
             lo = _to_integral(param, lo)
             hi = _to_integral(param, hi)
         return param._validate((lo, hi))
-    if kind is ParamKind.VECTOR:
-        return param._validate(_vector_from_array(param, payload))
+    if kind in (ParamKind.VECTOR, ParamKind.INTVECTOR):
+        comps = _vector_from_array(param, payload)
+        if kind is ParamKind.INTVECTOR:
+            comps = tuple(_to_integral(param, c) for c in comps)
+        return param._validate(comps)
     if kind is ParamKind.DATETIME:
         return param._validate(_iso_from_timestamp(param, payload))
     raise ValidationError(
@@ -99,48 +102,49 @@ def _numeric_from_number(param: Parameter, payload: Any) -> float:
 
 
 def _pair_from_array(param: Parameter, payload: Any) -> tuple[float, float]:
-    """RANGE/INTRANGE: unwrap a shape-``(2,)`` `Array`, applying
-    ``param.unit``'s rule element-wise."""
+    """RANGE/INTRANGE: unwrap a two-element `Array` (any shape, e.g.
+    ``(2, 1)``), applying ``param.unit``'s rule element-wise."""
     if not isinstance(payload, Array):
         raise ValidationError(
             f"parameter {param.name!r}: drive port for {param.kind.name} "
             f"expects primitive(array), got {type(payload).__name__}"
         )
-    if payload.shape != (2,):
+    if payload.quantity.size != 2:
         raise ValidationError(
             f"parameter {param.name!r}: drive port for {param.kind.name} "
             f"expects an array of shape (2,), got {payload.shape!r}"
         )
     converted = _convert_scalar(param, payload.quantity)
-    lo, hi = (float(v) for v in converted.value)
+    lo, hi = (float(v) for v in converted.value.reshape(-1))
     return lo, hi
 
 
 def _vector_from_array(param: Parameter, payload: Any) -> tuple[float, ...]:
-    """VECTOR: unwrap a shape-``(length,)`` `Array`, dimensionless only
-    (VECTOR carries no unit of its own)."""
+    """VECTOR/INTVECTOR: unwrap an `Array` of ``length`` elements (any shape, e.g.
+    ``(3, 1)``), dimensionless only (VECTOR carries no unit of its
+    own)."""
     if not isinstance(payload, Array):
         raise ValidationError(
-            f"parameter {param.name!r}: drive port for VECTOR expects "
+            f"parameter {param.name!r}: drive port for {param.kind.name} expects "
             f"primitive(array), got {type(payload).__name__}"
         )
     length = param.length
-    if payload.shape != (length,):
+    if payload.quantity.size != length:
         raise ValidationError(
-            f"parameter {param.name!r}: drive port for VECTOR expects an "
+            f"parameter {param.name!r}: drive port for {param.kind.name} expects an "
             f"array of shape ({length},), got {payload.shape!r}"
         )
     q = payload.quantity
     if not is_dimensionless(q):
         raise ValidationError(
-            f"parameter {param.name!r}: drive port for VECTOR requires a "
+            f"parameter {param.name!r}: drive port for {param.kind.name} requires a "
             f"dimensionless array, got unit {q.unit!r}"
         )
-    return tuple(float(v) for v in q.value)
+    return tuple(float(v) for v in q.value.reshape(-1))
 
 
 def _to_integral(param: Parameter, value: float) -> int:
-    """INT/INTRANGE: require a whole-number float, else raise."""
+    """INT/INTRANGE/INTVECTOR: require a whole-number float, else raise."""
     if value != int(value):
         raise ValidationError(
             f"parameter {param.name!r}: drive port for {param.kind.name} "

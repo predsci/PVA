@@ -22,7 +22,7 @@ interactive while a render runs.
 from __future__ import annotations
 
 import shutil
-import time
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,11 +30,11 @@ from typing import TYPE_CHECKING, Any
 from PySide6.QtCore import QProcess, QTimer
 
 from ..base.animation import apply_assignments, frame_assignments, frame_count
+from ..base.camera_views import CameraViews
 from ..base.capture import capture_directory
 from ..base.errors import ValidationError
 from ..base.graph import Graph
 from ..base.nodes.leaves import CameraNode
-from ..base.paths import ensure_dir, tmp_dir
 from ..base.plot3d import pose_to_entry, read_pose
 from ..base.session import save_session
 from ..base.settings import get_settings
@@ -112,6 +112,9 @@ class AnimateController(Controller):
         ``delay_ms`` later; :meth:`cancel` uses it to escalate a
         SIGTERM the child ignored to SIGKILL. Defaults to
         ``QTimer.singleShot``; tests inject a recording double.
+    camera_views : CameraViews, optional
+        The saved-views store; an animation whose ``camera_view`` names
+        one renders from that view's pose instead of the live viewport's.
 
     Attributes
     ----------
@@ -134,6 +137,7 @@ class AnimateController(Controller):
         history: HistoryController | None = None,
         spawn: Callable[[], Any] | None = None,
         defer: Callable[[int, Callable[[], None]], None] | None = None,
+        camera_views: CameraViews | None = None,
     ) -> None:
         super().__init__(graph_model, terminal_model)
         self._dispatch = dispatch
@@ -141,8 +145,9 @@ class AnimateController(Controller):
         self.history = history
         self._spawn = spawn if spawn is not None else _default_spawn
         self._defer = defer if defer is not None else _default_defer
+        self._camera_views = camera_views
         self._process: Any | None = None
-        self._temp_session: Path | None = None
+        self._scratch_dir: Path | None = None
         self._stdout_buffer = ""
         self.on_progress: Callable[[int, int], None] | None = None
         self.on_finished: Callable[[bool], None] | None = None
@@ -227,12 +232,29 @@ class AnimateController(Controller):
                 raise ValidationError(
                     "animation: no Plotter to render (no main Plotter set)"
                 )
-            viewport = self._viewport_for_plotter(plotter_id)
-            if viewport is None:
-                raise ValidationError(
-                    f"animation: Plotter {plotter_id} has no live viewport"
+            pose_entry: dict[str, Any] | None = None
+            if anim.camera_view is not None:
+                view = (
+                    self._camera_views.get(anim.camera_view)
+                    if self._camera_views is not None
+                    else None
                 )
-            pose_entry = pose_to_entry(read_pose(viewport.plotter))
+                if view is not None:
+                    pose_entry = dict(view.pose)
+                else:
+                    self.log(
+                        "warning",
+                        f"saved view {anim.camera_view!r} not found; "
+                        "rendering from the live viewport",
+                        title="animate",
+                    )
+            if pose_entry is None:
+                viewport = self._viewport_for_plotter(plotter_id)
+                if viewport is None:
+                    raise ValidationError(
+                        f"animation: Plotter {plotter_id} has no live viewport"
+                    )
+                pose_entry = pose_to_entry(read_pose(viewport.plotter))
             self.graph_model.update_animation(anim_id, camera=pose_entry)
             return graph.animation(anim_id)
 
@@ -242,8 +264,8 @@ class AnimateController(Controller):
 
         settings = get_settings()
         jobs = int(settings.get("capture.jobs"))
-        stamp = f"{time.time():.6f}".replace(".", "")
-        session_path = ensure_dir(tmp_dir()) / f"animate-{stamp}.pyv"
+        scratch = Path(tempfile.mkdtemp(prefix="pva-animate-"))
+        session_path = scratch / "session.pyv"
         save_session(self.graph_model.base, session_path)
 
         args = [
@@ -267,7 +289,7 @@ class AnimateController(Controller):
             lambda error: self._on_process_error(process, error)
         )
         self._process = process
-        self._temp_session = session_path
+        self._scratch_dir = scratch
         self._stdout_buffer = ""
         self.log(
             "info",
@@ -323,6 +345,8 @@ class AnimateController(Controller):
                 f"{available_gb:.1f} GB available",
                 title="animate",
             )
+        elif parsed[0] == "PVA_FRAMES":
+            self.log("info", f"frames kept in {parsed[1]}", title="animate")
         elif parsed[0] == "PVA_DONE":
             self.log("info", parsed[1], title="animate")
         elif parsed[0] == "PVA_ERROR":
@@ -345,11 +369,8 @@ class AnimateController(Controller):
             self._stdout_buffer = ""
         self._process = None
         ok = exit_code == 0
-        session_path, self._temp_session = self._temp_session, None
-        if session_path is not None:
-            session_path.unlink(missing_ok=True)
-            shutil.rmtree(
-                session_path.with_name(f"{session_path.stem}.data"), ignore_errors=True
-            )
+        scratch, self._scratch_dir = self._scratch_dir, None
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
         if self.on_finished is not None:
             self.on_finished(ok)

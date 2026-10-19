@@ -117,9 +117,8 @@ def mjd_from_iso(iso: str) -> float:
 @dataclass(frozen=True, eq=False)
 class TimeStamp:
     """A single point on the sequence -> time axis (SCHEMA, directory
-    sets / time): the DateTime controller's payload, and what a Read
-    node's ``time`` drive port or ``time_interp`` neighbor lookup
-    consumes.
+    sets / time): the DateTime controller's payload, and what a
+    reader's ``time`` drive port (nearest file) consumes.
 
     Parameters
     ----------

@@ -21,10 +21,13 @@ from _pva.base.timeaxis import (
     SNAP_TOLERANCE_DAYS,
     TimeAxis,
     TimeSpec,
+    TimeStepNote,
     _HOUR_DAYS,
     from_spec,
     parse_dump_listing,
+    select_sequence,
     snap_nearest,
+    step_note,
 )
 
 #: A copy of a few real MAS dump-listing lines (module docstring),
@@ -93,7 +96,7 @@ def _spec(**overrides) -> TimeSpec:
 
 class TestFromSpecLinear:
     def test_basic(self):
-        axis = from_spec(_spec(), sequences=(1, 2, 3), first_sequence=1)
+        axis = from_spec(_spec(), sequences=(1, 2, 3))
         assert axis.sequences == (1, 2, 3)
         t0 = mjd_from_iso("2024-01-01T00:00:00")
         assert axis.mjd[0] == pytest.approx(t0)
@@ -101,13 +104,13 @@ class TestFromSpecLinear:
         assert axis.mjd[2] == pytest.approx(t0 + (2 * u.h).to(u.day).value)
 
     def test_non_contiguous_sequences(self):
-        axis = from_spec(_spec(), sequences=(1, 3, 10), first_sequence=1)
+        axis = from_spec(_spec(), sequences=(1, 3, 10))
         t0 = mjd_from_iso("2024-01-01T00:00:00")
         assert axis.mjd[1] == pytest.approx(t0 + (2 * u.h).to(u.day).value)
         assert axis.mjd[2] == pytest.approx(t0 + (9 * u.h).to(u.day).value)
 
-    def test_first_sequence_offset(self):
-        axis = from_spec(_spec(), sequences=(5, 6, 7), first_sequence=5)
+    def test_axis_anchors_at_first_on_disk_sequence(self):
+        axis = from_spec(_spec(), sequences=(5, 6, 7))
         t0 = mjd_from_iso("2024-01-01T00:00:00")
         assert axis.mjd[0] == pytest.approx(t0)
         assert axis.mjd[2] == pytest.approx(t0 + (2 * u.h).to(u.day).value)
@@ -115,14 +118,14 @@ class TestFromSpecLinear:
     def test_blank_dt_is_zero(self):
         # A single-sequence axis never triggers the strictly-increasing
         # check; a blank dt still resolves to exactly t0.
-        axis = from_spec(_spec(dt=None), sequences=(1,), first_sequence=1)
+        axis = from_spec(_spec(dt=None), sequences=(1,))
         assert axis.mjd[0] == pytest.approx(mjd_from_iso("2024-01-01T00:00:00"))
 
     def test_blank_dt_with_multiple_sequences_collapses_and_raises(self):
         # Every sequence maps to the same instant (dt=0) -- TimeAxis
         # correctly rejects the resulting non-increasing mjd array.
         with pytest.raises(ValidationError):
-            from_spec(_spec(dt=None), sequences=(1, 2), first_sequence=1)
+            from_spec(_spec(dt=None), sequences=(1, 2))
 
 
 def to_day(q: u.Quantity) -> float:
@@ -132,15 +135,15 @@ def to_day(q: u.Quantity) -> float:
 class TestFromSpecGeometric:
     def test_ratio_one_matches_linear(self):
         axis = from_spec(
-            _spec(scale="geometric", ratio=1.0), sequences=(1, 2, 3), first_sequence=1
+            _spec(scale="geometric", ratio=1.0), sequences=(1, 2, 3)
         )
-        linear = from_spec(_spec(scale="linear"), sequences=(1, 2, 3), first_sequence=1)
+        linear = from_spec(_spec(scale="linear"), sequences=(1, 2, 3))
         for a, b in zip(axis.mjd, linear.mjd):
             assert a == pytest.approx(b)
 
     def test_geometric_growth(self):
         axis = from_spec(
-            _spec(scale="geometric", ratio=2.0), sequences=(1, 2, 3), first_sequence=1
+            _spec(scale="geometric", ratio=2.0), sequences=(1, 2, 3)
         )
         t0 = mjd_from_iso("2024-01-01T00:00:00")
         dt = u.Quantity(1.0, "h")
@@ -153,7 +156,7 @@ class TestFromSpecGeometric:
 class TestFromSpecExplicit:
     def test_cumulative_sum(self):
         spec = _spec(scale="explicit", deltas=("1 h", "2 h", "0.5 h"))
-        axis = from_spec(spec, sequences=(1, 2, 3, 4), first_sequence=1)
+        axis = from_spec(spec, sequences=(1, 2, 3, 4))
         t0 = mjd_from_iso("2024-01-01T00:00:00")
         assert axis.mjd[0] == pytest.approx(t0)
         assert axis.mjd[1] == pytest.approx(t0 + to_day(u.Quantity(1.0, "h")))
@@ -162,7 +165,7 @@ class TestFromSpecExplicit:
 
     def test_bare_numbers_adopt_default_unit(self):
         spec = _spec(scale="explicit", deltas=("1", "2"), default_unit=u.h)
-        axis = from_spec(spec, sequences=(1, 2, 3), first_sequence=1)
+        axis = from_spec(spec, sequences=(1, 2, 3))
         t0 = mjd_from_iso("2024-01-01T00:00:00")
         assert axis.mjd[1] == pytest.approx(t0 + to_day(u.Quantity(1.0, "h")))
         assert axis.mjd[2] == pytest.approx(t0 + to_day(u.Quantity(3.0, "h")))
@@ -170,22 +173,14 @@ class TestFromSpecExplicit:
     def test_too_few_deltas_raises(self):
         spec = _spec(scale="explicit", deltas=("1 h",))
         with pytest.raises(ValidationError, match="deltas"):
-            from_spec(spec, sequences=(1, 2, 3), first_sequence=1)
-
-    def test_sequence_below_first_sequence_raises_naming_it(self):
-        # k = seq - first_sequence < 0 must fail loudly, not silently
-        # wrap around via Python negative-index semantics on the
-        # cumulative-sum list.
-        spec = _spec(scale="explicit", deltas=("1 h", "2 h"))
-        with pytest.raises(ValidationError, match="first_sequence"):
-            from_spec(spec, sequences=(3, 4, 5), first_sequence=5)
+            from_spec(spec, sequences=(1, 2, 3))
 
 
 class TestFromSpecTable:
     def test_uses_listing_keyed_by_absolute_sequence(self):
         table = parse_dump_listing(_REAL_LISTING)
         spec = _spec(scale="table", table_path="unused-in-from_spec.txt")
-        axis = from_spec(spec, sequences=(1, 2, 3, 4), first_sequence=1, table=table)
+        axis = from_spec(spec, sequences=(1, 2, 3, 4), table=table)
         t0 = mjd_from_iso("2024-01-01T00:00:00")
         for seq, elapsed in table.items():
             expected = t0 + to_day(elapsed * u.Unit("FNORMT"))
@@ -195,26 +190,104 @@ class TestFromSpecTable:
     def test_rows_without_files_are_ignored(self):
         table = parse_dump_listing(_REAL_LISTING)
         spec = _spec(scale="table")
-        axis = from_spec(spec, sequences=(1, 2), first_sequence=1, table=table)
+        axis = from_spec(spec, sequences=(1, 2), table=table)
         assert axis.sequences == (1, 2)
 
     def test_missing_file_row_raises_naming_sequences(self):
         table = {1: 0.0}
         spec = _spec(scale="table")
         with pytest.raises(ValidationError, match="2"):
-            from_spec(spec, sequences=(1, 2), first_sequence=1, table=table)
+            from_spec(spec, sequences=(1, 2), table=table)
 
-    def test_first_sequence_is_ignored(self):
+    def test_table_mode_uses_absolute_sequences(self):
         table = parse_dump_listing(_REAL_LISTING)
         spec = _spec(scale="table")
-        axis_a = from_spec(spec, sequences=(1, 2), first_sequence=1, table=table)
-        axis_b = from_spec(spec, sequences=(1, 2), first_sequence=99, table=table)
-        assert axis_a.mjd == axis_b.mjd
+        axis_a = from_spec(spec, sequences=(1, 2), table=table)
+        axis_b = from_spec(spec, sequences=(2, 3), table=table)
+        assert axis_a.mjd[1] == axis_b.mjd[0]
+
+
+class TestSnapSequence:
+    def _axis(self) -> TimeAxis:
+        return from_spec(_spec(), sequences=(10, 12, 15))
+
+    def test_exact_hit(self):
+        assert self._axis().snap_sequence(12) == 12
+
+    def test_gap_snaps_to_nearest(self):
+        axis = self._axis()
+        assert axis.snap_sequence(14) == 15
+        assert axis.snap_sequence(13) == 12
+
+    def test_tie_goes_to_the_lower_sequence(self):
+        assert self._axis().snap_sequence(11) == 10
+
+    def test_below_range_raises_naming_the_range(self):
+        with pytest.raises(ValueError, match="10..15"):
+            self._axis().snap_sequence(9)
+
+    def test_above_range_raises_naming_the_range(self):
+        with pytest.raises(ValueError, match="10..15"):
+            self._axis().snap_sequence(16)
+
+
+class TestTimeStepNote:
+    def test_one_file(self):
+        note = TimeStepNote(
+            files=("br002045.h5",), sequence=2045, iso="2024-03-29T14:00"
+        )
+        assert note.caption() == "br002045.h5 \u00b7 seq 2045 \u00b7 2024-03-29T14:00"
+        assert note.short() == "#2045"
+
+    def test_several_quantities_join_basenames(self):
+        note = TimeStepNote(
+            files=("br2045.h5", "bt2045.h5"), sequence=2045, iso="2024-03-29T14:00"
+        )
+        assert note.caption() == (
+            "br2045.h5, bt2045.h5 \u00b7 seq 2045 \u00b7 2024-03-29T14:00"
+        )
+
+    def test_step_note_reads_the_axis_time(self):
+        axis = from_spec(_spec(), sequences=(10, 12, 15))
+        note = step_note(axis, ["a.h5"], 12)
+        assert note.sequence == 12
+        assert note.iso == "2024-01-01T02:00:00"
+
+
+class TestSelectSequence:
+    def _axis(self) -> TimeAxis:
+        return from_spec(_spec(), sequences=(10, 12, 15))
+
+    def test_blank_index_selects_first(self):
+        assert select_sequence(self._axis(), mode="index", index=None, iso=None) == 10
+
+    def test_index_snaps_and_ties_lower(self):
+        axis = self._axis()
+        assert select_sequence(axis, mode="index", index=12, iso=None) == 12
+        assert select_sequence(axis, mode="index", index=11, iso=None) == 10
+        assert select_sequence(axis, mode="index", index=14, iso=None) == 15
+        assert select_sequence(axis, mode="index", index=13, iso=None) == 12
+
+    def test_index_outside_range_names_the_range(self):
+        with pytest.raises(ValueError, match="time_index 16 outside 10..15"):
+            select_sequence(self._axis(), mode="index", index=16, iso=None)
+
+    def test_value_picks_nearest(self):
+        axis = self._axis()
+        # hours 0, 2, 5 past t0
+        assert select_sequence(axis, mode="value", index=None, iso="2024-01-01T00:59:00") == 10
+        assert select_sequence(axis, mode="value", index=None, iso="2024-01-01T01:01:00") == 12
+        assert select_sequence(axis, mode="value", index=None, iso="2024-01-01T02:00:00") == 12
+        assert select_sequence(axis, mode="value", index=None, iso="2030-01-01T00:00:00") == 15
+
+    def test_value_blank_fails(self):
+        with pytest.raises(ValueError, match="time is blank"):
+            select_sequence(self._axis(), mode="value", index=None, iso="")
 
 
 class TestTimeAxisNeighbours:
     def _axis(self) -> TimeAxis:
-        return from_spec(_spec(), sequences=(1, 2, 3, 4), first_sequence=1)
+        return from_spec(_spec(), sequences=(1, 2, 3, 4))
 
     def test_exact_hit(self):
         axis = self._axis()

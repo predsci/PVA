@@ -112,7 +112,8 @@ class Snapshot(NamedTuple):
 #: Node entry keys a structural diff never compares: allowed to differ
 #: freely without forcing a structural restore.  ``position`` / ``title``
 #: / ``ports`` are restored in place verbatim; ``params`` is restored in
-#: place per changed name (:func:`restore_params`); ``_state`` holds a
+#: place per changed name (:func:`restore_params`); ``frames`` /
+#: ``display_units`` are re-applied to every framed parameter; ``_state`` holds a
 #: live object (a Snapshot payload, an Accumulator's entries, a
 #: holder's last-fired payload, ...) restored in place too, via
 #: :meth:`Node.restore_state` -- see :func:`_restore_inplace`'s second
@@ -130,7 +131,16 @@ class Snapshot(NamedTuple):
 #: _NODE_INPLACE_FIELDS`` check falls through to the "differs ->
 #: structural" branch for any key not named here.
 _NODE_INPLACE_FIELDS: frozenset[str] = frozenset(
-    {"position", "title", "ports", "params", "_state"}
+    {
+        "position",
+        "title",
+        "ports",
+        "port_sides",
+        "params",
+        "frames",
+        "display_units",
+        "_state",
+    }
 )
 
 
@@ -142,6 +152,15 @@ def _note_host(entry: dict[str, Any]) -> tuple[str, int | None]:
         if shape in entry:
             return shape, entry[shape]
     return "position", None
+
+
+def _edge_identities(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """The document's edge entries with the cosmetic ``route`` key
+    stripped, so a route-only difference is not a topology change."""
+    return [
+        {key: value for key, value in entry.items() if key != "route"}
+        for entry in doc["edges"]
+    ]
 
 
 def diff_kind(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> DiffKind:
@@ -161,7 +180,7 @@ def diff_kind(old_doc: dict[str, Any], new_doc: dict[str, Any]) -> DiffKind:
     new_nodes = {entry["id"]: entry for entry in new_doc["nodes"]}
     if old_nodes.keys() != new_nodes.keys():
         return "structural"
-    if old_doc["edges"] != new_doc["edges"]:
+    if _edge_identities(old_doc) != _edge_identities(new_doc):
         return "structural"
 
     old_groups = {entry["id"]: entry for entry in old_doc["groups"]}
@@ -293,9 +312,20 @@ def _restore_inplace(graph_model: GraphModel, target: Snapshot) -> None:
         if ports is not None and node.supports_port_sides:
             with contextlib.suppress(ValueError):
                 model.set_port_sides(ports["inputs"], ports["outputs"])
+            for name, side in (entry.get("port_sides") or {}).items():
+                with contextlib.suppress(ValueError):
+                    model.set_port_side(name, side)
         changed = node_changes.get(node_id)
         if changed:
             restore_params(node, changed, node_id)
+        saved_frames = entry.get("frames") or {}
+        saved_display_units = entry.get("display_units") or {}
+        for param in node.params:
+            if param.framed:
+                # Display state: not part of the value diff, so every
+                # framed row is re-applied from the entry.
+                param.set_frame(saved_frames.get(param.name, "rtp"))
+                param.set_display_units(saved_display_units.get(param.name))
         if node_id in state_changes:
             # No change-hook fires for a state mutation (unlike
             # `Parameter.set`'s `on_changed` -> `Graph._node_changed`),
@@ -337,7 +367,33 @@ def _restore_inplace(graph_model: GraphModel, target: Snapshot) -> None:
             x, y = entry["position"]
             model.set_position(float(x), float(y))
 
+    _restore_routes(graph_model, target.doc)
     graph_model.select_many(target.selection)
+
+
+def _restore_routes(graph_model: GraphModel, doc: dict[str, Any]) -> None:
+    """Re-apply each edge's saved route by edge identity, clearing any
+    route the target document does not carry."""
+    graph = graph_model.base
+    saved: dict[tuple[Any, ...], Any] = {}
+    for entry in doc["edges"]:
+        key = (
+            entry["src"],
+            entry["dst"],
+            entry["port"],
+            entry.get("component"),
+            entry.get("src_port"),
+        )
+        saved[key] = entry.get("route")
+    for edge in graph.data_edges():
+        route = saved.get(
+            (edge.src, edge.dst, edge.port, edge.component, edge.src_port)
+        )
+        wanted = (
+            tuple((float(x), float(y)) for x, y in route) if route else None
+        )
+        if graph.edge_route(edge) != wanted:
+            graph_model.set_edge_route(edge, wanted)
 
 
 class _HistorySignals(QObject):

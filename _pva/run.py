@@ -31,7 +31,7 @@ import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QEvent, QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication
@@ -53,7 +53,13 @@ from _pva.views.style import (  # noqa: E402
 if TYPE_CHECKING:
     from types import ModuleType
 
-__all__ = ["main", "import_in_background", "PvaApplication", "launch_paths"]
+__all__ = [
+    "main",
+    "import_in_background",
+    "PvaApplication",
+    "launch_paths",
+    "defer_launch_opens",
+]
 
 
 class PvaApplication(QApplication):
@@ -105,6 +111,18 @@ def launch_paths(argv: list[str]) -> list[str]:
     exist on disk -- everything else is assumed to be a file the user
     meant to open."""
     return [arg for arg in argv if not arg.startswith("-") and Path(arg).exists()]
+
+
+def defer_launch_opens(app: PvaApplication, window: Any) -> None:
+    """Attach the :class:`~_pva.views.launch.LaunchOpener` (draining
+    every buffered launch path) once ``window`` has been shown and its
+    evaluation worker started: registered on the window's
+    ``on_first_shown`` callbacks and run from the event loop, never
+    inside ``showEvent`` itself."""
+    opener = LaunchOpener(window).open_path
+    window.on_first_shown.append(
+        lambda: QTimer.singleShot(0, lambda: app.attach_opener(opener))
+    )
 
 
 def import_in_background(name: str, splash: PvaSplash) -> ModuleType:
@@ -183,13 +201,13 @@ def main() -> int:
     splash.start()
     module = import_in_background("_pva.app", splash)
     window = module.PvaMainWindow(show=False, stage_hook=splash.tick)
-    # Loading before the window is shown is fine -- the load path does
-    # not require a visible window.  A FileOpen event delivered before
-    # this point (macOS, during the splash's local event loop) was
-    # already buffered by PvaApplication.event and drains right here.
-    app.attach_opener(LaunchOpener(window).open_path)
+    # Paths (argv, and any FileOpen event delivered during the splash's
+    # local event loop) stay buffered by PvaApplication until the
+    # window's first show, so the opening pass runs on the worker with
+    # the canvas animating instead of synchronously before the show.
     for path in launch_paths(sys.argv[1:]):
         app.queue_open(path)
+    defer_launch_opens(app, window)
     splash.hold_then_finish(window)  # holds, shows the window, hands off
     return app.exec()
 

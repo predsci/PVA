@@ -1,7 +1,7 @@
 """The PVA home folder: one platform-appropriate directory holding
-every user artifact -- settings, stylesheet, groups, project
-templates, sessions, temp files, and caches (SCHEMA, "Global settings"
-/ "User data folder").
+every user artifact -- per-user configuration (under ``user-settings/``),
+groups, project templates, sessions, and caches (SCHEMA, "Global
+settings" / "User data folder").
 
 Resolution order, checked **on every call** (never cached at import,
 so a test's ``monkeypatch``/``PVA_HOME`` override always takes effect):
@@ -25,16 +25,20 @@ import sys
 from pathlib import Path
 
 __all__ = [
+    "USER_SETTINGS_DIRNAME",
     "pva_home",
     "config_dir",
     "groups_dir",
     "templates_dir",
     "sessions_dir",
-    "tmp_dir",
     "cache_dir",
     "screenshots_dir",
     "ensure_dir",
 ]
+
+#: Subfolder of the PVA home holding every per-user configuration
+#: file (see :func:`config_dir`).
+USER_SETTINGS_DIRNAME = "user-settings"
 
 
 def pva_home() -> Path:
@@ -60,9 +64,11 @@ def pva_home() -> Path:
 
 
 def config_dir() -> Path:
-    """Where ``settings.yaml`` and ``style.toml`` live -- an alias for
-    :func:`pva_home` (everything lives in one folder)."""
-    return pva_home()
+    """Where the per-user configuration files live --
+    ``settings.yaml``, ``style.toml``, ``plotter.toml``,
+    ``recent.yaml``, ``favorites.yaml`` and ``layout.yaml`` -- the
+    ``user-settings`` subfolder of :func:`pva_home`."""
+    return pva_home() / USER_SETTINGS_DIRNAME
 
 
 def groups_dir() -> Path:
@@ -80,11 +86,6 @@ def sessions_dir() -> Path:
     return pva_home() / "sessions"
 
 
-def tmp_dir() -> Path:
-    """Scratch space for transient files."""
-    return pva_home() / "tmp"
-
-
 def cache_dir() -> Path:
     """Where materialization caches (e.g. the spacecraft fetch cache)
     live."""
@@ -92,7 +93,7 @@ def cache_dir() -> Path:
 
 
 def screenshots_dir() -> Path:
-    """Where Capture-menu viewport screenshots default to (SCHEMA,
+    """Where Screenshot saves viewport screenshots by default (SCHEMA,
     "Capture")."""
     return pva_home() / "screenshots"
 

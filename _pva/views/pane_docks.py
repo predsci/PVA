@@ -79,13 +79,21 @@ the native system close button (``PaneDock.closeEvent``, unchanged).
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import contextlib
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import shiboken6
 from PySide6.QtCore import QByteArray, QEvent, QObject, Qt, QTimer
-from PySide6.QtWidgets import QDockWidget, QMainWindow, QTabWidget, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QDockWidget,
+    QMainWindow,
+    QTabWidget,
+    QWidget,
+)
 
+from ..base.camera_views import CameraViews
 from ..base.layout import LAYOUT_VERSION, LayoutState
 from ..base.layout import load_layout as _load_layout_file
 from ..base.layout import save_layout as _save_layout_file
@@ -99,6 +107,7 @@ from .canvas.scene import GraphView
 from .canvas_tab import CanvasTab
 from .dock_polish import (
     TabDragWatch,
+    free_floating_docks,
     polish_tab_bars,
     sync_header_heights,
     sync_title_bars,
@@ -112,7 +121,14 @@ if TYPE_CHECKING:
 
     from ..controllers.editing import GraphEditingController, SelectionDisplay
 
-__all__ = ["PANE_KEYS", "PANE_TITLES", "enablement_for", "PaneDock", "PaneDocks"]
+__all__ = [
+    "PANE_KEYS",
+    "PANE_TITLES",
+    "badge_title",
+    "enablement_for",
+    "PaneDock",
+    "PaneDocks",
+]
 
 #: The five dockable bottom panes, in their default left-to-right order.
 PANE_KEYS: tuple[str, ...] = ("parameters", "terminal", "metrics", "canvas", "camera")
@@ -126,6 +142,21 @@ PANE_TITLES: dict[str, str] = {
     "canvas": "Canvas",
     "camera": "Camera",
 }
+
+#: The glyph that prefixes each severity's count in a badged title.
+_BADGE_GLYPHS: dict[str, str] = {"error": "✗", "warning": "⚠", "info": "•"}
+
+
+def badge_title(base: str, counts: Mapping[str, int]) -> str:
+    """``base`` followed by the nonzero per-severity unread counts,
+    e.g. ``"Terminal ✗2 ⚠1 •3"`` (error, warning, info order; zero
+    counts omitted; ``base`` alone when every count is zero)."""
+    parts = [
+        f"{glyph}{int(counts.get(severity, 0))}"
+        for severity, glyph in _BADGE_GLYPHS.items()
+        if int(counts.get(severity, 0)) > 0
+    ]
+    return " ".join([base, *parts])
 
 
 def enablement_for(display: SelectionDisplay) -> dict[str, bool]:
@@ -179,10 +210,21 @@ class PaneDock(QDockWidget):
     The same method swaps the title-bar widget to ``None`` once the
     dock floats, so Qt draws its native window decorations instead of
     :attr:`header`.
+
+    ``mirror_title=False`` keeps the header's label fixed at the
+    construction title while the dock's own window title (the Qt tab
+    text and the floating window's title) changes independently -- the
+    Terminal dock carries its unread counts there.
     """
 
     def __init__(
-        self, key: str, title: str, manager: PaneDocks, parent: QMainWindow
+        self,
+        key: str,
+        title: str,
+        manager: PaneDocks,
+        parent: QMainWindow,
+        *,
+        mirror_title: bool = True,
     ) -> None:
         super().__init__(title, parent)
         self.setObjectName(key)
@@ -193,7 +235,7 @@ class PaneDock(QDockWidget):
         )
         self.setAllowedAreas(Qt.DockWidgetArea.BottomDockWidgetArea)
         self._manager = manager
-        self.header = PaneHeader(title, self, dock=self)
+        self.header = PaneHeader(title, self, dock=self if mirror_title else None)
         #: A zero-height stand-in title bar, swapped in by
         #: :meth:`PaneDocks._sync_title_bars` while this dock is
         #: tabified -- cached once here rather than built fresh on
@@ -240,6 +282,13 @@ class PaneDocks(QObject):
         :class:`~_pva.views.camera_tab.CameraTab` for its Position/
         Focus ⌖ buttons (the app passes ``UInputController.
         arm_plotter_pick``); ``None`` (default) disables them.
+    camera_views : CameraViews, optional
+        The saved-views store forwarded to the Camera tab's Views card;
+        ``None`` (default) leaves the tab with a private store.
+    make_camera_node : callable, optional
+        ``make_camera_node(plotter_node_id) -> int | None`` -- the Views
+        card's → Node action (the app passes ``GraphEditingController.
+        add_camera_node``); ``None`` (default) disables the button.
     """
 
     def __init__(
@@ -254,24 +303,36 @@ class PaneDocks(QObject):
         editing: GraphEditingController | None = None,
         arm_pick: Callable[[int, Callable[[tuple[float, float, float]], None]], bool]
         | None = None,
+        camera_views: CameraViews | None = None,
+        make_camera_node: Callable[[int], int | None] | None = None,
     ) -> None:
         super().__init__(window)
         self.window = window
 
         self.docks: dict[str, PaneDock] = {
-            key: PaneDock(key, PANE_TITLES[key], self, window) for key in PANE_KEYS
+            key: PaneDock(
+                key, PANE_TITLES[key], self, window, mirror_title=key != "terminal"
+            )
+            for key in PANE_KEYS
         }
 
         self.parameter_pane = ParameterPane(self.docks["parameters"])
         self.terminal_pane = TerminalPane(self.docks["terminal"])
         self.terminal_pane.set_model(terminal_model)
+        self.terminal_pane.unreadChanged.connect(self._on_terminal_unread)
+        self.terminal_pane.set_focus_probe(self._terminal_has_focus)
         self.metrics_pane = MetricsPane(self.docks["metrics"])
         self.metrics_pane.set_model(metrics_model)
         self.canvas_tab = CanvasTab(
             graph_model, graph_view, self.docks["canvas"], editing=editing
         )
         self.camera_tab = CameraTab(
-            graph_model, resolve_viewport, self.docks["camera"], arm_pick=arm_pick
+            graph_model,
+            resolve_viewport,
+            self.docks["camera"],
+            arm_pick=arm_pick,
+            camera_views=camera_views,
+            make_camera_node=make_camera_node,
         )
 
         self.docks["parameters"].setWidget(self.parameter_pane)
@@ -291,6 +352,44 @@ class PaneDocks(QObject):
             dock.dockLocationChanged.connect(self._schedule_polish)
             dock.topLevelChanged.connect(self._schedule_polish)
         window.installEventFilter(self)
+
+        window.tabifiedDockWidgetActivated.connect(self._on_dock_activated)
+        app = QApplication.instance()
+        if app is not None:
+            app.focusChanged.connect(self._on_focus_changed)
+
+    # -- terminal unread badges --------------------------------------------
+
+    def _on_terminal_unread(self, counts: Mapping[str, int]) -> None:
+        """Mirror the Terminal pane's unread counts onto its header
+        pills and its dock's window title (the tab text)."""
+        dock = self.docks["terminal"]
+        dock.header.set_badges(counts)
+        dock.setWindowTitle(badge_title(PANE_TITLES["terminal"], counts))
+
+    def _terminal_has_focus(self) -> bool:
+        """Whether keyboard focus is inside the Terminal dock, so a
+        record arriving now is already read."""
+        dock = self.docks["terminal"]
+        if not shiboken6.isValid(dock):
+            return False
+        focus = QApplication.focusWidget()
+        return focus is not None and (focus is dock or dock.isAncestorOf(focus))
+
+    def _on_focus_changed(self, _old: object, new: object) -> None:
+        """Keyboard focus landing inside the Terminal dock marks it read
+        (and records arriving while it stays there are never counted:
+        :meth:`_terminal_has_focus`)."""
+        dock = self.docks["terminal"]
+        if not shiboken6.isValid(dock) or new is None:
+            return
+        if new is dock or dock.isAncestorOf(new):
+            self.terminal_pane.mark_read()
+
+    def _on_dock_activated(self, dock: QDockWidget) -> None:
+        """Activating the Terminal's tab marks it read."""
+        if dock is self.docks["terminal"]:
+            self.terminal_pane.mark_read()
 
     # -- construction ----------------------------------------------------
 
@@ -381,6 +480,8 @@ class PaneDocks(QObject):
         dock.raise_()
         if dock.isFloating():
             dock.activateWindow()
+        if key == "terminal":
+            self.terminal_pane.mark_read()
 
     def reset_layout(self) -> None:
         """Discard the current arrangement and rebuild the default one
@@ -422,7 +523,12 @@ class PaneDocks(QObject):
     def restore_layout(self, path: PathLike | None = None) -> bool:
         """Restore a previously saved arrangement (``base/layout.py``);
         ``False`` (default arrangement kept) when nothing usable was
-        saved."""
+        saved.
+
+        The window-level caller must apply this after the window's first
+        polish pass (see ``PvaMainWindow._apply_initial_geometry``),
+        never inline in a constructor on a native-backed hidden window.
+        """
         state = _load_layout_file(path)
         if state is None:
             return False
@@ -430,17 +536,22 @@ class PaneDocks(QObject):
         window.restoreGeometry(QByteArray(state.geometry))
         ok = window.restoreState(QByteArray(state.state), LAYOUT_VERSION)
         if ok:
+            free_floating_docks(self.docks)
             self._schedule_polish()
         return bool(ok)
 
     def prepare_quit(self) -> None:
-        """Save the layout ahead of quitting.  This method is solely
-        the layout-save step (``closeEvent`` now always accepts,
-        module docstring).  Called via
+        """Save the layout ahead of quitting (``closeEvent`` always
+        accepts, module docstring) and detach the application-wide
+        focus hook that clears the Terminal's unread counts.  Called via
         ``SessionFiles.shutdown``'s ``on_quit`` hook, which already
         swallows any exception this raises; kept under its original
         name since that hook wiring (``app.py``'s ``closeEvent``) still
         reads correctly unchanged."""
+        app = QApplication.instance()
+        if app is not None:
+            with contextlib.suppress(RuntimeError, TypeError):
+                app.focusChanged.disconnect(self._on_focus_changed)
         self.save_layout()
 
     # -- tab-bar polish ------------------------------------------------------
@@ -509,6 +620,7 @@ class PaneDocks(QObject):
         (``views/style_refresh.py``)."""
         self._polish_tab_bars()
         self.parameter_pane.refresh_style()
+        self.canvas_tab.refresh_style()
         self.terminal_pane.refresh_style()
         for dock in self.docks.values():
             dock.header.refresh_style()

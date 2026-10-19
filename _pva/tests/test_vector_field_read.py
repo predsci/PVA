@@ -82,13 +82,13 @@ class TestReadOverVectorFieldDomains:
         graph, vf, read = _static_graph(tmp_path)
         read.params.set("method", "all")
         graph.evaluate([read.id])
-        assert "time_index" not in read.visible_params()
+        assert not {"time_index", "time", "time_interp"} & set(read.visible_params())
 
-    def test_time_rows_visible_when_timed(self, tmp_path):
+    def test_no_time_rows_when_timed(self, tmp_path):
         graph, vf, read, _fs = _timed_graph(tmp_path)
         read.params.set("method", "all")
         graph.evaluate([read.id])
-        assert "time_index" in read.visible_params()
+        assert not {"time_index", "time", "time_interp"} & set(read.visible_params())
 
 
 def _timed_graph(tmp_path):
@@ -248,38 +248,41 @@ class TestReadOverVectorFieldMaterialize:
 
 
 class TestReadOverVectorFieldTiming:
-    def test_time_index_selects_one_sequence(self, tmp_path):
+    @staticmethod
+    def _first_value(graph, read):
+        return graph.evaluate([read.id]).root_payloads[read.id].values[
+            "values_r"
+        ].value[0, 0, 0]
+
+    def test_member_reader_time_index_selects_one_sequence(self, tmp_path):
         # Vector Field forces remesh=True (unlike a plain fileset Read,
         # whose own `remesh` defaults off) -- br's r-stagger averaging
         # means the remeshed value is no longer exactly `scale`, but
         # remesh is linear, so the ratio between two sequences' values
         # still equals the ratio of their raw `scale` factors (1 : 3).
-        graph, vf, read, _fs = _timed_graph(tmp_path)
+        graph, vf, read, fs = _timed_graph(tmp_path)
         read.params.set("method", "all")
-        read.params.set("time_index", 0)
-        base = graph.evaluate([read.id]).root_payloads[read.id].values[
-            "values_r"
-        ].value[0, 0, 0]
-        read.params.set("time_index", 2)  # 3rd sequence, scale=3.0
+        fs.params.set("time_index", 1)
+        base = self._first_value(graph, read)
+        fs.params.set("time_index", 3)  # sequence 3, scale=3.0
         result = graph.evaluate([read.id])
         assert read.id not in result.failed
         payload = result.root_payloads[read.id]
         assert payload.values["values_r"].value[0, 0, 0] == pytest.approx(3.0 * base)
 
-    def test_value_method_linear_blends_two_calls(self, tmp_path, monkeypatch):
-        graph, vf, read, _fs = _timed_graph(tmp_path)
+    def test_value_mode_off_knot_picks_the_nearer_file_with_one_call(
+        self, tmp_path, monkeypatch
+    ):
+        graph, vf, read, fs = _timed_graph(tmp_path)
         read.params.set("method", "all")
-        read.params.set("time_index", 0)  # scale=1.0, remeshed baseline
-        base = graph.evaluate([read.id]).root_payloads[read.id].values[
-            "values_r"
-        ].value[0, 0, 0]
+        fs.params.set("time_index", 1)  # scale=1.0, remeshed baseline
+        base = self._first_value(graph, read)
 
-        read.params.set("method", "value")
-        read.params.set("time_interp", "linear")
+        fs.params.set("time_mode", "value")
         graph.evaluate([read.id])  # warm up: refreshes the 'time' bounds
-        lo = mjd_from_iso(read.params["time"].minimum)
-        hi = mjd_from_iso(read.params["time"].maximum)
-        read.params.set("time", iso_from_mjd(lo + 0.125 * (hi - lo)))
+        lo = mjd_from_iso(fs.params["time"].minimum)
+        hi = mjd_from_iso(fs.params["time"].maximum)
+        fs.params.set("time", iso_from_mjd(lo + 0.125 * (hi - lo)))
 
         calls: list[str] = []
         original = VectorFieldEngine.call
@@ -292,12 +295,42 @@ class TestReadOverVectorFieldTiming:
         result = graph.evaluate([read.id])
         assert read.id not in result.failed
         payload = result.root_payloads[read.id]
-        # Strictly between seq 1 (scale=1.0) and seq 2 (scale=2.0) --
-        # not the midpoint knot: w = 0.25 -> linear 1.25x the baseline.
+        # Nearer sequence 1 (scale=1.0) than 2: the baseline, unblended.
         assert payload.values["values_r"].value[0, 0, 0] == pytest.approx(
-            1.25 * base, rel=1e-3
+            base, rel=1e-3
         )
-        assert len(calls) == 2  # both bracketing sequences actually read
+        assert len(calls) == 1
+
+    def test_members_at_different_sequences_fail_naming_the_ports(self, tmp_path):
+        from _pva.base.nodes.readers import MASFileNode
+
+        graph, vf, read, fs = _timed_graph(tmp_path)
+        other = MASFileNode()
+        other.params.set("source", "directory")
+        other.params.set("directory", fs.params["directory"].value)
+        other.params.set("pattern", "{var}{seq:06d}.h5")
+        other.params.set("quantities", [{"name": "br"}])
+        graph.add_node(other)
+        graph.disconnect(vf.id, "t")
+        graph.connect(other.id, vf.id, "t")
+        read.params.set("method", "all")
+        fs.params.set("time_index", 1)
+        other.params.set("time_index", 3)
+        result = graph.evaluate([read.id])
+        assert read.id in result.failed
+        message = str(result.failed[read.id])
+        assert "sequences differ across ports" in message
+        assert "r #1" in message and "t #3" in message
+
+    def test_a_step_change_does_not_rebuild_the_vector_field_engine(self, tmp_path):
+        graph, vf, read, fs = _timed_graph(tmp_path)
+        read.params.set("method", "all")
+        fs.params.set("time_index", 1)
+        graph.evaluate([read.id])
+        before = vf.engine
+        fs.params.set("time_index", 3)
+        graph.evaluate([read.id])
+        assert vf.engine is before
 
 
 # ---------------------------------------------------------------------------

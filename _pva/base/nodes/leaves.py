@@ -66,8 +66,21 @@ from ..dataset import (
 from ..errors import EvaluationError
 from ..geometry import point_from_payload
 from ..mesh import MeshDataset
-from ..observer import FOCUS_MODES, fov_to_los
+from ..observer import (
+    FOCUS_MODE_LABELS,
+    FOCUS_MODES,
+    VIEW_MODE_ORDER,
+    fov_to_los,
+)
+from ..opacity_functions import (
+    custom_name,
+    is_custom,
+    library,
+    resolve,
+    sample_count,
+)
 from ..params import Parameter, ParameterSet, ParamKind
+from ..plotter_theme import plotter_value
 from ..primitives import Array, Number
 from ..registries import register_node
 from ..render import CameraSpec, RenderSpec, select_value_array
@@ -82,6 +95,8 @@ __all__ = [
     "MESH_STYLES",
     "VOLUME_BLENDINGS",
     "SURFACE_METHODS",
+    "SURFACE_POINT_LIMIT",
+    "surface_point_count",
     "OPACITY_TRANSFER_FUNCTIONS",
     "plot_relevant_rows",
     "fieldline_coloring",
@@ -185,6 +200,13 @@ SURFACE_METHODS: tuple[str, ...] = (
     "reconstruct_surface",
 )
 
+#: The most finite points ``add_surface`` reconstructs through. VTK's
+#: Delaunay triangulation slows roughly with the square of the point
+#: count on traced lines (tens of seconds at 100k points, on the
+#: main thread); a stack beyond this is refused at evaluation with a
+#: pointer to Downsample instead of freezing the window.
+SURFACE_POINT_LIMIT: int = 25_000
+
 #: Declared argument names per dispatched call, in signature order.
 #: Blank entries are dropped at spec-build time (engine defaults stand).
 _CALL_ARGS: dict[str, tuple[str, ...]] = {
@@ -229,6 +251,7 @@ _PLOT_ROW_ORDER: tuple[str, ...] = (
     "show_scalar_bar",
     "show_edges",
     "line_width",
+    "render_lines_as_tubes",
     "point_size",
     "render_points_as_spheres",
 )
@@ -246,6 +269,7 @@ _RENDER_KWARGS: tuple[str, ...] = (
     "show_scalar_bar",
     "show_edges",
     "line_width",
+    "render_lines_as_tubes",
     "point_size",
     "render_points_as_spheres",
     "blending",
@@ -258,8 +282,12 @@ _SURFACE_LOOK_CALLS: frozenset[str] = frozenset(
     {"add_2d_slice", "add_surface", "add_surface_mesh"}
 )
 
-#: Calls that render as connected lines (``line_width``'s "line look"
-#: relevance group, sans the surface-look/``show_edges`` combination).
+#: Calls that render as connected lines (the "line look" relevance
+#: group -- ``line_width`` and ``render_lines_as_tubes`` -- sans the
+#: surface-look/``show_edges`` combination).  pyvisual's own spline
+#: and 1-D presets turn tubes *on*; the declared BOOL (default False)
+#: forwards whenever the group is relevant, so tubes are an explicit
+#: opt-in here, exactly like ``render_points_as_spheres``.
 _LINE_LOOK_CALLS: frozenset[str] = frozenset(
     {"add_1d_slice", "add_splines", "add_fieldlines"}
 )
@@ -494,6 +522,7 @@ def plot_relevant_rows(
     rgba: bool = False,
     colors_wired: bool = False,
     colors_alpha: bool = False,
+    opacity_fn: bool = False,
 ) -> tuple[str, ...]:
     """The Plot declared rows relevant to one dispatched ``call``
     (SCHEMA § Plot relevance) -- the single pure function driving both
@@ -537,7 +566,8 @@ def plot_relevant_rows(
         (``fieldlines``, ``polarity``, ``random``).
     show_edges : bool, optional
         The ``show_edges`` BOOL's current value -- a surface with edges
-        shown also needs ``line_width`` (the edge line width).
+        shown also needs the line-look rows (``line_width``, the edge
+        line width, and ``render_lines_as_tubes``).
     rgba : bool, optional
         Whether the *effective* ``color_by`` CHOICE reads ``'rgba'`` --
         masks the colormap rows, ``color``,
@@ -551,6 +581,11 @@ def plot_relevant_rows(
         Whether the wired ``colors`` payload carries a genuine alpha
         channel -- while ``rgba``, this additionally hides
         ``opacity`` (the colors already carry it).
+    opacity_fn : bool, optional
+        Whether the ``opacity`` row holds a function (custom or named)
+        -- while ``solid``, ``dataid`` and ``clim`` become relevant
+        (the value array and window the function is evaluated over) and
+        ``random`` is hidden (the explicit colors win).
 
     Returns
     -------
@@ -593,8 +628,10 @@ def plot_relevant_rows(
             relevant.add("method")
     if call == "add_fieldlines" and has_values and not solid and not rgba:
         relevant.add("polarity")
+    solid_fn = solid and opacity_fn and not rgba
     if call == "add_fieldlines" and (solid or not has_values) and not rgba:
-        relevant.add("random")
+        if not solid_fn:
+            relevant.add("random")
     fieldline_colored = call == "add_fieldlines" and coloring == "polarity"
     if has_values or colors_wired:
         relevant.add("color_by")
@@ -608,6 +645,12 @@ def plot_relevant_rows(
         relevant.update(
             {"dataid", "cmap", "reverse", "clim", "log_scale", "show_scalar_bar"}
         )
+    if solid_fn:
+        relevant.update({"dataid", "clim"})
+    if fieldline_colored:
+        # The polarity palette owns the colormap rows, but the bar
+        # itself stays show/hide-able.
+        relevant.add("show_scalar_bar")
     if call == "add_mesh_dataset" and not solid and not rgba:
         relevant.add("dataid")
     if call == "add_mesh_dataset":
@@ -629,10 +672,36 @@ def plot_relevant_rows(
     if surface_look and show_edges:
         line_look = True
     if line_look:
-        relevant.add("line_width")
+        relevant.update({"line_width", "render_lines_as_tubes"})
     if point_look:
         relevant.update({"point_size", "render_points_as_spheres"})
     return tuple(name for name in _PLOT_ROW_ORDER if name in relevant)
+
+
+def surface_point_count(dataset: StackDataset) -> int:
+    """How many of ``dataset``'s points have all three coordinates
+    finite -- the count ``add_surface`` reconstructs through, since
+    `PvaPlotMixin.add_surface` drops the NaN-padded rest."""
+    finite = (
+        np.isfinite(dataset.r.value)
+        & np.isfinite(dataset.t.value)
+        & np.isfinite(dataset.p.value)
+    )
+    return int(finite.sum())
+
+
+def solid_opacity_function(params: ParameterSet, *, solid: bool) -> bool:
+    """Whether a solid color is shaded by an opacity function: ``solid``
+    and the ``opacity`` row holds a string (a custom ``@name`` or a
+    named pyvista transfer function)."""
+    if not solid:
+        return False
+    opacity = params["opacity"]
+    return (
+        opacity.enabled
+        and not opacity.is_blank
+        and isinstance(opacity.forwarded_value(), str)
+    )
 
 
 def fieldline_coloring(params: ParameterSet, *, has_values: bool) -> str | None:
@@ -647,11 +716,15 @@ def fieldline_coloring(params: ParameterSet, *, has_values: bool) -> str | None:
     (``color_by`` is solid or the payload has no values) and the
     ``random`` BOOL is on; ``None`` otherwise (including, unconditionally,
     while ``color_by`` reads ``'rgba'`` -- explicit colors
-    win, no fieldlines coloring preset applies).
+    win, no fieldlines coloring preset applies) and while a solid color
+    is shaded by an opacity function (the explicit colors win there
+    too).
     """
     if params["color_by"].value == "rgba":
         return None
     solid = has_values and params["color_by"].value == "solid"
+    if solid_opacity_function(params, solid=solid):
+        return None
     if has_values and not solid and bool(params["polarity"].effective):
         return "polarity"
     if (solid or not has_values) and bool(params["random"].effective):
@@ -686,6 +759,15 @@ def _dataid_default(
     if isinstance(dataset, StackDataset) and dataset.time is not None:
         return "time [d]"
     return None
+
+
+def _forwards(param: Parameter) -> bool:
+    """Whether a Plot row reaches pyvista: non-blank and either enabled
+    or port-shadowed while its drive port is connected -- a wired row
+    is disabled for editing yet must still forward, exactly as
+    :meth:`ParameterSet.forwarded` admits it (SCHEMA § parameter
+    ports)."""
+    return (param.enabled or param.is_wired) and not param.is_blank
 
 
 def _colored_array(
@@ -844,7 +926,8 @@ class PlotNode(Node):
     dispatch args: a solid ``color`` (COLOR), ``opacity`` (NUMCHOICE —
     a number or a pyvista opacity-transfer-function name), ``clim``,
     ``log_scale``, ``show_scalar_bar``, ``show_edges``, ``line_width``,
-    ``point_size``, ``render_points_as_spheres`` — there is no
+    ``render_lines_as_tubes``, ``point_size``, ``render_points_as_spheres``
+    — there is no
     passthrough layer here (Tracer is the only remaining passthrough
     user).  :func:`plot_relevant_rows` is the single pure function
     deciding, for the dispatched call, which of these rows have a
@@ -866,6 +949,16 @@ class PlotNode(Node):
     group when it is ``'polarity'``.  A payload with no value array to begin with
     (``has_values`` False) hides ``color_by`` itself and always shows
     ``color`` (today's behavior, unaffected by this CHOICE).
+
+    While ``color_by = 'solid'`` and ``opacity`` holds a function (a
+    custom ``@name`` or a pyvista transfer-function name), the solid
+    color is shaded per point or cell: the node builds RGBA rows with
+    constant RGB from ``color`` (the plotter theme's mesh color while
+    blank) and alpha from the function at the colored value array
+    (``dataid``) normalized over ``clim`` (the array's finite range
+    while blank; NaN values are transparent), and ships them through
+    the rgba route.  ``dataid`` and ``clim`` are relevant then and
+    ``random`` is hidden; ``add_surface`` is refused.
 
     ``color_by = 'rgba'`` instead takes its colors from the
     optional ``colors`` port -- an ``(N, 3|4)`` array (float 0-1 or
@@ -944,6 +1037,13 @@ class PlotNode(Node):
             ),
         )
 
+    def visible_ports(self) -> tuple[str, ...] | None:
+        """``colors`` is relevant exactly while ``color_by`` reads
+        ``'rgba'``."""
+        if self.params["color_by"].value == "rgba":
+            return ("colors",)
+        return None
+
     def declare_params(self) -> ParameterSet:
         settings = get_settings()
         names = colormap_names()
@@ -1006,6 +1106,7 @@ class PlotNode(Node):
                     maximum=1.0,
                     step=0.05,
                     choices=list(OPACITY_TRANSFER_FUNCTIONS),
+                    editor="opacity_function",
                 ),
                 Parameter(
                     "blending",
@@ -1021,6 +1122,7 @@ class PlotNode(Node):
                 Parameter(
                     "line_width", ParamKind.FLOAT, minimum=0.0
                 ),  # blank
+                Parameter("render_lines_as_tubes", ParamKind.BOOL, False),
                 Parameter(
                     "point_size", ParamKind.FLOAT, minimum=0.0
                 ),  # blank
@@ -1126,6 +1228,7 @@ class PlotNode(Node):
             return None
         colors_wired = self._colors_wired
         rgba = (has_values or colors_wired) and self.params["color_by"].value == "rgba"
+        solid = has_values and self.params["color_by"].value == "solid"
         return plot_relevant_rows(
             call,
             n_free=n_free,
@@ -1133,12 +1236,13 @@ class PlotNode(Node):
             form=form,
             style=style,
             has_values=has_values,
-            solid=has_values and self.params["color_by"].value == "solid",
+            solid=solid,
             coloring=fieldline_coloring(self.params, has_values=has_values),
             show_edges=bool(self.params["show_edges"].value),
             rgba=rgba,
             colors_wired=colors_wired,
             colors_alpha=colors_alpha,
+            opacity_fn=solid_opacity_function(self.params, solid=solid),
         )
 
     # -- interface refresh -------------------------------------------------
@@ -1161,6 +1265,9 @@ class PlotNode(Node):
         never overwritten.  Also records the :class:`_PayloadHint`
         :meth:`visible_params` reads (SCHEMA § Plot relevance).
         """
+        self.params["opacity"].narrow_choices(
+            [*OPACITY_TRANSFER_FUNCTIONS, *(f"@{name}" for name in library().names())]
+        )
         dataset = inputs.get("in")
         colors_alpha = _colors_hint(inputs.get("colors"))
         if isinstance(dataset, MeshDataset):
@@ -1245,6 +1352,17 @@ class PlotNode(Node):
             has_values = dataset.variant != "mesh"
         else:
             call = self._dispatch_stack(dataset)
+            if call == "add_surface":
+                count = surface_point_count(dataset)
+                if count > SURFACE_POINT_LIMIT:
+                    self._fail(
+                        "surface reconstruction is limited to "
+                        f"{SURFACE_POINT_LIMIT:,} finite points; this stack "
+                        f"has {count:,} -- thin it with an upstream "
+                        "Downsample node (stride mode), or trace fewer or "
+                        "shorter lines, before choosing the 'surface' "
+                        "Stack Form"
+                    )
             n_free = None
             form = _STACK_FORM_BY_CALL.get(call)
             # A values-less stack with a time scale is still
@@ -1274,6 +1392,11 @@ class PlotNode(Node):
             not is_volume and has_values and self.params["color_by"].value == "solid"
         )
         coloring = fieldline_coloring(self.params, has_values=has_values)
+        solid_fn = (
+            not rgba
+            and not is_volume
+            and solid_opacity_function(self.params, solid=solid)
+        )
         relevant = set(
             plot_relevant_rows(
                 call,
@@ -1288,6 +1411,7 @@ class PlotNode(Node):
                 rgba=rgba,
                 colors_wired=colors_payload is not None,
                 colors_alpha=colors_alpha,
+                opacity_fn=solid_fn,
             )
         )
         if call == "add_fieldlines" and coloring == "polarity":
@@ -1307,14 +1431,38 @@ class PlotNode(Node):
         if call == "add_surface_mesh":
             args = {**args, "faces": dataset.faces}
         passthrough = self._render_kwargs(relevant)
-        if rgba and isinstance(passthrough.get("opacity"), str):
+        if solid_fn:
+            colors_arr, colors_on = self._solid_opacity_rows(
+                passthrough["opacity"],
+                dataset,
+                call,
+            )
+            args = {k: v for k, v in args.items() if k != "dataid"}
+            passthrough = {
+                k: v
+                for k, v in passthrough.items()
+                if k not in ("opacity", "color", "clim")
+            }
+        elif rgba and isinstance(passthrough.get("opacity"), str):
             self._fail(
                 "rgba coloring requires a numeric opacity; got the "
                 f"transfer-function name {passthrough['opacity']!r}"
             )
+        if is_custom(passthrough.get("opacity")):
+            passthrough = {
+                **passthrough,
+                "opacity": self._sample_opacity(
+                    passthrough["opacity"],
+                    dataset,
+                    call,
+                    has_values=has_values,
+                    polarity=coloring == "polarity",
+                ),
+            }
         clim_param = self.params["clim"]
         if (
-            "clim" in relevant
+            not solid_fn
+            and "clim" in relevant
             and clim_param.enabled
             and clim_param.is_blank
             and clim_param.symmetric
@@ -1340,6 +1488,59 @@ class PlotNode(Node):
             colors=colors_arr,
             colors_on=colors_on,
         )
+
+    def _sample_opacity(
+        self,
+        value: str,
+        dataset: MeshDataset | GridDataset | StackDataset | VolumeDataset,
+        call: str,
+        *,
+        has_values: bool,
+        polarity: bool,
+    ) -> np.ndarray:
+        """The float array a custom ``@name`` opacity samples to.
+
+        Raises
+        ------
+        EvaluationError
+            If the payload has no value array (pyvista would silently
+            ignore an opacity array without scalars to map it over) or
+            the name is in neither the library nor the session's
+            embedded functions.
+        """
+        if not has_values:
+            self._fail("custom opacity needs a value array to map over")
+        fn = resolve(custom_name(value))
+        if fn is None:
+            self._fail(
+                f"unknown opacity function {value!r}: not in the library or "
+                "this session"
+            )
+        axis = int(self.params["axis"].value or 0)
+        sizes = self._opacity_sizes(dataset, call, axis)
+        return fn.sample(sample_count(sizes, polarity=polarity))
+
+    def _opacity_sizes(
+        self,
+        dataset: MeshDataset | GridDataset | StackDataset | VolumeDataset,
+        call: str,
+        axis: int,
+    ) -> list[int]:
+        """The point and cell counts pyvista would read an opacity
+        array of that exact length as per-element opacity for."""
+        if isinstance(dataset, VolumeDataset):
+            shape = next(iter(dataset.values.values())).shape
+            return [
+                int(np.prod(shape)),
+                int(np.prod([n - 1 for n in shape])),
+            ]
+        try:
+            counts = render_counts(
+                call, dataset, axis=axis, slice_type=self.params["slice_type"].value
+            )
+        except (IndexError, ValueError):
+            counts = None
+        return list(counts) if counts is not None else []
 
     def _resolve_colors(
         self,
@@ -1374,6 +1575,29 @@ class PlotNode(Node):
             rows, colors_alpha = colors_rows(colors_payload)
         except EvaluationError as exc:
             self._fail(str(exc), cause=exc)
+        rows, colors_on = self._place_rows(rows, call, dataset, label="colors")
+        return rows, colors_on, colors_alpha
+
+    def _place_rows(
+        self,
+        rows: np.ndarray,
+        call: str,
+        dataset: MeshDataset | GridDataset | StackDataset,
+        *,
+        label: str,
+    ) -> tuple[np.ndarray, str]:
+        """Match per-element ``rows`` (``label`` names them in
+        messages) to the rendered geometry: ``(rows, on)`` with ``on``
+        ``'points'`` or ``'cells'`` by row count, point rows reordered
+        for the axis-moving calls.
+
+        Raises
+        ------
+        EvaluationError
+            If the axis is invalid for ``call``, ``call`` has no render
+            counts, or the row count matches neither the point nor the
+            cell count.
+        """
         axis_value = int(self.params["axis"].value or 0)
         try:
             counts = render_counts(
@@ -1394,7 +1618,7 @@ class PlotNode(Node):
             colors_on = "cells"
         else:
             message = (
-                f"colors has {n} rows; the rendered {call!r} has "
+                f"{label} has {n} rows; the rendered {call!r} has "
                 f"{p_count} points and {k_count} cells"
             )
             if (
@@ -1413,7 +1637,100 @@ class PlotNode(Node):
                 dataset.shape if isinstance(dataset, GridDataset) else dataset.r.shape
             )
             rows = reorder_point_rows(rows, shape, axis_value)
-        return rows, colors_on, colors_alpha
+        return rows, colors_on
+
+    def _solid_opacity_rows(
+        self,
+        value: str,
+        dataset: MeshDataset | GridDataset | StackDataset,
+        call: str,
+    ) -> tuple[np.ndarray, str]:
+        """The RGBA rows of a solid color shaded by the opacity function
+        ``value``: constant RGB from the ``color`` row (the plotter
+        theme's mesh color while blank) and, per element, alpha from the
+        function at the colored value array (its magnitude for a vector
+        mesh array) normalized over ``clim`` (the array's finite range
+        while ``clim`` is blank); NaN values get alpha 0 and a
+        degenerate window maps to 0.5.
+
+        Raises
+        ------
+        EvaluationError
+            For ``add_surface``, a payload without a value array, an
+            unknown function name, or a value array matching neither the
+            rendered point nor cell count.
+        """
+        if call == "add_surface":
+            self._fail(
+                f"rgba coloring is not supported for {call!r} -- use the "
+                "'mesh' Stack Form (native faces) or Functions > To Mesh first"
+            )
+        dataid = self.params["dataid"].effective or _dataid_default(dataset)
+        array = _colored_array(dataset, dataid)
+        if array is None:
+            self._fail(
+                "an opacity function on a solid color needs a value array; "
+                "this payload has none"
+            )
+        values = np.asarray(array, dtype=np.float64)
+        if isinstance(dataset, MeshDataset) and values.ndim > 1:
+            values = np.linalg.norm(values.reshape(values.shape[0], -1), axis=1)
+        flat = values.ravel()
+        finite = flat[np.isfinite(flat)]
+        clim_param = self.params["clim"]
+        window: tuple[float, float] | None = None
+        if _forwards(clim_param):
+            lo, hi = clim_param.forwarded_value()
+            window = (float(lo), float(hi))
+        elif finite.size:
+            if clim_param.enabled and clim_param.symmetric:
+                m = max(abs(float(finite.min())), abs(float(finite.max())))
+                window = (-m, m)
+            else:
+                window = (float(finite.min()), float(finite.max()))
+        samples = self._opacity_samples(value)
+        alpha = np.zeros(flat.shape)
+        if window is not None:
+            lo, hi = window
+            if hi == lo:
+                norm = np.full(flat.shape, 0.5)
+            else:
+                norm = np.clip((flat - lo) / (hi - lo), 0.0, 1.0)
+            alpha = np.interp(norm, np.linspace(0.0, 1.0, samples.size), samples)
+        alpha = np.where(np.isfinite(flat), alpha, 0.0)
+        rgb = self._solid_rgb()
+        rows = np.column_stack([np.tile(rgb, (flat.size, 1)), alpha])
+        return self._place_rows(rows, call, dataset, label="opacity values")
+
+    def _opacity_samples(self, value: str) -> np.ndarray:
+        """256 float samples (0-1) of the opacity function ``value``: a
+        custom ``@name`` from the library or session, or a named pyvista
+        transfer function."""
+        if is_custom(value):
+            fn = resolve(custom_name(value))
+            if fn is None:
+                self._fail(
+                    f"unknown opacity function {value!r}: not in the library "
+                    "or this session"
+                )
+            return np.asarray(fn.sample(256), dtype=np.float64)
+        import pyvista
+
+        try:
+            samples = pyvista.opacity_transfer_function(value, 256)
+        except (KeyError, ValueError) as exc:
+            self._fail(f"unknown opacity function {value!r}", cause=exc)
+        return np.asarray(samples, dtype=np.float64) / 255.0
+
+    def _solid_rgb(self) -> tuple[float, float, float]:
+        """The solid ``color`` row as float RGB; the plotter theme's mesh
+        color while the row is blank."""
+        import pyvista
+
+        color = self.params["color"]
+        if color.enabled and not color.is_blank:
+            return tuple(pyvista.Color(color.forwarded_value()).float_rgb)
+        return tuple(pyvista.Color(plotter_value("color")).float_rgb)
 
     # -- dispatch ----------------------------------------------------------
 
@@ -1469,7 +1786,7 @@ class PlotNode(Node):
             if name not in relevant:
                 continue
             param = self.params[name]
-            if param.enabled and not param.is_blank:
+            if _forwards(param):
                 args[name] = param.forwarded_value()
         if "dataid" not in args and "dataid" in relevant:
             default = _dataid_default(dataset)
@@ -1478,16 +1795,15 @@ class PlotNode(Node):
         return args
 
     def _render_kwargs(self, relevant: set[str]) -> dict[str, Any]:
-        """The ``add_mesh`` keyword layer: every enabled, non-blank
-        :data:`_RENDER_KWARGS` row that is ``relevant`` (SCHEMA § Plot
-        relevance) -- ``cmap`` rides separately (:meth:`evaluate`
-        composes it from ``cmap``/``reverse`` only when relevant)."""
+        """The ``add_mesh`` keyword layer: every forwarding
+        (:func:`_forwards`) :data:`_RENDER_KWARGS` row that is
+        ``relevant`` (SCHEMA § Plot relevance) -- ``cmap`` rides
+        separately (:meth:`evaluate` composes it from ``cmap``/
+        ``reverse`` only when relevant)."""
         return {
             name: self.params[name].forwarded_value()
             for name in _RENDER_KWARGS
-            if name in relevant
-            and self.params[name].enabled
-            and not self.params[name].is_blank
+            if name in relevant and _forwards(self.params[name])
         }
 
 
@@ -1521,6 +1837,7 @@ class ExporterNode(LeafNode):
                 "x",
                 (Kind("primitive"), Kind("dataset")),
                 optional=True,
+                quiet=False,
                 doc="The value or dataset to write out",
             ),
         )
@@ -1765,13 +2082,14 @@ class CameraNode(Node):
     a mesh wire is demoted by the default ``coerce_inputs`` seam before
     this node ever sees it); a multi-point dataset payload takes its
     first finite point (:func:`~_pva.base.geometry.point_from_payload`,
-    the Shapes convention).  Every other positional property (``up``,
-    ``focal``) is a plain VECTOR parameter -- there is no ``focal``/
-    ``up`` port any more (only one required parameter).
+    the Shapes convention).  The other positional property
+    (``focal``) is a plain VECTOR parameter -- there is no ``focal``
+    port (only one required parameter).
 
-    ``focus_mode`` picks which
-    of three sources supplies the focal point, mirroring the Camera
-    pane's Focus dropdown: ``"explicit"`` (the ``focal`` parameter, as
+    ``focus_mode`` (shown as **View**, with the Camera pane's labels
+    Field of View / Line of Sight / Explicit Focus over the stored
+    values) picks which of three sources supplies the focal point,
+    mirroring the Camera pane's View dropdown: ``"explicit"`` (the ``focal`` parameter, as
     before), ``"los"`` (``los_view``, a line-of-sight angular extent
     placed on the Thomson sphere), or ``"fov"`` (``fov_rmin``, a
     minimum impact radius converted to a symmetric LOS view via
@@ -1788,8 +2106,8 @@ class CameraNode(Node):
     A **freshly added** Camera node (the Nodes-menu/palette/canvas
     add path only -- never a template drop, session load, duplicate,
     or group copy) is seeded from the Camera pane: the live camera of
-    the pane's selected Plotter (as if Get were pressed), plus the
-    pane's Focus mode, falling back to the pane's own field values
+    the pane's selected Plotter (what the pane's fields show), plus the
+    pane's View mode, falling back to the pane's own field values
     when there is no live plotter
     (``GraphEditingController.camera_seed``, ``controllers/editing.py``).
 
@@ -1846,11 +2164,9 @@ class CameraNode(Node):
 
     def declare_params(self) -> ParameterSet:
         rtp_kw: dict[str, Any] = dict(_POSITION_VECTOR)
-        up_kw: dict[str, Any] = {**_POSITION_VECTOR, "pickable": False}
         return ParameterSet(
             (
                 Parameter("position", ParamKind.VECTOR, None, **rtp_kw),
-                Parameter("up", ParamKind.VECTOR, None, **up_kw),
                 Parameter(
                     "p_angle",
                     ParamKind.FLOAT,
@@ -1862,8 +2178,9 @@ class CameraNode(Node):
                     "focus_mode",
                     ParamKind.CHOICE,
                     self._DEFAULT_FOCUS_MODE,
-                    choices=list(FOCUS_MODES),
-                    label="Focus",
+                    choices=list(VIEW_MODE_ORDER),
+                    choice_labels=dict(FOCUS_MODE_LABELS),
+                    label="View",
                 ),
                 Parameter("focal", ParamKind.VECTOR, None, **rtp_kw),
                 Parameter(
@@ -1908,10 +2225,10 @@ class CameraNode(Node):
 
     def evaluate(self, inputs: dict[str, object]) -> CameraSpec:
         """Merge the ``pos`` port payload over the ``position`` parameter
-        (plus the manual ``up``/``focal`` parameters) into a `CameraSpec`.
+        (plus the manual ``focal`` parameter) into a `CameraSpec`.
 
         A connected ``pos`` port wins over (and disables) ``position``;
-        unconnected, ``position`` (and ``up``/``focal``) falls back to
+        unconnected, ``position`` (and ``focal``) falls back to
         its own VECTOR parameter, blank meaning None (leave the
         plotter's current value).
 
@@ -1967,7 +2284,6 @@ class CameraNode(Node):
             node_id=self.id,
             position=position,
             focal=focal,
-            up=self._param_triple("up"),
             active=self.active,
             focus_mode=focus_mode,
             los_view=los_view,

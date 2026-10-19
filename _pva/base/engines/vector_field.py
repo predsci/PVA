@@ -11,19 +11,34 @@ reports the same rank and elementwise-close axis domains (its own
 live setting; see :class:`~_pva.base.nodes.generators.VectorFieldNode`'s
 own ``tolerance`` param), then merges their value arrays into one
 :class:`~_pva.base.dataset.GridDataset` on every materialization call
--- scales come from the ``r`` member, values from every member, always
-under the canonical :data:`~_pva.base.dataset.VECTOR_COMPONENTS` keys:
-port order alone defines which member becomes which component, with no
-name-suffix heuristics.
+-- values from every member, always under the canonical
+:data:`~_pva.base.dataset.VECTOR_COMPONENTS` keys: port order alone
+defines which member becomes which component, with no name-suffix
+heuristics.
+
+Scales: each merged axis scale is the **actual main mesh** of that axis
+wherever one of the members carries it.  A staggered triplet (MAS
+``br``/``bt``/``bp`` -- ``HMM``/``MHM``/``MMH``) has, for every axis,
+exactly one member on the main mesh; psi_io's per-member remesh leaves
+that member's main axis untouched while averaging the other two
+members' half meshes onto an approximation of it.  :meth:`build` reads
+every member's staggering (:func:`~_pva.base.engines.reader.
+main_mesh_axes`) and records, per axis, the first member in port
+order that is main there; the merge adopts that member's scale for
+the axis (reading it even when the caller's ``members`` subset did
+not select it -- a component read must land on the same grid as the
+full vector).  An axis no member is main on (a half-everywhere
+quantity, a raw-mode member, an unknown staggering) falls back to the
+first materialized member's remeshed (averaged) scale.  Values are
+always the remeshed arrays.
 
 Same currency/subtype as a single-file reader (``generator(reader)``,
 ``subtype = "reader"``): a Vector Field handle is a drop-in alternative
 wherever a Read node's ``reader`` port already accepts one -- windows
 forward to every member, ``remesh`` is always forced True (per-member
 mesh staggering is meaningless once the three members are merged onto
-one grid), and a shared :class:`~_pva.base.timeaxis.TimeAxis` (when any
-member is a directory set) selects which sequence each fileset member
-reads.
+one grid), and the sequence the fileset members' readers selected
+(all members must agree) is the one each fileset member reads.
 
 Memory note: the merge references each member's own materialized
 arrays directly (no copies), so the working set at any one merge is
@@ -53,7 +68,7 @@ from typing import Any, ClassVar, NamedTuple
 import numpy as np
 from astropy import units as u
 
-from ..align import scales_close
+from ..align import scale_mismatch_detail, scales_close
 from ..dataset import VECTOR_COMPONENTS, GridDataset
 from ..errors import EngineError, ValidationError
 from ..primitives import Array
@@ -63,7 +78,7 @@ from ..summary import ComponentSummary, PayloadSummary
 from ..timeaxis import TimeAxis
 from .abc import Engine
 from .fileset import FileSetEngine
-from .reader import AxisDomain, ReaderEngine
+from .reader import AxisDomain, ReaderEngine, main_mesh_axes
 from .table import TableEngine
 
 __all__ = ["Member", "VectorFieldEngine"]
@@ -133,10 +148,25 @@ def _member_domains(handle: Engine, component: str | None) -> tuple[AxisDomain, 
     return handle.axis_domains(remesh=True)
 
 
+def _member_main_axes(handle: Engine, component: str | None) -> tuple[bool, ...] | None:
+    """One member's per-axis main-mesh flags (:func:`~_pva.base.engines.
+    reader.main_mesh_axes`), resolved through a fileset's probe for its
+    own ``component``; ``None`` when unknown."""
+    try:
+        probe = handle.probe(component) if isinstance(handle, FileSetEngine) else handle
+    except EngineError:
+        return None
+    return main_mesh_axes(probe)
+
+
 #: VectorFieldEngine's own default relative tolerance -- deliberately
 #: looser than ``align.DEFAULT_RTOL``
 #: (1e-5): a real MAS triplet's independently-remeshed member grids
-#: legitimately differ by ~1e-3 elementwise (module docstring).
+#: legitimately differ by ~1e-3 elementwise (module docstring).  Both
+#: the build-time endpoint check and the merge-time elementwise check
+#: floor the tolerance at this fraction of one grid spacing, so an
+#: axis that starts a round-off away from an exact zero is not a
+#: mismatch.
 _DEFAULT_RTOL: float = 1e-2
 
 #: The fileset-member time-axis agreement check's own, fixed, tight
@@ -179,6 +209,7 @@ class VectorFieldEngine(Engine):
         "_members",
         "_rtol",
         "_member_names",
+        "_scale_sources",
         "_time_axis",
         "_mode",
     )
@@ -199,6 +230,10 @@ class VectorFieldEngine(Engine):
         #: Each member's own resolved value name, parallel to
         #: ``_members``/``_SLOTS``.
         self._member_names: tuple[str, str, str] = ("", "", "")
+        #: Per axis (rank entries): the index into ``_members`` of the
+        #: member on the main mesh there, or ``None`` (module
+        #: docstring, "Scales").
+        self._scale_sources: tuple[int | None, ...] = ()
         self._time_axis: TimeAxis | None = None
         self._mode: str = "raw"
 
@@ -212,6 +247,7 @@ class VectorFieldEngine(Engine):
         by_slot: dict[str, Member] = dict(zip(_SLOTS, members))
         member_names: list[str] = []
         domains_list: list[tuple[AxisDomain, ...]] = []
+        main_axes_list: list[tuple[bool, ...] | None] = []
         modes: list[str] = []
         time_axes: list[tuple[str, TimeAxis]] = []
         for slot, member in zip(_SLOTS, members):
@@ -245,6 +281,7 @@ class VectorFieldEngine(Engine):
                 )
             member_names.append(_member_value_name(handle, member.component))
             domains_list.append(_member_domains(handle, member.component))
+            main_axes_list.append(_member_main_axes(handle, member.component))
             modes.append(handle.mode)
             axis = getattr(handle, "time_axis", None)
             if axis is not None:
@@ -263,11 +300,19 @@ class VectorFieldEngine(Engine):
             label = _member_label(member.handle, member.component)
             for ref_d, d in zip(ref_domains, domains):
                 if not _domains_close(ref_d, d, rtol):
+                    if d.size != ref_d.size:
+                        raise EngineError(
+                            f"vector field: port {slot!r} ({label}) axis "
+                            f"{ref_d.name} has {d.size} points; port 'r' "
+                            f"({ref_label}) has {ref_d.size} -- enable matching "
+                            "remesh/resolution"
+                        )
                     raise EngineError(
                         f"vector field: port {slot!r} ({label}) axis "
-                        f"{ref_d.name} has {d.size} points; port 'r' "
-                        f"({ref_label}) has {ref_d.size} -- enable matching "
-                        "remesh/resolution"
+                        f"{ref_d.name} spans [{d.lo:.6g}, {d.hi:.6g}]; port 'r' "
+                        f"({ref_label}) spans [{ref_d.lo:.6g}, {ref_d.hi:.6g}] -- "
+                        "raise the Vector Field's Scale tolerance or match the "
+                        "members' meshes"
                     )
 
         if time_axes:
@@ -298,6 +343,17 @@ class VectorFieldEngine(Engine):
             self._time_axis = None
 
         self._member_names = tuple(member_names)  # type: ignore[assignment]
+        self._scale_sources = tuple(
+            next(
+                (
+                    index
+                    for index, flags in enumerate(main_axes_list)
+                    if flags is not None and axis < len(flags) and flags[axis]
+                ),
+                None,
+            )
+            for axis in range(len(ref_domains))
+        )
         self._mode = "mas" if modes and all(m == "mas" for m in modes) else "raw"
         self._built = True
 
@@ -306,6 +362,7 @@ class VectorFieldEngine(Engine):
         engines are owned by their upstream generator nodes and are
         never disposed here (module docstring); safe to call twice."""
         self._member_names = ("", "", "")
+        self._scale_sources = ()
         self._time_axis = None
         self._mode = "raw"
         self._built = False
@@ -323,6 +380,15 @@ class VectorFieldEngine(Engine):
         if not self._built:
             self.build()
         return VECTOR_COMPONENTS
+
+    @property
+    def scale_sources(self) -> tuple[int | None, ...]:
+        """Per axis, the index of the member whose actual main-mesh
+        scale the merge adopts, or ``None`` where the averaged fallback
+        applies (module docstring, "Scales")."""
+        if not self._built:
+            self.build()
+        return self._scale_sources
 
     @property
     def rtol(self) -> float:
@@ -364,6 +430,33 @@ class VectorFieldEngine(Engine):
         return axis.sequences if axis is not None else None
 
     @property
+    def sequence(self) -> int | None:
+        """The on-disk sequence every fileset member has selected, or
+        ``None`` when no member is a directory set.
+
+        Raises
+        ------
+        EngineError
+            If the fileset members selected different sequences.
+        """
+        if not self._built:
+            self.build()
+        picked = [
+            (slot, member.handle.sequence)
+            for slot, member in zip(_SLOTS, self._members)
+            if isinstance(member.handle, FileSetEngine)
+        ]
+        if not picked:
+            return None
+        if len({seq for _, seq in picked}) > 1:
+            shown = ", ".join(f"{slot} #{seq}" for slot, seq in picked)
+            raise EngineError(
+                f"vector field: sequences differ across ports ({shown}) — "
+                "set every directory-set reader to the same step"
+            )
+        return picked[0][1]
+
+    @property
     def n_sequences(self) -> int:
         """The number of shared sequences (0 when untimed)."""
         axis = self.time_axis
@@ -372,14 +465,26 @@ class VectorFieldEngine(Engine):
     def axis_domains(
         self, target: str | None = None, *, remesh: bool = True
     ) -> tuple[AxisDomain, ...]:
-        """The ``r`` member's own remeshed axis domains (``remesh`` is
-        accepted for interface symmetry with :class:`~_pva.base.
-        engines.reader.ReaderEngine` but ignored -- Vector Field always
-        remeshes every member, module docstring)."""
+        """The merged grid's remeshed axis domains: per axis, the
+        main-mesh member's own domain (module docstring, "Scales"),
+        else the ``r`` member's remeshed one.  ``remesh`` is accepted
+        for interface symmetry with :class:`~_pva.base.engines.reader.
+        ReaderEngine` but ignored -- Vector Field always remeshes every
+        member."""
         if not self._built:
             self.build()
         first = self._members[0]
-        return _member_domains(first.handle, first.component)
+        domains = list(_member_domains(first.handle, first.component))
+        cache: dict[int, tuple[AxisDomain, ...]] = {0: tuple(domains)}
+        for axis, source in enumerate(self._scale_sources):
+            if source is None or source == 0 or axis >= len(domains):
+                continue
+            if source not in cache:
+                member = self._members[source]
+                cache[source] = _member_domains(member.handle, member.component)
+            if axis < len(cache[source]):
+                domains[axis] = cache[source][axis]
+        return tuple(domains)
 
     # -- materialization ---------------------------------------------------
 
@@ -398,9 +503,9 @@ class VectorFieldEngine(Engine):
         ----------
         routine_name : {'readall', 'slice', 'vslice', 'interpolate'}
         sequence : int, optional
-            The shared on-disk sequence to read from every fileset
-            member (required whenever :attr:`time_axis` is not
-            ``None``); ignored by plain/static members.
+            The on-disk sequence to read from every fileset member
+            (default: :attr:`sequence`, the step the members' readers
+            selected); ignored by plain/static members.
         members : sequence of str, optional
             Restrict the output to these canonical names (default:
             every name, :attr:`value_names`).
@@ -411,8 +516,8 @@ class VectorFieldEngine(Engine):
         Raises
         ------
         EngineError
-            Unknown routine/member name, a fileset member with no
-            ``sequence`` given, a scale mismatch after merge, or a
+            Unknown routine/member name, fileset members at different
+            sequences, a scale mismatch after merge, or a
             mixed-unit ``scales=False``/``interpolate`` merge.
         """
         if not self._built:
@@ -436,13 +541,21 @@ class VectorFieldEngine(Engine):
         windowed_kwargs["scales"] = True  # always fetched internally, merged below
 
         rtol = self._rtol  # hoisted out of the per-member/per-axis loop below
+        # Every selected member, plus any unselected member whose
+        # actual main-mesh scale an axis adopts (module docstring,
+        # "Scales") -- read for its scales only.
+        needed = set(selected)
+        for source in self._scale_sources:
+            if source is not None:
+                needed.add(VECTOR_COMPONENTS[source])
         merged_values: dict[str, u.Quantity] = {}
+        results: dict[str, GridDataset] = {}
         ref_scales: tuple[u.Quantity, u.Quantity, u.Quantity] | None = None
         ref_label = ""
         for slot, canonical, member, local_name in zip(
             _SLOTS, VECTOR_COMPONENTS, self._members, self._member_names
         ):
-            if canonical not in selected:
+            if canonical not in needed:
                 continue
             label = _member_label(member.handle, member.component)
             result = self._materialize_member(
@@ -458,18 +571,34 @@ class VectorFieldEngine(Engine):
                 ref_label = label
             else:
                 for axis_name, ra, rb in zip(("r", "t", "p"), ref_scales, result.scales):
+                    # `scales_close` floors the tolerance at one grid
+                    # spacing, matching `_isclose` above.
                     if not scales_close(ra, rb, rtol=rtol):
+                        if ra.size != rb.size:
+                            raise EngineError(
+                                f"vector field: port {slot!r} ({label}) axis "
+                                f"{axis_name} has {rb.size} points after merge; "
+                                f"port 'r' ({ref_label}) has {ra.size} -- enable "
+                                "matching remesh/resolution"
+                            )
                         raise EngineError(
                             f"vector field: port {slot!r} ({label}) axis "
-                            f"{axis_name} scale does not match port 'r' "
-                            f"({ref_label}) after merge -- raise the Vector "
-                            "Field's Scale tolerance or match the members' "
-                            "meshes"
+                            f"{axis_name} scale is outside tolerance against "
+                            f"port 'r' ({ref_label}) after merge: "
+                            f"{scale_mismatch_detail(ra, rb, rtol)} -- raise the "
+                            "Vector Field's Scale tolerance or match the "
+                            "members' meshes"
                         )
-            merged_values[canonical] = result.values[local_name]
+            results[canonical] = result
+            if canonical in selected:
+                merged_values[canonical] = result.values[local_name]
 
         assert ref_scales is not None  # `selected` is non-empty by construction
-        grid = GridDataset(ref_scales[0], ref_scales[1], ref_scales[2], merged_values)
+        scales = list(ref_scales)
+        for axis, source in enumerate(self._scale_sources):
+            if source is not None and axis < len(scales):
+                scales[axis] = results[VECTOR_COMPONENTS[source]].scales[axis]
+        grid = GridDataset(scales[0], scales[1], scales[2], merged_values)
         if want_scales:
             return grid
         unit0 = next(iter(grid.values.values())).unit
@@ -496,13 +625,9 @@ class VectorFieldEngine(Engine):
         forwarding on its own engine kind (only a fileset consumes
         ``sequence``)."""
         handle = member.handle
-        label = _member_label(handle, member.component)
         if isinstance(handle, FileSetEngine):
             if sequence is None:
-                raise EngineError(
-                    f"vector field: time step required (port {slot!r} "
-                    f"({label!r}) is a directory set)"
-                )
+                sequence = self.sequence
             quantity = handle.resolve_quantity(member.component)
             return handle.call(routine_name, quantity=quantity, sequence=sequence, **kwargs)
         return handle.call(routine_name, **kwargs)
@@ -578,8 +703,13 @@ class VectorFieldEngine(Engine):
         )
 
 
-def _isclose(a: float, b: float, rtol: float) -> bool:
-    return abs(a - b) <= rtol * max(abs(a), abs(b), 1e-300)
+def _isclose(a: float, b: float, rtol: float, cell: float) -> bool:
+    """Relative closeness with the tolerance floored at ``rtol * cell``
+    (one grid spacing), so an endpoint that is exactly zero on one
+    member and a round-off away from zero on the other (a remeshed
+    half-mesh axis) compares against the mesh spacing rather than
+    against zero -- while a half-cell shift still fails."""
+    return abs(a - b) <= rtol * max(abs(a), abs(b), cell, 1e-300)
 
 
 def _domains_close(ref: AxisDomain, other: AxisDomain, rtol: float) -> bool:
@@ -598,4 +728,5 @@ def _domains_close(ref: AxisDomain, other: AxisDomain, rtol: float) -> bool:
             hi = float(u.Quantity(hi, other.unit).to_value(ref.unit))
         except u.UnitConversionError:
             return False
-    return _isclose(ref.lo, lo, rtol) and _isclose(ref.hi, hi, rtol)
+    cell = max(abs(ref.hi - ref.lo), abs(hi - lo)) / max(ref.size - 1, 1)
+    return _isclose(ref.lo, lo, rtol, cell) and _isclose(ref.hi, hi, rtol, cell)

@@ -20,7 +20,7 @@ import pytest
 from PySide6.QtWidgets import QGraphicsScene
 
 from _pva.base import Graph
-from _pva.base.nodes.abc import Kind, PrimitiveNode
+from _pva.base.nodes.abc import FunctionNode, Kind, Port, PrimitiveNode
 from _pva.models.graph import GraphModel
 from _pva.views.canvas.scene import GraphScene, GraphView
 from _pva.views.canvas_tab import CanvasTab
@@ -80,7 +80,24 @@ class _RecordingEditing:
     def __init__(self) -> None:
         self.moved: list[tuple[int, float, float]] = []
         self.sides: list[tuple[int, str, str]] = []
+        self.node_sides: list[tuple[tuple[int, ...], str | None, str | None]] = []
+        self.port_sides: list[tuple[int, str, str]] = []
+        self.placed: list[tuple[int, str, str, str]] = []
         self.history = _FakeHistory()
+
+    def set_node_port_sides(
+        self, node_ids, input_side, output_side, *, keep_overrides=False
+    ) -> bool:
+        self.node_sides.append((tuple(node_ids), input_side, output_side))
+        return True
+
+    def set_port_side(self, node_id: int, name: str, side: str) -> bool:
+        self.port_sides.append((node_id, name, side))
+        return True
+
+    def place_port(self, node_id: int, role: str, name: str, side: str) -> bool:
+        self.placed.append((node_id, role, name, side))
+        return True
 
     def move_group(self, group_id: int, dx: float, dy: float) -> bool:
         self.moved.append((group_id, dx, dy))
@@ -91,6 +108,22 @@ class _RecordingEditing:
     ) -> bool:
         self.sides.append((group_id, input_side, output_side))
         return True
+
+
+class _TwoInputs(FunctionNode):
+    """Two input ports and an output."""
+
+    def declare_ports(self):
+        return (
+            Port("x", (Kind("primitive"),)),
+            Port("y", (Kind("primitive"),)),
+        )
+
+    def output_kind(self) -> Kind:
+        return Kind("primitive", "number")
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return None
 
 
 def _group_tab(
@@ -347,6 +380,36 @@ class TestZoomControls:
         bar.zoom_spin.setValue(150)
         assert view.transform().m11() == 1.5
 
+    def test_buttons_are_icon_only_with_tooltips(self, offscreen_qapp, restore_style):
+        from PySide6.QtCore import Qt
+
+        bar, _view = _tab(GraphModel(Graph()))
+        for button in (
+            bar.reset_button,
+            bar.fit_button,
+            bar.fit_selection_button,
+            bar.run_button,
+            bar.reload_button,
+            bar.settings_button,
+        ):
+            assert (
+                button.toolButtonStyle() == Qt.ToolButtonStyle.ToolButtonIconOnly
+            )
+            assert not button.icon().isNull()
+            assert button.toolTip()
+
+    def test_reload_and_settings_buttons_emit(self, offscreen_qapp, restore_style):
+        bar, _view = _tab(GraphModel(Graph()))
+        seen: list[str] = []
+        bar.reloadRequested.connect(lambda: seen.append("reload"))
+        bar.settingsRequested.connect(lambda: seen.append("settings"))
+        assert not bar.reload_button.isEnabled()
+        bar.set_reload_enabled(True)
+        assert bar.reload_button.isEnabled()
+        bar.reload_button.click()
+        bar.settings_button.click()
+        assert seen == ["reload", "settings"]
+
     def test_reset_button_resets_the_view(self, offscreen_qapp, restore_style):
         gmodel = GraphModel(Graph())
         bar, view = _tab(gmodel)
@@ -455,7 +518,7 @@ class TestZoomControls:
         gmodel = GraphModel(Graph())
         bar, _view = _tab(gmodel)
         assert bar.run_button.text() == "Run"
-        assert bar.auto_switch.text() == "Auto"
+        assert bar.auto_switch.text() == ""
 
     def test_run_button_emits_graph_action(self, offscreen_qapp, restore_style):
         gmodel = GraphModel(Graph())
@@ -511,16 +574,25 @@ class TestActionsDropdown:
         evaluate_action.trigger()
         assert seen == ["evaluate"]
 
+    _WHOLE_CANVAS_ACTIONS = (
+        "Optimize Layout",
+        "Run Graph",
+        "Select Stale",
+        "Select Cached",
+        "Select Evaluating",
+        "Select Errors",
+    )
+
     def test_starts_fully_disabled_except_optimize_layout(
         self, offscreen_qapp, restore_style
     ):
-        # "Optimize Layout" and "Run Graph" apply to the whole canvas
-        # too, so they alone start enabled.
+        # "Optimize Layout", "Run Graph" and the select-by-state block
+        # apply to the whole canvas too, so they alone start enabled.
         gmodel = GraphModel(Graph())
         tab, _view = _tab(gmodel)
         menu = tab.actions_button.menu()
         assert all(
-            action.isEnabled() == (action.text() in ("Optimize Layout", "Run Graph"))
+            action.isEnabled() == (action.text() in self._WHOLE_CANVAS_ACTIONS)
             for action in menu.actions()
             if not action.isSeparator()
         )
@@ -606,11 +678,49 @@ class TestRowPacking:
         assert row is not None
         assert row.itemAt(row.count() - 1).spacerItem() is not None
 
-    def test_button_row_ends_in_a_stretch(self, offscreen_qapp, restore_style):
+    def test_button_row_stretch_precedes_the_right_end_buttons(
+        self, offscreen_qapp, restore_style
+    ):
         gmodel = GraphModel(Graph())
         tab, _view = _tab(gmodel)
         row = tab.buttons_row
-        assert row.itemAt(row.count() - 1).spacerItem() is not None
+        assert row.itemAt(row.count() - 3).spacerItem() is not None
+        assert row.itemAt(row.count() - 2).widget() is tab.reload_button
+        assert row.itemAt(row.count() - 1).widget() is tab.settings_button
+
+    def test_button_row_order(self, offscreen_qapp, restore_style):
+        tab, _view = _tab(GraphModel(Graph()))
+        row = tab.buttons_row
+        order = [row.itemAt(i).widget() for i in range(5)]
+        assert order == [
+            tab.actions_button,
+            tab.reset_button,
+            tab.fit_button,
+            tab.fit_selection_button,
+            tab.run_button,
+        ]
+
+    def test_toolbar_buttons_are_flat(self, offscreen_qapp, restore_style):
+        from PySide6.QtCore import Qt
+
+        from _pva.views.style import METRICS
+
+        tab, _view = _tab(GraphModel(Graph()))
+        icon_buttons = (
+            tab.reset_button,
+            tab.fit_button,
+            tab.fit_selection_button,
+            tab.run_button,
+            tab.reload_button,
+            tab.settings_button,
+        )
+        for button in (tab.actions_button, *icon_buttons):
+            assert button.autoRaise()
+            assert button.focusPolicy() == Qt.FocusPolicy.NoFocus
+        size = int(METRICS["icon_size"])
+        for button in icon_buttons:
+            assert button.iconSize().width() == size
+            assert button.iconSize().height() == size
 
     @pytest.mark.parametrize(
         ("key", "attr"), [("zoom", "zoom_spin"), ("links", "links_combo")]
@@ -636,7 +746,15 @@ class TestRowCards:
 
         gmodel = GraphModel(Graph())
         tab, _view = _tab(gmodel)
-        assert tuple(tab.cards) == ("position", "ports", "zoom", "links")
+        assert tuple(tab.cards) == (
+            "position",
+            "ports",
+            "port",
+            "zoom",
+            "links",
+            "grid",
+            "auto",
+        )
         stack = tab.cards["position"].parentWidget().layout()
         assert stack.itemAt(0).layout() is tab.buttons_row
         stacked = [stack.itemAt(i).widget() for i in range(1, stack.count())]
@@ -652,6 +770,8 @@ class TestRowCards:
             ("ports", "Ports"),
             ("zoom", "Zoom"),
             ("links", "Links"),
+            ("grid", "Grid"),
+            ("auto", "Auto Evaluate"),
         ],
     )
     def test_card_title(self, offscreen_qapp, restore_style, key, title):
@@ -920,3 +1040,179 @@ class TestGroupSelection:
 
         tab.input_combo.setCurrentIndex(tab.input_combo.findData("left"))
         assert editing.sides[-1] == (gid, "left", "bottom")
+
+
+class TestAutoEvaluateRow:
+    def test_switch_is_not_in_the_button_row(self, offscreen_qapp, restore_style):
+        tab, _view = _tab(GraphModel(Graph()))
+        row = tab.buttons_row
+        order = [row.itemAt(i).widget() for i in range(row.count())]
+        assert tab.auto_switch not in order
+        assert order.index(tab.run_button) < order.index(tab.reload_button)
+
+    def test_switch_is_the_last_card_in_the_stack(self, offscreen_qapp, restore_style):
+        from PySide6.QtWidgets import QLabel, QScrollArea
+
+        from _pva.views.cards import ParamCard
+
+        tab, _view = _tab(GraphModel(Graph()))
+        card = tab.cards["auto"]
+        assert isinstance(card, ParamCard)
+        label = card.body.itemAt(0).widget()
+        assert isinstance(label, QLabel)
+        assert label.text() == "Auto Evaluate"
+        assert card.line.itemAt(0).widget() is tab.auto_switch
+        assert tuple(tab.cards)[-1] == "auto"
+        scroll = tab.findChild(QScrollArea)
+        assert scroll.widget().isAncestorOf(card)
+        layout = tab.layout()
+        assert layout.count() == 1 and layout.itemAt(0).widget() is scroll
+
+    def test_switch_has_no_text_and_keeps_its_tooltip(
+        self, offscreen_qapp, restore_style
+    ):
+        tab, _view = _tab(GraphModel(Graph()))
+        assert tab.auto_switch.text() == ""
+        assert "Auto Execution" in tab.auto_switch.toolTip()
+
+
+class TestPortCard:
+    @staticmethod
+    def _rig(editing=None):
+        gmodel = GraphModel(Graph())
+        nid = gmodel.add_node(_TwoInputs())
+        gmodel.select(nid)
+        tab, _view, scene = _group_tab(gmodel, editing)
+        return gmodel, nid, tab, scene
+
+    def test_hidden_until_a_port_is_selected(self, offscreen_qapp, restore_style):
+        _gmodel, _nid, tab, _scene = self._rig()
+        assert tab.cards["port"].isHidden()
+
+    def test_appears_and_shows_the_effective_side(self, offscreen_qapp, restore_style):
+        gmodel, nid, tab, scene = self._rig()
+        gmodel.node_model(nid).set_port_side("y", "top")
+        scene.portSelectionChanged.emit((nid, "input", "y"))
+        assert not tab.cards["port"].isHidden()
+        assert tab.port_combo.currentData() == "top"
+        assert "input y" in tab.port_label.text()
+        scene.portSelectionChanged.emit((nid, "input", "x"))
+        assert tab.port_combo.currentData() == "left"
+        scene.portSelectionChanged.emit((nid, "output", "out"))
+        assert tab.port_combo.currentData() == "right"
+        assert tab.port_label.text().endswith("output")
+        scene.portSelectionChanged.emit(None)
+        assert tab.cards["port"].isHidden()
+
+    def test_hidden_when_the_node_is_not_the_selection(
+        self, offscreen_qapp, restore_style
+    ):
+        gmodel, nid, tab, scene = self._rig()
+        other = gmodel.add_node(_TwoInputs())
+        gmodel.select(other)
+        scene.portSelectionChanged.emit((nid, "input", "x"))
+        assert tab.cards["port"].isHidden()
+
+    def test_input_choice_calls_the_editing_stub(self, offscreen_qapp, restore_style):
+        editing = _RecordingEditing()
+        _gmodel, nid, tab, scene = self._rig(editing)
+        scene.portSelectionChanged.emit((nid, "input", "y"))
+        tab.port_combo.setCurrentIndex(tab.port_combo.findData("bottom"))
+        assert editing.placed == [(nid, "input", "y", "bottom")]
+        assert editing.port_sides == []
+        assert editing.node_sides == []
+
+    def test_output_choice_edits_the_output_side(self, offscreen_qapp, restore_style):
+        editing = _RecordingEditing()
+        _gmodel, nid, tab, scene = self._rig(editing)
+        scene.portSelectionChanged.emit((nid, "output", "out"))
+        tab.port_combo.setCurrentIndex(tab.port_combo.findData("top"))
+        assert editing.placed == [(nid, "output", "out", "top")]
+        assert editing.node_sides == []
+        assert editing.port_sides == []
+
+    def test_ports_dropdowns_call_set_node_port_sides(
+        self, offscreen_qapp, restore_style
+    ):
+        editing = _RecordingEditing()
+        _gmodel, nid, tab, _scene = self._rig(editing)
+        tab.input_combo.setCurrentIndex(tab.input_combo.findData("top"))
+        tab.output_combo.setCurrentIndex(tab.output_combo.findData("bottom"))
+        assert editing.node_sides == [((nid,), "top", None), ((nid,), None, "bottom")]
+
+    def test_card_follows_a_side_change_made_elsewhere(
+        self, offscreen_qapp, restore_style
+    ):
+        gmodel, nid, tab, scene = self._rig()
+        scene.portSelectionChanged.emit((nid, "input", "x"))
+        gmodel.node_model(nid).set_port_side("x", "right")
+        assert tab.port_combo.currentData() == "right"
+
+
+class TestGridCard:
+    @staticmethod
+    def _saved_text() -> str | None:
+        from _pva.views.style import stylesheet_path
+
+        path = stylesheet_path()
+        return path.read_text() if path.exists() else None
+
+    def test_switches_start_from_the_style_tokens(self, offscreen_qapp, restore_style):
+        from _pva.views.style import APP
+
+        APP["show_grid"] = True
+        APP["snap_nodes"] = True
+        APP["snap_links"] = False
+        tab, _view = _tab(GraphModel(Graph()))
+        assert tab.grid_switch.isChecked()
+        assert tab.snap_nodes_switch.isChecked()
+        assert not tab.snap_links_switch.isChecked()
+        assert tab.snap_nodes_switch.isEnabled()
+
+    def test_show_grid_persists_and_gates_the_snap_switches(
+        self, offscreen_qapp, restore_style
+    ):
+        from _pva.views.style import APP
+
+        APP["show_grid"] = True
+        tab, _view = _tab(GraphModel(Graph()))
+        tab.grid_switch.setChecked(False)
+        assert APP["show_grid"] is False
+        assert "show_grid = false" in self._saved_text()
+        assert not tab.snap_nodes_switch.isEnabled()
+        assert not tab.snap_links_switch.isEnabled()
+        tab.grid_switch.setChecked(True)
+        assert APP["show_grid"] is True
+        assert tab.snap_nodes_switch.isEnabled()
+        assert tab.snap_links_switch.isEnabled()
+
+    def test_snap_nodes_toggle_sets_the_token(self, offscreen_qapp, restore_style):
+        from _pva.views.style import APP
+
+        APP["snap_nodes"] = False
+        tab, _view = _tab(GraphModel(Graph()))
+        tab.snap_nodes_switch.setChecked(True)
+        assert APP["snap_nodes"] is True
+        assert "snap_nodes = true" in self._saved_text()
+
+    def test_toggle_repaints_the_view(self, offscreen_qapp, restore_style):
+        tab, view = _tab(GraphModel(Graph()))
+        calls: list[int] = []
+        viewport = view.viewport()
+        original = viewport.update
+        viewport.update = lambda *a: (calls.append(1), original(*a))[1]
+        tab.snap_links_switch.setChecked(not tab.snap_links_switch.isChecked())
+        assert calls
+
+    def test_refresh_style_resyncs_without_writing(self, offscreen_qapp, restore_style):
+        from _pva.views.style import APP
+
+        tab, _view = _tab(GraphModel(Graph()))
+        before = self._saved_text()
+        APP["show_grid"] = False
+        APP["snap_links"] = True
+        tab.refresh_style()
+        assert not tab.grid_switch.isChecked()
+        assert tab.snap_links_switch.isChecked()
+        assert not tab.snap_nodes_switch.isEnabled()
+        assert self._saved_text() == before

@@ -13,7 +13,14 @@ node families too.
 from __future__ import annotations
 
 import pytest
-from PySide6.QtWidgets import QFileDialog, QLineEdit, QListWidget, QPushButton, QToolButton
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QPushButton,
+    QToolButton,
+)
 from superqt import QSearchableListWidget
 
 from _pva.base.nodes.abc import FunctionNode, Kind
@@ -280,6 +287,23 @@ class TestQuantitiesEditor:
     :class:`~_pva.views.quantities_editor._QuantityCard` per checked
     quantity."""
 
+    @pytest.fixture(autouse=True)
+    def _release_focus(self, qapp):
+        """Leave no text widget holding keyboard focus: the Edit menu's
+        Undo/Redo is a no-op while one does, which would break whichever
+        test runs next."""
+        yield
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from PySide6.QtWidgets import QApplication
+
+        focus = QApplication.focusWidget()
+        if focus is not None:
+            focus.clearFocus()
+            focus.window().hide()
+            focus.window().deleteLater()
+        qapp.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
     @staticmethod
     def _fields() -> tuple[Parameter, ...]:
         return (
@@ -396,6 +420,77 @@ class TestQuantitiesEditor:
         assert combo.checked == ("zz",)
         assert len(container.findChildren(_QuantityCard)) == 1
 
+    @staticmethod
+    def _derived_row(param, derived):
+        from dataclasses import replace
+
+        return replace(
+            ParameterSetModel(ParameterSet((param,))).row(param.name), derived=derived
+        )
+
+    def test_card_fields_show_derived_placeholders(self, qapp) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        from _pva.views.quantities_editor import _QuantityCard
+
+        node, model, row = _row(self._param(value=[{"name": "br"}]))
+        row = self._derived_row(
+            node.params["quantities"],
+            ({"name": "br", "quantity": "br", "unit": "MAS_b"},),
+        )
+        container, _updater = make_editor(row, model, on_error=lambda *_a: None)
+        card = container.findChild(_QuantityCard)
+        field_combo = card.findChild(QComboBox)
+        assert field_combo.currentIndex() == -1
+        assert field_combo.placeholderText() == "br"
+        assert card.findChild(QLineEdit).placeholderText() == "MAS_b"
+
+    def test_typed_card_value_hides_placeholder(self, qapp) -> None:
+        from _pva.views.quantities_editor import _QuantityCard
+
+        node, model, row = _row(self._param(value=[{"name": "br", "unit": "G"}]))
+        row = self._derived_row(
+            node.params["quantities"], ({"name": "br", "unit": "MAS_b"},)
+        )
+        container, _updater = make_editor(row, model, on_error=lambda *_a: None)
+        card = container.findChild(_QuantityCard)
+        assert card.findChild(QLineEdit).placeholderText() == ""
+
+    def test_updater_rebuilds_cards_when_derived_arrives(self, qapp) -> None:
+        from _pva.views.quantities_editor import _QuantityCard
+
+        node, model, row = _row(self._param(value=[{"name": "br"}]))
+        container, updater = make_editor(row, model, on_error=lambda *_a: None)
+        card = container.findChild(_QuantityCard)
+        assert card.findChild(QLineEdit).placeholderText() == ""
+        updater(
+            self._derived_row(
+                node.params["quantities"], ({"name": "br", "unit": "MAS_b"},)
+            )
+        )
+        card = container.findChild(_QuantityCard)
+        assert card.findChild(QLineEdit).placeholderText() == "MAS_b"
+
+    def test_blank_item_still_resets_the_choice_field(self, qapp) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        from _pva.views.quantities_editor import _QuantityCard
+
+        node, model, row = _row(
+            self._param(value=[{"name": "br", "quantity": "bt"}])
+        )
+        row = self._derived_row(
+            node.params["quantities"], ({"name": "br", "quantity": "br"},)
+        )
+        container, _updater = make_editor(row, model, on_error=lambda *_a: None)
+        card = container.findChild(_QuantityCard)
+        field_combo = card.findChild(QComboBox)
+        field_combo.setCurrentIndex(field_combo.findData(""))
+        assert node.params["quantities"].value == (
+            {"name": "br", "quantity": "", "unit": ""},
+        )
+        assert field_combo.currentIndex() == -1
+
     def test_popup_filter_hides_non_matching_rows(self, qapp) -> None:
         from _pva.views.checkable_combo import CheckableComboBox
 
@@ -411,3 +506,139 @@ class TestQuantitiesEditor:
             for i in range(combo._popup.list_widget.count())
         }
         assert hidden == {"br": False, "bt": True, "bp": True}
+
+    # -- long-lived cards (in-place refresh) --------------------------------
+
+    def _wired(self, value=()):
+        """An editor whose updater is driven by the model's own
+        ``parameterChanged`` -- the parameter pane's wiring, where every
+        commit round-trips straight back into ``update``."""
+        node, model, row = _row(self._param(value=list(value)))
+        container, updater = make_editor(row, model, on_error=lambda *_a: None)
+        model.subscribe()
+        model.parameterChanged.connect(lambda n: updater(model.row(n)))
+        return node, model, container
+
+    def test_checking_a_name_keeps_the_popup_open_in_the_pane(self, qapp) -> None:
+        """The user's report: picking a quantity closed the list.  The
+        commit's own refresh must leave the popup (and its items) alone."""
+        from PySide6.QtCore import Qt
+
+        from _pva.views.checkable_combo import CheckableComboBox
+        from _pva.views.panes import ParameterPane
+
+        node = _Stub(self._param())
+        model = ParameterSetModel(node.params, node.visible_params, node.port_groups)
+        model.subscribe()
+        pane = ParameterPane()
+        pane.show()
+        pane.show_node(node.id, node.title, model)
+        qapp.processEvents()
+        combo = pane._content.findChild(CheckableComboBox)
+        combo.showPopup()
+        qapp.processEvents()
+        popup_list = combo._popup.list_widget
+        first = popup_list.item(0)
+        first.setCheckState(Qt.CheckState.Checked)
+        qapp.processEvents()
+        assert combo._popup.isVisible()
+        assert popup_list.item(0) is first  # rows rewritten in place, not cleared
+        assert first.checkState() == Qt.CheckState.Checked
+        assert node.params["quantities"].value[0]["name"] == "br"
+        combo._popup.hide()
+        pane.hide()
+        qapp.processEvents()
+
+    def test_str_field_commit_keeps_the_same_widgets(self, qapp) -> None:
+        from _pva.views.quantities_editor import _QuantityCard
+
+        node, _model, container = self._wired([{"name": "br"}])
+        card = container.findChild(_QuantityCard)
+        edit = card.findChild(QLineEdit)
+        edit.setText("G")
+        edit.editingFinished.emit()
+        assert node.params["quantities"].value == (
+            {"name": "br", "quantity": "", "unit": "G"},
+        )
+        assert container.findChildren(_QuantityCard) == [card]
+        assert card.findChild(QLineEdit) is edit
+        assert edit.text() == "G"
+
+    def test_choice_field_commit_keeps_the_same_widgets(self, qapp) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        from _pva.views.quantities_editor import _QuantityCard
+
+        node, _model, container = self._wired([{"name": "br"}])
+        card = container.findChild(_QuantityCard)
+        field_combo = card.findChild(QComboBox)
+        field_combo.setCurrentIndex(field_combo.findData("bt"))
+        assert node.params["quantities"].value[0]["quantity"] == "bt"
+        assert container.findChildren(_QuantityCard) == [card]
+        assert card.findChild(QComboBox) is field_combo
+        assert field_combo.currentData() == "bt"
+
+    def test_unchecking_keeps_the_other_card(self, qapp) -> None:
+        from PySide6.QtCore import Qt
+
+        from _pva.views.checkable_combo import CheckableComboBox
+        from _pva.views.quantities_editor import _QuantityCard
+
+        node, _model, container = self._wired([{"name": "br"}, {"name": "bt"}])
+        cards = container.findChildren(_QuantityCard)
+        by_title = {c.findChild(QLabel).text(): c for c in cards}
+        combo = container.findChild(CheckableComboBox)
+        popup_list = combo._popup.list_widget
+        item = next(
+            popup_list.item(i)
+            for i in range(popup_list.count())
+            if popup_list.item(i).data(Qt.ItemDataRole.UserRole) == "br"
+        )
+        item.setCheckState(Qt.CheckState.Unchecked)
+        qapp.processEvents()
+        live = [c for c in container.findChildren(_QuantityCard) if not c.isHidden()]
+        assert live == [by_title["bt"]]
+        assert node.params["quantities"].value == (
+            {"name": "bt", "quantity": "", "unit": ""},
+        )
+
+    def test_derived_arrives_without_replacing_the_card(self, qapp) -> None:
+        from PySide6.QtWidgets import QComboBox
+
+        from _pva.views.quantities_editor import _QuantityCard
+
+        node, model, row = _row(self._param(value=[{"name": "br"}]))
+        container, updater = make_editor(row, model, on_error=lambda *_a: None)
+        card = container.findChild(_QuantityCard)
+        edit = card.findChild(QLineEdit)
+        field_combo = card.findChild(QComboBox)
+        updater(
+            self._derived_row(
+                node.params["quantities"],
+                ({"name": "br", "quantity": "br", "unit": "MAS_b"},),
+            )
+        )
+        assert container.findChildren(_QuantityCard) == [card]
+        assert card.findChild(QLineEdit) is edit
+        assert edit.placeholderText() == "MAS_b"
+        assert field_combo.currentIndex() == -1
+        assert field_combo.placeholderText() == "br"
+
+    def test_refresh_never_clobbers_text_being_typed(self, qapp) -> None:
+        from dataclasses import replace
+
+        from _pva.views.quantities_editor import _QuantityCard
+
+        node, model, row = _row(self._param(value=[{"name": "br"}]))
+        container, updater = make_editor(row, model, on_error=lambda *_a: None)
+        container.show()
+        qapp.processEvents()
+        edit = container.findChild(_QuantityCard).findChild(QLineEdit)
+        edit.setFocus()
+        qapp.processEvents()
+        edit.insert("G")  # a user keystroke: sets the modified flag
+        assert edit.isModified()
+        updater(replace(model.row("quantities"), value=({"name": "br", "unit": ""},)))
+        assert edit.text() == "G"
+        container.hide()
+        qapp.processEvents()

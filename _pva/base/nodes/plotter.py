@@ -14,8 +14,10 @@ viewport *settings* (``dirties_on_edit = False``, matching Plot's
 render-only contract) applied straight to the live viewport by the
 app assembly layer.  ``mark_dirty`` is overridden to a no-op so the node's
 badge stays CLEAN forever, but the Graph's dirty walk still fires
-``on_dirtied`` for it (a param edit or a ``scene`` connect still needs to
-reach the app layer so the viewport redraws / a pass runs).
+``on_dirtied`` for it so a param edit reaches the app layer and the
+viewport redraws.  A ``scene`` connect dirties only the Plotter, which
+routes to no pass; the viewport controller's edge hook drives the newly
+wired Plot instead (a pass request, or a re-commit of a cached spec).
 
 Picking and camera-tracking are armed on the event **holder** nodes
 (``base/nodes/holders.py``), not here: the Plotter itself carries no
@@ -63,12 +65,14 @@ from typing import ClassVar
 from ..params import Parameter, ParameterSet, ParamKind
 from ..registries import register_node
 from .abc import EventPort, Kind, LeafNode, Port
+from .holders import MESH_EVENT_KIND, MESH_EVENT_KINDS
 
 __all__ = ["PlotterNode", "XYZPlotterNode", "RTPPlotterNode"]
 
 
 class PlotterNode(LeafNode):
-    """``[scene*: render] -> []``, events: pick_point / pick_mesh / camera.
+    """``[scene*: render] -> []``, events: pick_point (dataset(stack)) /
+    pick_mesh (dataset, the picked Plot's source) / camera (dataset(stack)).
 
     The unregistered shared base of the Plotter family (see the module
     docstring) -- never addable from the Nodes menu itself;
@@ -81,15 +85,18 @@ class PlotterNode(LeafNode):
     resolves each wired producer to an actor in *this* Plotter's own
     :class:`~_pva.views.viewport.PlotViewport`.  Interaction events
     fire from the viewport (a pick, a camera gesture) and land on this
-    node's event ports as a ``(1,)`` or ``(N,)`` stack in (R_sun, rad,
-    rad) -- the Cartesian -> spherical conversion happens at the viewport
-    boundary exactly like every other pick pathway (raw, untransformed,
-    on an :class:`RTPPlotterNode`'s viewport instead).
+    node's event ports -- a point pick or camera gesture as a ``(1,)`` or
+    ``(N,)`` stack in (R_sun, rad, rad), a mesh pick as the picked
+    Plot's own input dataset, unconverted.  The Cartesian -> spherical
+    conversion applies to point picks and camera gestures and happens at
+    the viewport boundary (raw, untransformed, on an
+    :class:`RTPPlotterNode`'s viewport instead); a mesh pick is fired
+    unconverted.
 
     Params are viewport settings, never forwarded to any ``evaluate`` —
     ``dirties_on_edit = False`` (an edit never dirties the graph; it is
-    applied to the live viewport directly): ``background`` overrides
-    the stylesheet default (blank = default), ``show_axes`` /
+    applied to the live viewport directly): ``background`` (COLOR) overrides
+    the theme default (blank = default), ``show_axes`` /
     ``show_sun`` toggle the matching pyvisual helpers.  Pick mode and
     camera-event tracking are armed on the event holders instead (see
     the module docstring).
@@ -149,12 +156,9 @@ class PlotterNode(LeafNode):
             ),
             EventPort(
                 "pick_mesh",
-                Kind("dataset", "stack"),
-                doc=(
-                    "Fires the picked mesh's points as a stack (every "
-                    "crossed mesh with Pick through; `hit` indexes the "
-                    "mesh)"
-                ),
+                MESH_EVENT_KIND,
+                kinds=MESH_EVENT_KINDS,
+                doc="The dataset wired into the picked Plot",
             ),
             EventPort(
                 "camera",
@@ -169,7 +173,7 @@ class PlotterNode(LeafNode):
     def declare_params(self) -> ParameterSet:
         return ParameterSet(
             (
-                Parameter("background", ParamKind.STR, ""),
+                Parameter("background", ParamKind.COLOR, ""),
                 Parameter("show_axes", ParamKind.BOOL, False),
                 Parameter("show_sun", ParamKind.BOOL, False),
                 *self._common_params(),
@@ -210,8 +214,9 @@ class PlotterNode(LeafNode):
     def mark_dirty(self) -> None:
         """No-op: a Plotter's badge stays CLEAN forever (SCHEMA,
         Plotter). ``Graph.mark_dirty`` still fires ``on_dirtied`` for
-        this node regardless, so a ``scene`` connect still reaches the
-        app layer and triggers a pass."""
+        this node regardless, so a param edit still reaches the app
+        layer.  A ``scene`` connect is handled by the viewport
+        controller's edge hook, not by this notification."""
 
     def evaluate(self, inputs: dict[str, object]) -> None:
         """Never actually run (see the class docstring); returns None
@@ -261,7 +266,7 @@ class RTPPlotterNode(PlotterNode):
     def declare_params(self) -> ParameterSet:
         return ParameterSet(
             (
-                Parameter("background", ParamKind.STR, ""),
+                Parameter("background", ParamKind.COLOR, ""),
                 Parameter("show_axes", ParamKind.BOOL, False),
                 *self._common_params(),
             )

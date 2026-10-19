@@ -22,13 +22,9 @@ filenames (via :func:`~_pva.base.patterns.pattern_regex`) -- psi_io's
 own filename parsers are never used here (they assume a fixed,
 known-quantity vocabulary and reject a custom prefix/separator).
 
-:func:`blend` implements Read's ``time_interp`` (nearest | linear)
-temporal interpolation between the two sequences a
-`~_pva.base.timeaxis.TimeAxis.neighbors` lookup brackets a requested
-time with -- one branch per payload family (`GridDataset` / `Array` /
-`StackDataset`), each requiring the two payloads to already agree in
-shape/scale (an ``EngineError`` names the mismatch, never a silent
-best-effort blend).
+A reader stamps the one sequence it selects onto the handle
+(:meth:`FileSetEngine.select`); every consumer reads that sequence off
+the handle (:attr:`FileSetEngine.sequence`).
 """
 
 from __future__ import annotations
@@ -39,13 +35,9 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar
 
-import numpy as np
-
-from ..dataset import GridDataset, StackDataset
 from ..errors import EngineError, ValidationError
 from ..patterns import pattern_regex, pattern_var_regex
-from ..primitives import Array, FileRef
-from ..quantity import to_unit
+from ..primitives import FileRef
 from ..registries import register_engine
 from ..summary import ComponentSummary, PayloadSummary
 from ..timeaxis import TimeAxis, TimeSpec, from_spec, parse_dump_listing
@@ -57,7 +49,6 @@ __all__ = [
     "FileSetEngine",
     "scan_directory",
     "scan_quantities",
-    "blend",
 ]
 
 
@@ -133,103 +124,11 @@ def scan_quantities(directory: str, pattern: str) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def _blend_grid(a: GridDataset, b: GridDataset, w: float) -> GridDataset:
-    for name, sa, sb in zip(("r", "t", "p"), a.scales, b.scales):
-        try:
-            sb_conv = to_unit(sb, sa.unit)
-        except ValidationError as exc:
-            raise EngineError(
-                f"fileset: blend {name} scale mismatch across time steps: {exc}"
-            ) from exc
-        if sa.shape != sb_conv.shape or not np.array_equal(sa.value, sb_conv.value):
-            raise EngineError(
-                f"fileset: blend requires identical {name} scales across the "
-                "two time steps"
-            )
-    if set(a.values) != set(b.values):
-        raise EngineError(
-            "fileset: blend requires matching value arrays across the two "
-            "time steps"
-        )
-    values = {}
-    for key, va in a.values.items():
-        vb = to_unit(b.values[key], va.unit)
-        values[key] = va * (1 - w) + vb * w
-    return GridDataset(a.r, a.t, a.p, values)
-
-
-def _blend_stack(a: StackDataset, b: StackDataset, w: float) -> StackDataset:
-    if a.shape != b.shape:
-        raise EngineError(
-            "fileset: blend requires matching point counts across the two "
-            f"time steps; got {a.shape} and {b.shape}"
-        )
-    if set(a.values) != set(b.values):
-        raise EngineError(
-            "fileset: blend requires matching value arrays across the two "
-            "time steps"
-        )
-    values = {}
-    for key, va in a.values.items():
-        vb = to_unit(b.values[key], va.unit)
-        values[key] = va * (1 - w) + vb * w
-    return a._with_fields(a.r, a.t, a.p, values, time=a.time)
-
-
-def _blend_array(a: Array, b: Array, w: float) -> Array:
-    if a.shape != b.shape:
-        raise EngineError(
-            "fileset: blend requires matching array shapes across the two "
-            "time steps"
-        )
-    vb = to_unit(b.quantity, a.quantity.unit)
-    return Array(a.quantity * (1 - w) + vb * w)
-
-
-def blend(a: object, b: object, w: float, *, mode: str = "linear") -> object:
-    """Blend two same-shaped materializations of neighboring time
-    steps per Read's ``time_interp`` (module docstring).
-
-    Parameters
-    ----------
-    a, b : GridDataset, Array, or StackDataset (including subclasses)
-        The two payloads bracketing the requested time --
-        ``TimeAxis.neighbors``'s ``seq_lo``/``seq_hi`` materializations.
-    w : float
-        The interpolation weight (0 at ``a``, 1 at ``b``).
-    mode : {'nearest', 'linear'}
-        ``'nearest'`` returns ``a`` unchanged for ``w <= 0.5``, else
-        ``b``; ``'linear'`` blends value arrays linearly (a
-        `StackDataset`'s point arrays are taken from ``a`` unchanged
-        via ``_with_fields`` -- only its value arrays interpolate).
-
-    Raises
-    ------
-    EngineError
-        On an unknown ``mode``, mismatched payload types, or (linear)
-        incompatible/mismatched scales, shapes, or value-array names.
-    """
-    if mode == "nearest":
-        return a if w <= 0.5 else b
-    if mode != "linear":
-        raise EngineError(f"fileset: unknown time_interp {mode!r}")
-    if isinstance(a, GridDataset) and isinstance(b, GridDataset):
-        return _blend_grid(a, b, w)
-    if isinstance(a, StackDataset) and isinstance(b, StackDataset):
-        return _blend_stack(a, b, w)
-    if isinstance(a, Array) and isinstance(b, Array):
-        return _blend_array(a, b, w)
-    raise EngineError(
-        f"fileset: cannot blend {type(a).__name__} and {type(b).__name__} "
-        "payloads"
-    )
-
-
 @dataclass(frozen=True)
 class DirectorySpec:
     """A directory-set reader's identity: the scanned directory, the
-    filename pattern, the addressable quantities, the sequence axis
-    origin, and the time-axis spec (SCHEMA, "directory sets").
+    filename pattern, the addressable quantities, and the time-axis
+    spec (SCHEMA, "directory sets").
 
     Parameters
     ----------
@@ -240,9 +139,6 @@ class DirectorySpec:
     quantities : tuple of str
         The addressable quantity names -- one component dot per entry
         on the node card.
-    first_sequence : int
-        The sequence number the time axis anchors to (ignored in table
-        ``sequence_scale`` mode).
     time : TimeSpec
         The sequence -> time axis parameters.
     """
@@ -250,7 +146,6 @@ class DirectorySpec:
     directory: str
     pattern: str
     quantities: tuple[str, ...]
-    first_sequence: int
     time: TimeSpec
 
 
@@ -276,9 +171,15 @@ class QuantityView:
         """The fileset's resolved sequence -> time axis."""
         return self.engine.time_axis
 
-    def reader(self, sequence: int) -> Engine:
+    @property
+    def sequence(self) -> int:
+        """The fileset's selected sequence (:attr:`FileSetEngine.sequence`)."""
+        return self.engine.sequence
+
+    def reader(self, sequence: int | None = None) -> Engine:
         """The built per-file engine for this quantity at ``sequence``
-        (cached; see :meth:`FileSetEngine.reader`) -- a
+        (default: the selected sequence; cached; see
+        :meth:`FileSetEngine.reader`) -- a
         :class:`~_pva.base.engines.reader.ReaderEngine` for the HDF-
         backed forms, or a :class:`~_pva.base.engines.table.
         TableEngine`/:class:`~_pva.base.engines.geometry_file.
@@ -344,6 +245,7 @@ class FileSetEngine(Engine):
         "_paths",
         "_sequences",
         "_time_axis",
+        "_sequence",
         "_cache",
     )
 
@@ -363,6 +265,7 @@ class FileSetEngine(Engine):
         self._paths: dict[str, dict[int, str]] = {}
         self._sequences: tuple[int, ...] = ()
         self._time_axis: TimeAxis | None = None
+        self._sequence: int | None = None
         self._cache: OrderedDict[tuple[str, int], Engine] = OrderedDict()
 
     # -- identity ------------------------------------------------------------
@@ -424,9 +327,7 @@ class FileSetEngine(Engine):
                     f"fileset: cannot read table_path {spec.time.table_path!r}: {exc}"
                 ) from exc
             table = parse_dump_listing(text)
-        self._time_axis = from_spec(
-            spec.time, self._sequences, spec.first_sequence, table=table
-        )
+        self._time_axis = from_spec(spec.time, self._sequences, table=table)
         self._built = True
 
     def dispose(self) -> None:
@@ -438,6 +339,7 @@ class FileSetEngine(Engine):
         self._paths = {}
         self._sequences = ()
         self._time_axis = None
+        self._sequence = None
         self._built = False
 
     # -- structure -------------------------------------------------------
@@ -463,6 +365,29 @@ class FileSetEngine(Engine):
         assert self._time_axis is not None
         return self._time_axis
 
+    def select(self, sequence: int) -> None:
+        """Select the on-disk ``sequence`` every consumer reads.
+
+        Raises
+        ------
+        EngineError
+            If ``sequence`` is not an on-disk sequence of this fileset.
+        """
+        if sequence not in self.sequences:
+            raise EngineError(
+                f"fileset: sequence {sequence} is not on disk "
+                f"({self.sequences[0]}..{self.sequences[-1]})"
+            )
+        self._sequence = sequence
+
+    @property
+    def sequence(self) -> int:
+        """The selected sequence; the first on-disk sequence before any
+        :meth:`select`."""
+        if self._sequence is not None:
+            return self._sequence
+        return self.sequences[0]
+
     def path_for(self, quantity: str, sequence: int) -> str:
         """The on-disk path for ``quantity`` at ``sequence``.
 
@@ -480,15 +405,17 @@ class FileSetEngine(Engine):
                 f"fileset: no file for quantity {quantity!r} sequence {sequence}"
             ) from None
 
-    def reader(self, quantity: str, sequence: int) -> Engine:
+    def reader(self, quantity: str, sequence: int | None = None) -> Engine:
         """The built per-file engine for ``quantity`` at ``sequence``
-        (class docstring: a :class:`~_pva.base.engines.reader.
-        ReaderEngine`, or a :class:`~_pva.base.engines.table.
+        (default: the selected sequence; class docstring: a
+        :class:`~_pva.base.engines.reader.ReaderEngine`, or a :class:`~_pva.base.engines.table.
         TableEngine`/:class:`~_pva.base.engines.geometry_file.
         GeometryEngine`) -- cached (an ``OrderedDict`` LRU of at most
         ``cache_size`` entries; an evicted engine is disposed)."""
         if not self._built:
             self.build()
+        if sequence is None:
+            sequence = self.sequence
         key = (quantity, sequence)
         cached = self._cache.get(key)
         if cached is not None:
@@ -607,12 +534,17 @@ class FileSetEngine(Engine):
 
     # -- materialization ---------------------------------------------------
 
-    def call(self, routine_name: str, *, quantity: str, sequence: int, **kwargs: Any):
+    def call(
+        self,
+        routine_name: str,
+        *,
+        quantity: str,
+        sequence: int | None = None,
+        **kwargs: Any,
+    ):
         """Materialize through ``quantity``'s reader at ``sequence``
-        (the ``Engine.call`` ABC entry; a Read/Tracer node instead
-        calls :meth:`reader`/:meth:`sub` directly wherever it already
-        knows which sequence(s) it needs, e.g. to blend two
-        neighbors -- this is the one-shot convenience)."""
+        (default: the selected sequence; the ``Engine.call`` ABC
+        entry)."""
         return self.reader(quantity, sequence).call(routine_name, **kwargs)
 
     # -- description -------------------------------------------------------
@@ -637,6 +569,9 @@ class FileSetEngine(Engine):
         )
         return PayloadSummary(
             kind="fileset",
-            caption=f"files · {n} steps · {len(quantities)} quantities",
+            caption=(
+                f"files · {self._sequences[0]}–{self._sequences[-1]} "
+                f"({n} steps) · {len(quantities)} quantities"
+            ),
             components=components,
         )

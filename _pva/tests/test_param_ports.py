@@ -205,3 +205,58 @@ class TestDatetimeFromTimeStamp:
         far_future = TimeStamp(index=None, mjd=60676.0)  # 2025-01-01
         with pytest.raises(ValidationError):
             wired_value_for(p, far_future)
+
+
+class TestAnyShapeArrays:
+    def _vector(self):
+        return Parameter(
+            "up", ParamKind.VECTOR, (0.0, 0.0, 0.0), length=3,
+            component_labels=("x", "y", "z"),
+        )
+
+    def test_column_and_row_arrays_drive_a_vector(self):
+        p = self._vector()
+        col = Array(u.Quantity([[1.0], [2.0], [3.0]]))
+        row = Array(u.Quantity([[1.0, 2.0, 3.0]]))
+        assert wired_value_for(p, col) == (1.0, 2.0, 3.0)
+        assert wired_value_for(p, row) == (1.0, 2.0, 3.0)
+
+    def test_two_by_one_array_drives_a_range(self):
+        p = Parameter("window", ParamKind.RANGE, (0.0, 1.0))
+        out = wired_value_for(p, Array(u.Quantity([[1.0], [2.0]])))
+        assert out == (1.0, 2.0)
+
+    def test_two_elements_into_vector_three_names_the_shape(self):
+        with pytest.raises(ValidationError, match="shape \\(3,\\)"):
+            wired_value_for(self._vector(), Array(u.Quantity([1.0, 2.0])))
+
+
+class TestIntvectorFromArray:
+    def _p(self):
+        return Parameter(
+            "idx", ParamKind.INTVECTOR, (0, 0, 0), length=3,
+            component_labels=("i", "j", "k"),
+        )
+
+    def test_int64_array_drives_port(self):
+        import numpy as np
+
+        out = wired_value_for(self._p(), Array(u.Quantity(np.array([1, 2, 3]), dtype=None)))
+        assert out == (1, 2, 3)
+        assert all(type(v) is int for v in out)
+
+    def test_integral_float_array_accepted(self):
+        assert wired_value_for(self._p(), Array(u.Quantity([1.0, 2.0, 3.0]))) == (1, 2, 3)
+
+    def test_non_integral_component_raises(self):
+        for arr in ([2.5, 1.0, 1.0], [1.0, 2.5, 1.0], [1.0, 1.0, 2.5]):
+            with pytest.raises(ValidationError, match="integral"):
+                wired_value_for(self._p(), Array(u.Quantity(arr)))
+
+    def test_dimensioned_array_rejected(self):
+        with pytest.raises(ValidationError, match="dimensionless"):
+            wired_value_for(self._p(), Array(u.Quantity([1.0, 2.0, 3.0], "m")))
+
+    def test_wrong_shape_raises(self):
+        with pytest.raises(ValidationError, match="shape"):
+            wired_value_for(self._p(), Array(u.Quantity([1.0, 2.0])))

@@ -15,6 +15,7 @@ from _pva.base.params import ParamKind
 from _pva.base.primitives import Array, Number
 from _pva.base.nodes.shapes import (
     ArrowNode,
+    CircleNode,
     ConeNode,
     CubeNode,
     CylinderNode,
@@ -31,6 +32,7 @@ from _pva.base.nodes.shapes import (
 #: the five Shapes with a ``direction_frame`` toggle.
 DIRECTION_FRAME_CASES = (
     (PlaneNode, "direction", "direction_sph", "center"),
+    (CircleNode, "normal", "normal_sph", "center"),
     (DiscNode, "normal", "normal_sph", "center"),
     (CylinderNode, "direction", "direction_sph", "center"),
     (ConeNode, "direction", "direction_sph", "center"),
@@ -49,6 +51,7 @@ SHAPE_CLASSES = (
     ("Plane", PlaneNode),
     ("Rectangle", RectangleNode),
     ("Line", LineNode),
+    ("Circle", CircleNode),
     ("Disc", DiscNode),
     ("Cylinder", CylinderNode),
     ("Cone", ConeNode),
@@ -56,11 +59,13 @@ SHAPE_CLASSES = (
     ("Thomson Sphere", ThomsonSphereNode),
 )
 
-#: Shapes that output ``dataset(surface)`` -- everything but Line,
-#: whose pyvista polyline has no faces (`LineNode` docstring); Line
-#: gets its own `TestLine` contract instead.
+#: Shapes that output ``dataset(surface)`` -- everything but Line and
+#: Circle, whose pyvista polylines have no faces (`LineNode` docstring);
+#: each gets its own contract class instead.
 SURFACE_SHAPE_CLASSES = tuple(
-    (name, cls) for name, cls in SHAPE_CLASSES if cls is not LineNode
+    (name, cls)
+    for name, cls in SHAPE_CLASSES
+    if cls not in (LineNode, CircleNode)
 )
 
 
@@ -100,6 +105,7 @@ class TestRegistration:
             (PlaneNode, ("center",)),
             (RectangleNode, ("pointa", "pointb", "pointc")),
             (LineNode, ("pointa", "pointb")),
+            (CircleNode, ("center",)),
             (DiscNode, ("center",)),
             (CylinderNode, ("center",)),
             (ConeNode, ("center",)),
@@ -117,13 +123,21 @@ class TestRegistration:
         # entries -- a shape may also carry auto drive ports on its
         # other numeric params now (SCHEMA § parameter ports), which
         # this position-port-specific check must ignore.
-        assert {n for n, p in catalog.items() if p.drives is None} == set(names)
+        direction_names = {
+            cart for c, cart, _sph, _anchor in DIRECTION_FRAME_CASES if c is cls
+        }
+        assert {n for n, p in catalog.items() if p.drives is None} == (
+            set(names) | direction_names
+        )
         for name in names:
             port = catalog[name]
             assert port.optional
             assert port.shadows == (name,)
             assert port.accepted == _POSITION_KINDS
             assert port.doc
+        for name in direction_names:
+            assert catalog[name].optional
+            assert catalog[name].doc
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +181,20 @@ class TestSphere:
 
     def test_n_faces_positive(self):
         assert SphereNode().evaluate({}).n_faces > 0
+
+    def test_resolutions_follow_the_physics_convention(self):
+        # theta_resolution counts polar rings (pole to pole),
+        # phi_resolution counts azimuthal divisions -- the reverse of
+        # pyvista's own naming, which the node swaps at the call.
+        node = SphereNode()
+        node.params.set("theta_resolution", 6)
+        node.params.set("phi_resolution", 40)
+        x, y, z = _xyz(node.evaluate({}))
+        polar = np.round(np.degrees(np.arccos(np.clip(z, -1, 1))), 3)
+        assert len(np.unique(polar)) == 6
+        off_pole = np.hypot(x, y) > 1e-6
+        azimuth = np.round(np.degrees(np.arctan2(y[off_pole], x[off_pole])), 3)
+        assert len(np.unique(azimuth)) == 40
 
     def test_radius_in_km_converts_to_r_sun(self):
         # radius declares unit="R_sun" but used to read
@@ -269,6 +297,7 @@ class TestPickablePositions:
             (PlaneNode, ("center",)),
             (RectangleNode, ("pointa", "pointb", "pointc")),
             (LineNode, ("pointa", "pointb")),
+            (CircleNode, ("center",)),
             (DiscNode, ("center",)),
             (CylinderNode, ("center",)),
             (ConeNode, ("center",)),
@@ -441,6 +470,74 @@ class TestLine:
 
 
 # ---------------------------------------------------------------------------
+# Circle: a closed outline as a plain point stack
+# ---------------------------------------------------------------------------
+
+
+class TestCircle:
+    def test_output_kind_is_dataset_stack(self):
+        assert CircleNode().output_kind() == Kind("dataset", "stack")
+
+    def test_closed_ring_of_resolution_plus_one_points(self):
+        node = CircleNode()
+        node.params.set("resolution", 12)
+        out = node.evaluate({})
+        assert isinstance(out, StackDataset)
+        assert not isinstance(out, SurfaceDataset)
+        assert out.r.size == 13
+        xyz = _xyz(out)
+        np.testing.assert_allclose(xyz[:, 0], xyz[:, -1], atol=1e-9)
+
+    def test_points_on_the_radius_about_an_off_origin_center(self):
+        center_rtp = (2.0, np.pi / 2, np.pi / 2)
+        center_xyz = rtp_to_xyz(np.array(center_rtp))
+        node = CircleNode()
+        node.params.set("center", center_rtp)
+        node.params.set("radius", 0.75)
+        xyz = _xyz(node.evaluate({}))
+        dist = np.linalg.norm(xyz - center_xyz[:, None], axis=0)
+        np.testing.assert_allclose(dist, 0.75, atol=1e-5)
+
+    def test_points_lie_in_the_plane_perpendicular_to_the_normal(self):
+        normal = np.array([1.0, 2.0, 2.0]) / 3.0
+        center_rtp = (2.0, np.pi / 2, np.pi / 2)
+        center_xyz = rtp_to_xyz(np.array(center_rtp))
+        node = CircleNode()
+        node.params.set("center", center_rtp)
+        node.params.set("normal", tuple(normal))
+        xyz = _xyz(node.evaluate({}))
+        np.testing.assert_allclose(normal @ (xyz - center_xyz[:, None]), 0.0, atol=1e-5)
+
+    def test_spherical_normal_is_radial_at_the_center(self):
+        center_rtp = (2.0, np.pi / 2, np.pi / 2)
+        center_xyz = rtp_to_xyz(np.array(center_rtp))
+        radial = center_xyz / np.linalg.norm(center_xyz)
+        node = CircleNode()
+        node.params.set("center", center_rtp)
+        node.params.set("direction_frame", "spherical")
+        node.params.set("normal_sph", (1.0, 0.0, 0.0))
+        xyz = _xyz(node.evaluate({}))
+        np.testing.assert_allclose(radial @ (xyz - center_xyz[:, None]), 0.0, atol=1e-5)
+
+    def test_radius_in_km_converts(self):
+        km_node = CircleNode()
+        km_node.params["radius"].set_unit("km")
+        km_node.params.set("radius", u.R_sun.to(u.km))
+        rsun_node = CircleNode()
+        rsun_node.params.set("radius", 1.0)
+        np.testing.assert_allclose(
+            _xyz(km_node.evaluate({})), _xyz(rsun_node.evaluate({})), atol=1e-6
+        )
+
+    def test_plot_defaults_to_splines(self):
+        out = CircleNode().evaluate({})
+        node = PlotNode()
+        node.refresh_domains({"in": out})
+        assert node.params["form"].effective == "splines"
+        assert node.evaluate({"in": out}).call == "add_splines"
+
+
+# ---------------------------------------------------------------------------
 # Thomson Sphere
 # ---------------------------------------------------------------------------
 
@@ -464,8 +561,9 @@ class TestThomsonSphere:
         node.params.set("phi_resolution", 120)
         out = node.evaluate({})
         observer = rtp_to_xyz(np.array([215.0, 1.5708, 0.0]))
+        # pyvista-convention call: the node's physics theta/phi swap.
         reference = build_thompson_sphere(
-            *observer, theta_resolution=60, phi_resolution=120
+            *observer, theta_resolution=120, phi_resolution=60
         )
         xyz = _xyz(out)
         got_bounds = (
@@ -477,6 +575,21 @@ class TestThomsonSphere:
             xyz[2].max(),
         )
         np.testing.assert_allclose(got_bounds, reference.bounds, atol=1e-1)
+
+    def test_resolutions_follow_the_physics_convention(self):
+        node = ThomsonSphereNode()
+        node.params.set("observer", "215,1.5708,0")
+        node.params.set("theta_resolution", 6)
+        node.params.set("phi_resolution", 40)
+        xyz = _xyz(node.evaluate({}))
+        observer = rtp_to_xyz(np.array([215.0, 1.5708, 0.0]))
+        rel = xyz - (observer / 2)[:, None]
+        rel /= np.linalg.norm(rel, axis=0)
+        polar = np.round(np.degrees(np.arccos(np.clip(rel[2], -1, 1))), 3)
+        assert len(np.unique(polar)) == 6
+        off_pole = np.hypot(rel[0], rel[1]) > 1e-6
+        azimuth = np.round(np.degrees(np.arctan2(rel[1][off_pole], rel[0][off_pole])), 3)
+        assert len(np.unique(azimuth)) == 40
 
     def test_observer_port_shadows_the_parameter(self):
         node = ThomsonSphereNode()
@@ -645,3 +758,85 @@ class TestSphericalDirections:
         node.params.set("direction_sph", None)
         with pytest.raises(EvaluationError, match="direction_sph"):
             node.evaluate({})
+
+
+class TestDirectionPorts:
+    @pytest.mark.parametrize("cls, cart_name, sph_name", _FRAME_CASES)
+    def test_port_in_catalog_shadows_both_twins(self, cls, cart_name, sph_name):
+        node = cls()
+        port = node.port_catalog()[cart_name]
+        assert port.optional
+        assert port.drives is None
+        assert port.shadows == (cart_name, sph_name)
+        assert port.accepted == (Kind("primitive", "array"),)
+        assert port.label == node.params[cart_name].label
+        assert port.doc
+        assert sph_name not in node.port_catalog()
+
+    @pytest.mark.parametrize("cls, cart_name, sph_name, anchor", DIRECTION_FRAME_CASES)
+    def test_wired_array_cartesian_frame_drives_geometry(
+        self, cls, cart_name, sph_name, anchor
+    ):
+        triple = (0.0, 1.0, 1.0)
+        wired = cls().evaluate({cart_name: Array(np.array(triple))})
+        typed = cls()
+        typed.params.set(cart_name, triple)
+        np.testing.assert_allclose(
+            _surface_points(wired), _surface_points(typed.evaluate({})), atol=1e-8
+        )
+        default = cls().evaluate({})
+        assert not np.allclose(_surface_points(wired), _surface_points(default))
+
+    @pytest.mark.parametrize("cls, cart_name, sph_name, anchor", DIRECTION_FRAME_CASES)
+    def test_wired_array_spherical_frame_rotated_at_anchor(
+        self, cls, cart_name, sph_name, anchor
+    ):
+        anchor_rtp = (2.0, np.pi / 3, np.pi / 2)
+        triple = (0.3, 0.8, -0.2)
+        wired = cls()
+        wired.params.set(anchor, anchor_rtp)
+        wired.params.set("direction_frame", "spherical")
+        out_wired = wired.evaluate({cart_name: Array(np.array(triple))})
+        typed = cls()
+        typed.params.set(anchor, anchor_rtp)
+        typed.params.set("direction_frame", "spherical")
+        typed.params.set(sph_name, triple)
+        np.testing.assert_allclose(
+            _surface_points(out_wired), _surface_points(typed.evaluate({})), atol=1e-8
+        )
+
+    @pytest.mark.parametrize("cls, cart_name, sph_name, anchor", DIRECTION_FRAME_CASES)
+    def test_wrong_size_array_fails_clearly(self, cls, cart_name, sph_name, anchor):
+        with pytest.raises(EvaluationError, match=cart_name):
+            cls().evaluate({cart_name: Array(np.array([1.0, 2.0]))})
+
+    @pytest.mark.parametrize("cls, cart_name, sph_name, anchor", DIRECTION_FRAME_CASES)
+    def test_twins_disabled_while_connected_frame_is_not(
+        self, cls, cart_name, sph_name, anchor
+    ):
+        graph = Graph()
+        node = cls()
+        source = _ArraySource(Array(np.array([0.0, 0.0, 1.0])))
+        graph.add_node(node)
+        graph.add_node(source)
+        graph.expose_port(node.id, cart_name)
+        graph.connect(source.id, node.id, cart_name)
+        assert node.params[cart_name].enabled is False
+        assert node.params[sph_name].enabled is False
+        assert node.params["direction_frame"].enabled is True
+        graph.disconnect(node.id, cart_name)
+        assert node.params[cart_name].enabled is True
+        assert node.params[sph_name].enabled is True
+
+
+def _surface_points(ds) -> np.ndarray:
+    """The (3, N) native point rows of a shape result, in Cartesian."""
+    return rtp_to_xyz(
+        np.stack(
+            [
+                np.asarray(ds.r.to_value(u.R_sun)).ravel(),
+                np.asarray(ds.t.to_value(u.rad)).ravel(),
+                np.asarray(ds.p.to_value(u.rad)).ravel(),
+            ]
+        )
+    )

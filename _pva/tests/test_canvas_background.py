@@ -477,6 +477,58 @@ class TestPortSides:
         assert (n_in.x(), n_in.y()) == side_normal("top")
         assert (n_out.x(), n_out.y()) == side_normal("bottom")
 
+    def test_one_input_on_top_keeps_the_others_on_the_left(self, offscreen_qapp):
+        item = _item_for(_ThreeInputs())
+        item.model.set_port_side("b", "top")
+        assert item.in_ports["b"].y() == pytest.approx(0.0)
+        assert item.in_ports["b"].x() == pytest.approx(style.METRICS["node_width"] / 2)
+        assert item.in_ports["a"].x() == pytest.approx(0.0)
+        assert item.in_ports["c"].x() == pytest.approx(0.0)
+        assert item.in_ports["a"].y() < item.in_ports["c"].y()
+
+    def test_input_normal_follows_each_ports_effective_side(self, offscreen_qapp):
+        item = _item_for(_ThreeInputs())
+        item.model.set_port_side("b", "bottom")
+        for name, side in (("a", "left"), ("b", "bottom"), ("c", "left")):
+            n = item.input_normal(name)
+            assert (n.x(), n.y()) == side_normal(side)
+
+    def test_body_height_follows_the_busiest_side(self, offscreen_qapp):
+        item = _item_for(_ThreeInputs())
+        item.model.set_port_sides("left", "right")
+        assert item._busiest_side_count() == 3
+        item.model.set_port_side("a", "top")
+        item.model.set_port_side("b", "right")
+        # left: c; right: b + output; top: a
+        assert item._busiest_side_count() == 2
+        assert item._body_h() == pytest.approx(
+            max(style.METRICS["body_min_h"], 2 * style.METRICS["port_slot"])
+        )
+
+    def test_bulk_set_port_sides_clears_the_override(self, offscreen_qapp):
+        item = _item_for(_ThreeInputs())
+        item.model.set_port_side("b", "top")
+        item.model.set_port_sides("left", "right")
+        assert item.model.port_sides == {}
+        assert item.in_ports["b"].x() == pytest.approx(0.0)
+        n = item.input_normal("b")
+        assert (n.x(), n.y()) == side_normal("left")
+
+    def test_input_anchor_fallback_uses_the_effective_side(self, offscreen_qapp):
+        item = _item_for(_ThreeInputs())
+        item.model.set_port_side("b", "top")
+        anchor = item.input_anchor("missing")  # not drawn: role default side
+        assert anchor.x() == pytest.approx(0.0)
+
+    def test_port_dot_selection_ring_state(self, offscreen_qapp):
+        item = _item_for(_ThreeInputs())
+        dot = item.in_ports["a"]
+        assert dot.selected is False
+        dot.set_selected(True)
+        assert dot.selected is True
+        dot.set_selected(False)
+        assert dot.selected is False
+
     def test_port_side_change_re_places_component_boxes(self, offscreen_qapp):
         """A side change can shrink/grow
         ``_body_h()`` (and so ``_payload_box_rect()``) out from under

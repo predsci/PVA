@@ -40,6 +40,12 @@ from _pva.base.params import Parameter, ParameterSet, ParamKind
 from _pva.base import Array, Number
 from _pva.base import NODE_REGISTRY
 from _pva.base import get_settings
+from _pva.base.opacity_functions import (
+    OpacityFunction,
+    OpacityFunctions,
+    register_overlay,
+    set_library,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -599,6 +605,7 @@ class TestPlotParams:
             "show_scalar_bar",
             "show_edges",
             "line_width",
+            "render_lines_as_tubes",
             "point_size",
             "render_points_as_spheres",
         } <= declared
@@ -645,6 +652,40 @@ class TestPlotParams:
         node.params.set("render_points_as_spheres", True)
         spec = node.evaluate({"in": stack()})
         assert spec.passthrough["render_points_as_spheres"] is True
+
+    def test_lines_not_tubes_by_default(self):
+        # pyvisual's SPLINES_KWARGS defaults render_lines_as_tubes to
+        # True; the declared default (False) forwards to override it
+        # whenever the line-look group is relevant (add_splines here).
+        node = PlotNode()
+        node.params.set("form", "splines")
+        spec = node.evaluate({"in": stack()})
+        assert spec.call == "add_splines"
+        assert spec.passthrough["render_lines_as_tubes"] is False
+
+    def test_lines_as_tubes_opt_in(self):
+        node = PlotNode()
+        node.params.set("form", "splines")
+        node.params.set("render_lines_as_tubes", True)
+        spec = node.evaluate({"in": stack()})
+        assert spec.passthrough["render_lines_as_tubes"] is True
+
+    def test_tubes_row_only_for_line_looks(self):
+        node = PlotNode()
+        node.params.set("form", "points")
+        node.params.set("render_lines_as_tubes", True)
+        spec = node.evaluate({"in": stack()})
+        assert spec.call == "add_points"
+        assert "render_lines_as_tubes" not in spec.passthrough
+        # A surface with edges shown is a line look too (edge tubes).
+        node = PlotNode()
+        node.params.set("form", "surface")
+        node.params.set("render_lines_as_tubes", True)
+        spec = node.evaluate({"in": _nd_stack()})
+        assert "render_lines_as_tubes" not in spec.passthrough
+        node.params.set("show_edges", True)
+        spec = node.evaluate({"in": _nd_stack()})
+        assert spec.passthrough["render_lines_as_tubes"] is True
 
     def test_show_toggle_drives_visible(self):
         node = PlotNode()
@@ -717,6 +758,7 @@ class TestPlotRelevance:
             "log_scale",
             "show_scalar_bar",
             "line_width",
+            "render_lines_as_tubes",
         )
 
     def test_grid_with_three_free_axes_shows_axis_and_slice_type(self):
@@ -783,7 +825,19 @@ class TestPlotRelevance:
             "log_scale",
             "show_scalar_bar",
             "line_width",
+            "render_lines_as_tubes",
         )
+
+    def test_polarity_on_keeps_show_scalar_bar_row(self):
+        node = PlotNode()
+        node.on_input_kinds("in", (Kind("dataset", "stack"),))
+        node.refresh_domains({"in": fieldlines("polarity")})
+        node.params.set("form", "splines")
+        node.params.set("fieldlines", True)
+        node.params.set("polarity", True)
+        rows = node.visible_params()
+        assert "show_scalar_bar" in rows
+        assert "cmap" not in rows
 
     def test_stack_derived_fieldlines_form_also_adds_coloring(self):
         # form and fieldlines are both blank, but their *derived*
@@ -813,6 +867,7 @@ class TestPlotRelevance:
             "log_scale",
             "show_scalar_bar",
             "line_width",
+            "render_lines_as_tubes",
         )
 
     def test_stack_surface_form_adds_method(self):
@@ -887,6 +942,7 @@ class TestPlotRelevance:
             "log_scale",
             "show_scalar_bar",
             "line_width",
+            "render_lines_as_tubes",
         )
         # A rewire to a different producer's kind must drop the stale
         # hint -- otherwise the old (small-grid) shortcut would keep
@@ -922,6 +978,69 @@ def _nd_stack(name: str = "speed") -> StackDataset:
     pts = u.Quantity(np.ones((3, 4)), u.R_sun)
     ang = u.Quantity(np.ones((3, 4)), u.rad)
     return StackDataset(pts, ang, ang, {name: u.Quantity(np.ones((3, 4)), u.km / u.s)})
+
+
+def _big_stack(n_lines: int, n_points: int, *, nan_from: int | None = None) -> StackDataset:
+    """An ``(n_lines, n_points)`` stack; columns from ``nan_from`` on
+    are NaN-padded like a Tracer's shorter traces."""
+    r = np.ones((n_lines, n_points))
+    ang = np.linspace(0.1, 1.0, n_points)[None, :].repeat(n_lines, axis=0)
+    if nan_from is not None:
+        r[:, nan_from:] = np.nan
+        ang = ang.copy()
+        ang[:, nan_from:] = np.nan
+    return StackDataset(
+        u.Quantity(r, u.R_sun),
+        u.Quantity(ang, u.rad),
+        u.Quantity(ang, u.rad),
+        {"speed": u.Quantity(np.ones((n_lines, n_points)), u.km / u.s)},
+    )
+
+
+class TestSurfacePointLimit:
+    """The surface form refuses stacks VTK's Delaunay triangulation
+    would take tens of seconds on, instead of freezing the window."""
+
+    def test_counts_only_finite_points(self):
+        from _pva.base.nodes.leaves import surface_point_count
+
+        assert surface_point_count(_big_stack(2, 10)) == 20
+        assert surface_point_count(_big_stack(2, 10, nan_from=4)) == 8
+
+    def test_over_the_limit_is_refused_with_the_count(self):
+        from _pva.base.nodes.leaves import SURFACE_POINT_LIMIT
+
+        node = PlotNode()
+        node.params.set("form", "surface")
+        with pytest.raises(EvaluationError, match=f"{SURFACE_POINT_LIMIT:,}") as info:
+            node.evaluate({"in": _big_stack(2, SURFACE_POINT_LIMIT // 2 + 1)})
+        assert f"{SURFACE_POINT_LIMIT + 2:,}" in str(info.value)
+        assert "Downsample" in str(info.value)
+
+    def test_nan_padding_does_not_count(self):
+        from _pva.base.nodes.leaves import SURFACE_POINT_LIMIT
+
+        node = PlotNode()
+        node.params.set("form", "surface")
+        n = SURFACE_POINT_LIMIT // 2 + 1
+        spec = node.evaluate({"in": _big_stack(2, n, nan_from=n // 2)})
+        assert spec.call == "add_surface"
+
+    def test_at_the_limit_passes(self):
+        from _pva.base.nodes.leaves import SURFACE_POINT_LIMIT
+
+        node = PlotNode()
+        node.params.set("form", "surface")
+        spec = node.evaluate({"in": _big_stack(2, SURFACE_POINT_LIMIT // 2)})
+        assert spec.call == "add_surface"
+
+    def test_other_forms_are_not_limited(self):
+        from _pva.base.nodes.leaves import SURFACE_POINT_LIMIT
+
+        node = PlotNode()
+        node.params.set("form", "splines")
+        spec = node.evaluate({"in": _big_stack(2, SURFACE_POINT_LIMIT)})
+        assert spec.call == "add_splines"
 
 
 class TestPlotRenderOptionForwarding:
@@ -1002,8 +1121,17 @@ class TestPlotRenderOptionForwarding:
         node.params.set("fieldlines", True)
         node.params.set("polarity", True)
         spec = node.evaluate({"in": fieldlines("polarity")})
-        for name in ("cmap", "clim", "show_scalar_bar", "log_scale"):
+        assert "show_scalar_bar" in spec.passthrough
+        for name in ("cmap", "clim", "log_scale"):
             assert name not in spec.passthrough, name
+
+    def test_polarity_show_scalar_bar_false_forwards(self):
+        node = PlotNode()
+        node.params.set("fieldlines", True)
+        node.params.set("polarity", True)
+        node.params.set("show_scalar_bar", False)
+        spec = node.evaluate({"in": fieldlines("polarity")})
+        assert spec.passthrough["show_scalar_bar"] is False
 
     def test_mesh_variant_grid_hides_scalar_rows(self):
         node = PlotNode()
@@ -1088,7 +1216,9 @@ class TestPlotRenderOptionForwarding:
             "axis",
             "polarity",
             "opacity",
+            "show_scalar_bar",
             "line_width",
+            "render_lines_as_tubes",
         )
         assert plot_relevant_rows("add_surface_mesh", form="mesh") == (
             "show",
@@ -1482,6 +1612,298 @@ class TestColorsRows:
             colors_rows(arr)
 
 
+def _ramp(name: str = "ramp") -> OpacityFunction:
+    return OpacityFunction(name, ((0.0, 0.0), (1.0, 1.0)), "linear")
+
+
+def _long_stack(n: int) -> StackDataset:
+    pts = u.Quantity(np.linspace(1.0, 2.0, n), u.R_sun)
+    ang = u.Quantity(np.linspace(0.1, 0.4, n), u.rad)
+    return StackDataset(pts, ang, ang, {"v": u.Quantity(np.arange(float(n)), u.G)})
+
+
+class TestPlotWiredDrivePorts:
+    """A connected drive port disables its row for editing yet must
+    still forward (SCHEMA § parameter ports) -- the Plot's own
+    relevance filters admit a wired row like ``ParameterSet.forwarded``
+    does."""
+
+    @staticmethod
+    def _wire(node: PlotNode, name: str, value) -> None:
+        node.params.disable((name,))
+        node.params[name].set_wired(value)
+
+    def test_wired_axis_and_clim_reach_the_spec_through_the_graph(self):
+        from _pva.base.nodes.primitives import IntegerNode, IntegerRangeNode
+
+        class _Grid(LeafNode):
+            __slots__ = ()
+            type_name = "Grid Source"
+
+            def declare_ports(self):
+                return ()
+
+            def output_kind(self):
+                return Kind("dataset", "grid")
+
+            def evaluate(self, inputs):
+                return _valued_grid(np.arange(24.0), shape=(2, 3, 4))
+
+        graph = Graph()
+        src, plot, axis, clim = _Grid(), PlotNode(), IntegerNode(), IntegerRangeNode()
+        for node in (src, plot, axis, clim):
+            graph.add_node(node)
+        graph.connect(src.id, plot.id, "in")
+        assert graph.expose_port(plot.id, "axis")
+        assert graph.expose_port(plot.id, "clim")
+        graph.connect(axis.id, plot.id, "axis")
+        graph.connect(clim.id, plot.id, "clim")
+        axis.params.set("value", 1)
+        clim.params.set("value", (2, 7))
+        specs: dict[int, object] = {}
+        result = graph.evaluate([plot.id], on_payload=specs.__setitem__)
+        assert not result.failed
+        spec = specs[plot.id]
+        assert spec.args["axis"] == 1
+        assert spec.passthrough["clim"] == (2.0, 7.0)
+        # Editing a driver re-dirties the Plot and the new values forward.
+        axis.params.set("value", 2)
+        clim.params.set("value", (3, 9))
+        assert plot.dirty
+        graph.evaluate([plot.id], on_payload=specs.__setitem__)
+        spec = specs[plot.id]
+        assert spec.args["axis"] == 2
+        assert spec.passthrough["clim"] == (3.0, 9.0)
+
+    def test_wired_point_size_and_line_width_forward(self):
+        node = PlotNode()
+        self._wire(node, "point_size", 7.0)
+        spec = node.evaluate({"in": _nd_stack()})
+        assert spec.passthrough["point_size"] == 7.0
+        node = PlotNode()
+        node.params.set("form", "splines")
+        self._wire(node, "line_width", 3.0)
+        spec = node.evaluate({"in": _nd_stack()})
+        assert spec.passthrough["line_width"] == 3.0
+
+    def test_wired_clim_windows_a_solid_opacity_function(self):
+        set_library(OpacityFunctions([_ramp()], autosave=False))
+        node = PlotNode()
+        node.params.set("opacity", "@ramp")
+        node.params.set("color_by", "solid")
+        node.params.set("color", "#ff8000")
+        self._wire(node, "clim", (2.0, 6.0))
+        spec = node.evaluate({"in": _valued_grid(np.arange(12.0))})
+        alpha = spec.colors[:, 3]
+        np.testing.assert_allclose(alpha[:3], 0.0, atol=1e-6)
+        np.testing.assert_allclose(alpha[6:], 1.0, atol=1e-6)
+        np.testing.assert_allclose(alpha[4], 0.5, atol=1e-6)
+
+
+class TestPlotCustomOpacity:
+    def test_row_declares_the_opacity_editor(self):
+        assert PlotNode().params["opacity"].editor == "opacity_function"
+
+    def test_custom_value_becomes_a_float_array(self):
+        set_library(OpacityFunctions([_ramp()], autosave=False))
+        node = PlotNode()
+        node.params.set("opacity", "@ramp")
+        spec = node.evaluate({"in": grid(3, 4, 1)})
+        opacity = spec.passthrough["opacity"]
+        assert isinstance(opacity, np.ndarray)
+        assert opacity.dtype.kind == "f"
+        assert opacity.shape == (128,)
+        assert opacity[0] == 0.0 and opacity[-1] == 1.0
+
+    def test_overlay_function_resolves_without_the_library(self):
+        register_overlay([_ramp("embedded")])
+        node = PlotNode()
+        node.params.set("opacity", "@embedded")
+        spec = node.evaluate({"in": grid(3, 4, 1)})
+        assert spec.passthrough["opacity"].shape == (128,)
+
+    def test_unknown_name_fails(self):
+        node = PlotNode()
+        node.params.set("opacity", "@nope")
+        with pytest.raises(EvaluationError, match="unknown opacity function '@nope'"):
+            node.evaluate({"in": grid(3, 4, 1)})
+
+    def test_rgba_coloring_refuses_it(self):
+        register_overlay([_ramp()])
+        node = PlotNode()
+        node.params.set("opacity", "@ramp")
+        node.params.set("color_by", "rgba")
+        with pytest.raises(EvaluationError):
+            node.evaluate({"in": grid(3, 4, 1), "colors": Array(np.full((12, 3), 0.5))})
+
+    def test_polarity_coloring_samples_four(self):
+        register_overlay([_ramp()])
+        node = PlotNode()
+        node.params.set("opacity", "@ramp")
+        node.params.set("polarity", True)
+        spec = node.evaluate({"in": fieldlines("polarity")})
+        assert spec.passthrough["opacity"].shape == (4,)
+
+    def test_length_avoids_the_point_count(self):
+        register_overlay([_ramp()])
+        node = PlotNode()
+        node.params.set("opacity", "@ramp")
+        spec = node.evaluate({"in": _long_stack(128)})
+        assert spec.passthrough["opacity"].shape == (127,)
+
+    def test_volume_gets_the_same_array(self):
+        register_overlay([_ramp()])
+        node = PlotNode()
+        node.params.set("opacity", "@ramp")
+        spec = node.evaluate({"in": volume()})
+        assert spec.passthrough["opacity"].shape == (128,)
+
+    def test_refresh_domains_lists_library_names(self):
+        set_library(OpacityFunctions([_ramp("a"), _ramp("b")], autosave=False))
+        node = PlotNode()
+        node.refresh_domains({"in": grid(3, 4, 1)})
+        choices = node.params["opacity"].choices
+        assert choices[: len(OPACITY_TRANSFER_FUNCTIONS)] == list(
+            OPACITY_TRANSFER_FUNCTIONS
+        )
+        assert choices[-2:] == ["@a", "@b"]
+
+
+def _valued_grid(values: np.ndarray, shape=(1, 3, 4)) -> GridDataset:
+    nr, nt, np_ = shape
+    r = u.Quantity(np.arange(1.0, 1.0 + nr), u.R_sun)
+    t = u.Quantity(0.1 * np.arange(1, nt + 1), u.rad)
+    p = u.Quantity(0.1 * np.arange(1, np_ + 1), u.rad)
+    return GridDataset(r, t, p, {"v": u.Quantity(values.reshape(shape), u.G)})
+
+
+class TestPlotSolidOpacityFunction:
+    def _node(self, opacity: str = "@ramp") -> PlotNode:
+        set_library(OpacityFunctions([_ramp()], autosave=False))
+        node = PlotNode()
+        node.params.set("opacity", opacity)
+        node.params.set("color_by", "solid")
+        node.params.set("color", "#ff8000")
+        return node
+
+    def test_custom_function_builds_rgba_rows(self):
+        from _pva.base.plot3d import render_call_arrays, render_call_kwargs
+
+        values = np.arange(12.0)
+        spec = self._node().evaluate({"in": _valued_grid(values)})
+        assert spec.solid is True
+        assert spec.colors_on == "points"
+        assert spec.colors.shape == (12, 4)
+        np.testing.assert_allclose(spec.colors[:, 0], 1.0)
+        np.testing.assert_allclose(spec.colors[:, 1], 128 / 255, atol=1e-6)
+        np.testing.assert_allclose(spec.colors[:, 2], 0.0)
+        np.testing.assert_allclose(spec.colors[:, 3], values / 11.0, atol=1e-6)
+        assert "opacity" not in spec.passthrough
+        assert "color" not in spec.passthrough
+        assert "dataid" not in spec.args
+        assert render_call_arrays(spec)[3] is None
+        kwargs = render_call_kwargs(spec, first_actor=True)
+        assert kwargs["rgb"] is True
+        assert kwargs["scalars"].shape == (12, 4)
+
+    def test_clim_window_clamps(self):
+        node = self._node()
+        node.params.set("clim", (2.0, 6.0))
+        spec = node.evaluate({"in": _valued_grid(np.arange(12.0))})
+        alpha = spec.colors[:, 3]
+        np.testing.assert_allclose(alpha[:3], 0.0, atol=1e-6)
+        np.testing.assert_allclose(alpha[6:], 1.0, atol=1e-6)
+        np.testing.assert_allclose(alpha[4], 0.5, atol=1e-6)
+        assert "clim" not in spec.passthrough
+
+    def test_symmetric_clim_is_honored(self):
+        node = self._node()
+        node.params["clim"].symmetric = True
+        values = np.linspace(-2.0, 6.0, 12)
+        spec = node.evaluate({"in": _valued_grid(values)})
+        np.testing.assert_allclose(
+            spec.colors[:, 3], (values + 6.0) / 12.0, atol=1e-6
+        )
+
+    def test_nan_is_transparent_and_degenerate_window_is_half(self):
+        node = self._node()
+        values = np.arange(12.0)
+        values[3] = np.nan
+        spec = node.evaluate({"in": _valued_grid(values)})
+        assert spec.colors[3, 3] == 0.0
+        flat = self._node().evaluate({"in": _valued_grid(np.full(12, 4.0))})
+        np.testing.assert_allclose(flat.colors[:, 3], 0.5, atol=1e-6)
+
+    def test_named_pyvista_function(self):
+        node = self._node("linear")
+        values = np.arange(12.0)
+        spec = node.evaluate({"in": _valued_grid(values)})
+        np.testing.assert_allclose(spec.colors[:, 3], values / 11.0, atol=1 / 255)
+
+    def test_cell_array_colors_cells(self):
+        mesh = to_mesh(grid(3, 4, 5))
+        mesh.mesh.cell_data["cell_val"] = np.arange(mesh.n_cells, dtype=float)
+        node = self._node()
+        node.params.set("dataid", "cell_val")
+        spec = node.evaluate({"in": mesh})
+        assert spec.colors_on == "cells"
+        assert spec.colors.shape == (mesh.n_cells, 4)
+
+    def test_vector_mesh_array_uses_magnitude(self):
+        mesh = to_mesh(grid(3, 4, 5))
+        vec = np.zeros((mesh.n_points, 3))
+        vec[:, 0] = np.arange(mesh.n_points, dtype=float)
+        mesh.mesh.point_data["vec"] = vec
+        node = self._node()
+        node.params.set("dataid", "vec")
+        spec = node.evaluate({"in": mesh})
+        np.testing.assert_allclose(spec.colors[:, 3], vec[:, 0] / vec[:, 0].max(), atol=1e-6)
+
+    def test_refusals(self):
+        node = self._node()
+        with pytest.raises(EvaluationError, match="rgba coloring is not supported"):
+            node._solid_opacity_rows(
+                "@ramp", _valued_grid(np.arange(12.0)), "add_surface"
+            )
+        with pytest.raises(EvaluationError, match="needs a value array"):
+            node._solid_opacity_rows(
+                "@ramp", grid(1, 3, 4, mesh=True), "add_2d_slice"
+            )
+        with pytest.raises(EvaluationError, match="unknown opacity function '@nope'"):
+            self._node("@nope").evaluate({"in": _valued_grid(np.arange(12.0))})
+
+    def test_relevance(self):
+        node = self._node()
+        node.on_input_kinds("in", (Kind("dataset", "stack"),))
+        node.refresh_domains({"in": fieldlines()})
+        node.params.set("fieldlines", True)
+        rows = node.visible_params()
+        assert "dataid" in rows and "clim" in rows and "random" not in rows
+        node.params.set("opacity", 0.5)
+        rows = node.visible_params()
+        assert "dataid" not in rows and "clim" not in rows and "random" in rows
+
+    def test_random_fieldlines_preset_yields_to_explicit_colors(self):
+        node = self._node("linear")
+        node.on_input_kinds("in", (Kind("dataset", "stack"),))
+        node.params.set("fieldlines", True)
+        node.params.set("random", True)
+        spec = node.evaluate({"in": fieldlines()})
+        assert "coloring" not in spec.args
+        assert "color" in node.visible_params()
+
+    def test_blank_color_uses_theme_default(self):
+        import pyvista
+
+        from _pva.base.plotter_theme import plotter_value
+
+        node = self._node()
+        node.params.set("color", None)
+        spec = node.evaluate({"in": _valued_grid(np.arange(12.0))})
+        expected = pyvista.Color(plotter_value("color")).float_rgb
+        np.testing.assert_allclose(spec.colors[0, :3], expected)
+
+
 class TestPlotRgba:
     def test_color_by_choices_include_rgba(self):
         assert PlotNode().params["color_by"].choices == ["values", "solid", "rgba"]
@@ -1497,6 +1919,39 @@ class TestPlotRgba:
         assert not port.accepts(Kind("dataset", "grid"))
         assert not port.shadows
         assert port.doc
+
+    def test_colors_port_is_quiet_and_stays_an_input(self):
+        node = PlotNode()
+        assert node.inputs["colors"].quiet is True
+        assert "colors" in node.inputs
+        assert node.quiet_ports() == ("colors",)
+        assert not node.inputs["in"].quiet
+
+    def test_visible_ports_follows_color_by(self):
+        node = PlotNode()
+        assert node.visible_ports() is None
+        node.params.set("color_by", "rgba")
+        assert node.visible_ports() == ("colors",)
+        node.params.set("color_by", "solid")
+        assert node.visible_ports() is None
+
+    def test_graph_shows_colors_only_when_relevant_wired_or_pinned(self):
+        graph = Graph()
+        node = PlotNode()
+        graph.add_node(node)
+        assert graph.visible_inputs(node.id) == ("in",)
+        node.params.set("color_by", "rgba")
+        assert graph.visible_inputs(node.id) == ("in", "colors")
+        node.params.set("color_by", "values")
+        graph.expose_port(node.id, "colors")
+        assert graph.visible_inputs(node.id) == ("in", "colors")
+
+    def test_exporter_port_is_not_quiet(self):
+        for cls in (CsvExporterNode, HdfExporterNode, TextExporterNode):
+            node = cls()
+            assert node.inputs["x"].optional is True
+            assert node.inputs["x"].quiet is False
+            assert node.quiet_ports() == ()
 
     def test_plot_row_order_unchanged(self):
         # rgba adds no new declared row -- only a new CHOICE value and
@@ -2138,7 +2593,6 @@ class TestCamera:
         node = CameraNode()
         assert node.params["position"].pickable is True
         assert node.params["focal"].pickable is True
-        assert node.params["up"].pickable is False  # a direction, not a point
 
     def test_spec_from_params(self):
         node = CameraNode()
@@ -2147,7 +2601,8 @@ class TestCamera:
         spec = node.evaluate({})
         assert isinstance(spec, CameraSpec)
         assert spec.position == (2.5, 1.0, 0.5)
-        assert spec.focal is None and spec.up is None
+        assert spec.focal is None
+        assert not hasattr(spec, "up")
         assert spec.active is True and node.active is True
 
     def test_port_payload_wins(self):
@@ -2177,9 +2632,9 @@ class TestCamera:
         node.params.set("position", "9, 8, 7")
         assert node.params["position"].value == (9.0, 8.0, 7.0)
 
-    def test_position_focal_up_are_vector_kind(self):
+    def test_position_focal_are_vector_kind(self):
         node = CameraNode()
-        for name in ("position", "focal", "up"):
+        for name in ("position", "focal"):
             param = node.params[name]
             assert param.kind is ParamKind.VECTOR
             assert param.length == 3
@@ -2188,8 +2643,8 @@ class TestCamera:
         assert node.params["position"].value is None  # blank default
 
     def test_single_pos_port(self):
-        # pos is the sole *explicit* port (focal/up are
-        # params only); pos/focal/up/los_view/p_angle/fov_rmin are all
+        # pos is the sole *explicit* port (focal is a
+        # param only); pos/focal/los_view/p_angle/fov_rmin are all
         # catalog-eligible -- opt-in, none exposed by default.
         node = CameraNode()
         assert node.inputs == {}
@@ -2197,7 +2652,6 @@ class TestCamera:
         assert set(catalog) == {
             "pos",
             "focal",
-            "up",
             "los_view",
             "p_angle",
             "fov_rmin",
@@ -2305,7 +2759,6 @@ class TestCameraFocusModes:
         names = [p.name for p in node.params.declared]
         assert names == [
             "position",
-            "up",
             "p_angle",
             "focus_mode",
             "focal",
@@ -2322,8 +2775,11 @@ class TestCameraFocusModes:
         focus_mode = node.params["focus_mode"]
         assert focus_mode.kind is ParamKind.CHOICE
         assert focus_mode.value == "explicit"
-        assert list(focus_mode.choices) == ["explicit", "los", "fov"]
-        assert focus_mode.label == "Focus"
+        from _pva.base.observer import FOCUS_MODE_LABELS, VIEW_MODE_ORDER
+
+        assert list(focus_mode.choices) == list(VIEW_MODE_ORDER)
+        assert focus_mode.choice_labels == FOCUS_MODE_LABELS
+        assert focus_mode.label == "View"
 
         los_view = node.params["los_view"]
         assert los_view.kind is ParamKind.VECTOR
@@ -2366,7 +2822,7 @@ class TestCameraFocusModes:
         spec = node.evaluate({})
         assert spec.focus_mode == "explicit"
         assert spec.focal == (3.0, 0.1, 0.2)
-        # los_view/fov_rmin still forwarded (the pane's Get needs them
+        # los_view/fov_rmin still forwarded (the pane's fill needs them
         # regardless of mode), but the viewport ignores them outside
         # their own mode.
         assert spec.los_view == (-2.0, 2.0, -2.0, 2.0)

@@ -72,6 +72,15 @@ class Widget(FunctionNode):
                     maximum=5.0,
                     component_labels=("x", "y", "z"),
                 ),
+                Parameter(
+                    "ivec",
+                    ParamKind.INTVECTOR,
+                    (1, 2, 3),
+                    length=3,
+                    minimum=0,
+                    maximum=10,
+                    component_labels=("i", "j", "k"),
+                ),
                 Parameter("label", ParamKind.STR, "hi"),
                 Parameter("shadowed", ParamKind.INT, 3, enabled=False),
                 Parameter(
@@ -142,6 +151,26 @@ class TestDriverValuesRange:
         driver = _driver(node, "n", mode="range", start=0, stop=10, steps=3)
         values = driver_values(driver, node.params["n"])
         assert values == (0, 3, 6, 9)
+
+    def test_intvector_component_integer_stride(self):
+        graph, node = _graph_with_widget()
+        driver = _driver(
+            node, "ivec", component=1, mode="range", start=0, stop=10, steps=3
+        )
+        values = driver_values(driver, node.params["ivec"])
+        assert values == (0, 3, 6, 9)
+        assert all(type(v) is int for v in values)
+
+    def test_intvector_range_requires_component_and_stride(self):
+        graph, node = _graph_with_widget()
+        no_component = _driver(node, "ivec", mode="range", start=0, stop=10, steps=2)
+        with pytest.raises(ValidationError):
+            driver_values(no_component, node.params["ivec"])
+        bad_stride = _driver(
+            node, "ivec", component=0, mode="range", start=0, stop=10, steps=0
+        )
+        with pytest.raises(ValidationError):
+            driver_values(bad_stride, node.params["ivec"])
 
     def test_float_steps_inclusive_endpoints(self):
         graph, node = _graph_with_widget()
@@ -226,6 +255,19 @@ class TestDriverValuesList:
         driver = _driver(node, "vec", component=2, mode="list", values=(0.5, 1.5))
         assert driver_values(driver, node.params["vec"]) == (0.5, 1.5)
 
+    def test_list_mode_intvector_component(self):
+        graph, node = _graph_with_widget()
+        driver = _driver(node, "ivec", component=2, mode="list", values=(4, 5))
+        values = driver_values(driver, node.params["ivec"])
+        assert values == (4, 5)
+        assert all(type(v) is int for v in values)
+
+    def test_list_mode_intvector_rejects_float_component(self):
+        graph, node = _graph_with_widget()
+        driver = _driver(node, "ivec", component=0, mode="list", values=(1, 2.5))
+        with pytest.raises(ValidationError):
+            driver_values(driver, node.params["ivec"])
+
     def test_list_mode_empty_refused(self):
         graph, node = _graph_with_widget()
         driver = _driver(node, "x", mode="list", values=())
@@ -254,6 +296,21 @@ class TestDriverValuesDelta:
         graph, node = _graph_with_widget()
         driver = _driver(node, "n", mode="delta", start=8, delta=-2, steps=3)
         assert driver_values(driver, node.params["n"]) == (8, 6, 4)
+
+    def test_intvector_component_delta_is_integer(self):
+        graph, node = _graph_with_widget()
+        driver = _driver(
+            node, "ivec", component=0, mode="delta", start=2, delta=3, steps=3
+        )
+        assert driver_values(driver, node.params["ivec"]) == (2, 5, 8)
+
+    def test_intvector_float_delta_refused(self):
+        graph, node = _graph_with_widget()
+        driver = _driver(
+            node, "ivec", component=0, mode="delta", start=2, delta=0.5, steps=3
+        )
+        with pytest.raises(ValidationError):
+            driver_values(driver, node.params["ivec"])
 
     def test_float_delta(self):
         graph, node = _graph_with_widget()
@@ -1137,6 +1194,49 @@ class TestEntries:
         assert rebuilt.name == anim.name
         assert rebuilt.drivers[0].param == "x"
 
+    def test_encode_round_trips_defaults_and_is_checked(self):
+        graph, node = _graph_with_widget()
+        driver = _driver(node, "x", mode="range", start=0.0, stop=10.0, steps=5)
+        anim = graph.add_animation("a", None, [driver], encode=False)
+        entry = animation_entry(anim)
+        assert entry["encode"] is False
+        assert animation_from_entry(checked_animation_entry(entry)).encode is False
+        del entry["encode"]
+        assert animation_from_entry(checked_animation_entry(entry)).encode is True
+        entry["encode"] = "yes"
+        with pytest.raises(SessionError, match="'encode' must be a bool"):
+            checked_animation_entry(entry)
+
+    def test_frames_kept(self):
+        from _pva.base.animation import frames_kept
+
+        graph, node = _graph_with_widget()
+        driver = _driver(node, "x", mode="range", start=0.0, stop=10.0, steps=5)
+        anim = graph.add_animation("a", None, [driver])
+        assert frames_kept(anim) is False
+        assert frames_kept(graph.update_animation(anim.id, keep_frames=True)) is True
+        assert (
+            frames_kept(
+                graph.update_animation(anim.id, keep_frames=False, encode=False)
+            )
+            is True
+        )
+
+    def test_frames_directory_is_a_sibling_of_the_movie(self):
+        from _pva.base.animation import frames_directory
+
+        assert frames_directory(Path("/a/b/movie.mp4")) == Path("/a/b/movie-frames")
+
+    def test_clear_frames(self, tmp_path: Path):
+        from _pva.base.animation import clear_frames
+
+        folder = tmp_path / "f"
+        assert clear_frames(folder) == 0 and folder.is_dir()
+        for name in ("frame-00000.png", "frame-00099.png", "notes.txt", "frame-x.png"):
+            (folder / name).write_text("x")
+        assert clear_frames(folder) == 2
+        assert sorted(p.name for p in folder.iterdir()) == ["frame-x.png", "notes.txt"]
+
     def test_checked_entry_missing_key_refused(self):
         with pytest.raises(SessionError):
             checked_animation_entry({"id": 0})
@@ -1318,3 +1418,52 @@ class TestGraphModelSignals:
         assert rec.named("animationChanged") == [("animationChanged", anim_id)]
         assert rec.named("animationRemoved") == []
         assert len(graph.animation(anim_id).drivers) == 1
+
+
+class TestCameraView:
+    def _anim(self, **kwargs):
+        graph, node = _graph_with_widget()
+        driver = _driver(node, "x", mode="range", start=0.0, stop=10.0, steps=5)
+        return graph, graph.add_animation("a", None, [driver], **kwargs)
+
+    def test_default_is_none_and_written_as_null(self):
+        _, anim = self._anim()
+        assert anim.camera_view is None
+        assert animation_entry(anim)["camera_view"] is None
+
+    def test_entry_round_trip(self):
+        _, anim = self._anim(camera_view="Corona")
+        entry = animation_entry(anim)
+        assert entry["camera_view"] == "Corona"
+        rebuilt = animation_from_entry(checked_animation_entry(entry))
+        assert rebuilt.camera_view == "Corona"
+
+    def test_optional_on_read(self):
+        _, anim = self._anim()
+        entry = animation_entry(anim)
+        del entry["camera_view"]
+        assert animation_from_entry(checked_animation_entry(entry)).camera_view is None
+
+    @pytest.mark.parametrize("bad", [3, "", ["x"], True])
+    def test_bad_entry_value_refused(self, bad):
+        _, anim = self._anim()
+        entry = animation_entry(anim)
+        entry["camera_view"] = bad
+        with pytest.raises(SessionError, match="camera_view"):
+            checked_animation_entry(entry)
+
+    def test_session_round_trip(self, tmp_path: Path):
+        graph, node = _graph_with_widget()
+        driver = _driver(node, "x", mode="range", start=0.0, stop=10.0, steps=5)
+        graph.add_animation("a", None, [driver], camera_view="Corona")
+        loaded = load_session(save_session(graph, tmp_path / "case"))
+        (anim,) = loaded.animations()
+        assert anim.camera_view == "Corona"
+
+    def test_validate_refuses_blank_accepts_any_name(self):
+        graph, anim = self._anim(camera_view="Not In Any Store")
+        assert anim.camera_view == "Not In Any Store"
+        with pytest.raises(ValidationError):
+            graph.update_animation(anim.id, camera_view="")
+        with pytest.raises(ValidationError):
+            graph.update_animation(anim.id, camera_view="   ")

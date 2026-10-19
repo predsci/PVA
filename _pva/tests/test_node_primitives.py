@@ -15,13 +15,16 @@ from _pva.base.nodes.primitives import (
     ConstantNode,
     EyeNode,
     FullNode,
+    IntegerNode,
+    IntegerRangeNode,
+    IntegerVectorNode,
     ManualArrayNode,
     NumberNode,
     RandomNode,
     RangeNode,
     VectorNode,
 )
-from _pva.base.params import ParamKind
+from _pva.base.params import ParamKind, Parameter
 from _pva.base import Array, Number
 from _pva.base import NODE_REGISTRY
 
@@ -246,6 +249,139 @@ class TestRangeNode:
         assert RangeNode().inputs == {}
 
 
+# ---------------------------------------------------------------------------
+# Integer twins
+# ---------------------------------------------------------------------------
+
+
+class TestIntegerNode:
+    def test_default_is_int64_zero(self):
+        out = IntegerNode().evaluate({})
+        assert isinstance(out, Number)
+        assert out.quantity.dtype == np.int64
+        assert out.value == 0
+        assert out.unit == u.dimensionless_unscaled
+
+    def test_unit_string(self):
+        node = IntegerNode()
+        node.params.set("value", 7)
+        node.params.set("unit", "km")
+        out = node.evaluate({})
+        assert out.quantity.dtype == np.int64
+        assert out.quantity.unit == u.km
+        assert out.value == 7
+
+    def test_set_unit(self):
+        node = IntegerNode()
+        node.params.set("value", 7)
+        node.params["value"].set_unit("m")
+        node.params.set("unit", "km")  # ignored: value.unit wins
+        out = node.evaluate({})
+        assert out.quantity.dtype == np.int64
+        assert out.quantity.unit == u.m
+
+    def test_value_kind_is_int(self):
+        assert IntegerNode().params["value"].kind is ParamKind.INT
+
+    def test_blank_value_raises(self):
+        node = IntegerNode()
+        node.params.set("value", None)
+        with pytest.raises(EvaluationError) as info:
+            node.evaluate({})
+        assert info.value.node_id == node.id
+
+    def test_output_kind(self):
+        node = IntegerNode()
+        assert node.output_kind() == Kind("primitive", "number")
+        assert kind_of(node.evaluate({})) == Kind("primitive", "number")
+
+    def test_float_number_node_stays_float64(self):
+        assert NumberNode().evaluate({}).quantity.dtype == np.float64
+
+
+class TestIntegerRangeNode:
+    def test_default_is_int64_pair(self):
+        out = IntegerRangeNode().evaluate({})
+        assert isinstance(out, Array)
+        assert out.quantity.dtype == np.int64
+        np.testing.assert_array_equal(out.quantity.value, [0, 1])
+        assert out.shape == (2,)
+
+    def test_unit_string(self):
+        node = IntegerRangeNode()
+        node.params.set("value", (2, 5))
+        node.params.set("unit", "R_sun")
+        out = node.evaluate({})
+        assert out.quantity.dtype == np.int64
+        assert out.quantity.unit == u.R_sun
+
+    def test_value_kind_is_intrange(self):
+        assert IntegerRangeNode().params["value"].kind is ParamKind.INTRANGE
+
+    def test_blank_value_raises(self):
+        node = IntegerRangeNode()
+        node.params.set("value", None)
+        with pytest.raises(EvaluationError):
+            node.evaluate({})
+
+    def test_output_kind(self):
+        node = IntegerRangeNode()
+        assert node.output_kind() == Kind("primitive", "array")
+        assert kind_of(node.evaluate({})) == Kind("primitive", "array")
+
+    def test_float_range_node_stays_float64(self):
+        assert RangeNode().evaluate({}).quantity.dtype == np.float64
+
+
+class TestIntegerVectorNode:
+    def test_default_is_int64_triple(self):
+        out = IntegerVectorNode().evaluate({})
+        assert isinstance(out, Array)
+        assert out.quantity.dtype == np.int64
+        np.testing.assert_array_equal(out.quantity.value, [0, 0, 0])
+        assert out.shape == (3,)
+
+    def test_component_labels_are_ijk(self):
+        param = IntegerVectorNode().params["value"]
+        assert param.kind is ParamKind.INTVECTOR
+        assert param.component_labels == ("i", "j", "k")
+        assert param.length == 3
+
+    def test_unit_string(self):
+        node = IntegerVectorNode()
+        node.params.set("value", (1, 2, 3))
+        node.params.set("unit", "R_sun")
+        out = node.evaluate({})
+        assert out.quantity.dtype == np.int64
+        assert out.quantity.unit == u.R_sun
+        np.testing.assert_array_equal(out.quantity.value, [1, 2, 3])
+
+    def test_blank_value_raises(self):
+        node = IntegerVectorNode()
+        node.params.set("value", None)
+        with pytest.raises(EvaluationError):
+            node.evaluate({})
+
+    def test_output_kind(self):
+        node = IntegerVectorNode()
+        assert node.output_kind() == Kind("primitive", "array")
+        assert kind_of(node.evaluate({})) == Kind("primitive", "array")
+
+    def test_float_vector_node_stays_float64(self):
+        assert VectorNode().evaluate({}).quantity.dtype == np.float64
+
+    def test_drives_a_vector_port(self):
+        from _pva.base.param_ports import wired_value_for
+
+        node = IntegerVectorNode()
+        node.params.set("value", (1, 2, 3))
+        target = Parameter(
+            "up", ParamKind.VECTOR, (0.0, 0.0, 0.0), length=3,
+            component_labels=("x", "y", "z"),
+        )
+        assert wired_value_for(target, node.evaluate({})) == (1.0, 2.0, 3.0)
+
+
 class TestControllerPrimitivesEndToEnd:
     """Range/Vector wired straight into a real drive port, through a
     real :class:`~_pva.base.graph.Graph` pass (parameter
@@ -274,7 +410,7 @@ class TestControllerPrimitivesEndToEnd:
         assert read_node.params["r"].is_wired
         assert read_node.params["r"].value == (1.5, 3.5)
 
-    def test_vector_drives_camera_up(self):
+    def test_vector_drives_camera_focal(self):
         from _pva.base import Graph
         from _pva.base.nodes.leaves import CameraNode
 
@@ -284,15 +420,15 @@ class TestControllerPrimitivesEndToEnd:
         vector_id = graph.add_node(vector_node)
         camera_id = graph.add_node(camera_node)
         vector_node.params.set("value", (0.0, 1.0, 0.0))
-        graph.expose_port(camera_id, "up")  # catalog-eligible
-        graph.connect(vector_id, camera_id, "up")
+        graph.expose_port(camera_id, "focal")  # catalog-eligible
+        graph.connect(vector_id, camera_id, "focal")
 
         result = graph.evaluate([camera_id])
 
         assert camera_id not in result.failed
-        assert camera_node.params["up"].is_wired
+        assert camera_node.params["focal"].is_wired
         spec = result.root_payloads[camera_id]
-        assert spec.up == (0.0, 1.0, 0.0)
+        assert spec.focal == (0.0, 1.0, 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -545,8 +681,11 @@ class TestRegistration:
         [
             ("Number", NumberNode, "Number"),
             ("Constant", ConstantNode, "Constant"),
+            ("Integer", IntegerNode, "Integer"),
             ("Vector", VectorNode, "Vector"),
+            ("Integer Vector", IntegerVectorNode, "Integer Vector"),
             ("Range", RangeNode, "Range"),
+            ("Integer Range", IntegerRangeNode, "Integer Range"),
             ("Array", ManualArrayNode, "Array"),
         ],
     )

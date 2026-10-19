@@ -18,13 +18,13 @@ keyboard shortcut by the time the handler runs -- the tracker instead
 watches every menu/submenu's ``aboutToHide`` (SCHEMA, keyboard-add
 cursor placement).
 
-The File menu (:class:`FileMenu`, menubar order File | Nodes | Groups |
-Capture -- the last built by :class:`~_pva.views.capture_ui.
-CaptureMenu`, SCHEMA "Capture")
-is New Session / **New from Template ▸** / Open Session… / Open
-Recent ▸ / Save Session / Save Session As… / **Save as Template…**
-(writes the live session as a new project template) /
-Settings…, every entry a signal only -- file dialogs, recents
+The File menu (:class:`FileMenu`; its Export ▸ submenu is built by
+:class:`~_pva.views.capture_ui.ExportMenu`, SCHEMA "Capture")
+is New Session / **New from Template ▸** / Browse Templates… / Open
+Session… / Open Recent ▸ / Save Session / Save Session As… / **Save as Template…**
+(writes the live session as a new project template) / Export ▸ /
+**Download All Assets…** (the confirm dialog and Terminal progress live
+in ``views/datafiles_ui.py``) / PVA Home / Settings…, every entry a signal only -- file dialogs, recents
 persistence, the unsaved-changes prompt, and the Settings dialog's
 lifecycle all belong to ``views/session_ui.py``'s ``SessionFiles``.
 Open Recent rebuilds
@@ -44,6 +44,9 @@ str path; ``views/session_ui.py``'s ``SessionFiles.new_from_template``
 loads it as the live session via ``SessionController.load(path,
 untitled=True)`` (the same unsaved-changes prompt as New Session first,
 title stays "untitled" after).
+
+The Help menu (:class:`HelpMenu`) offers PyVisual Help, a signal only; :func:`open_external_url` is the
+browser-opening seam ``views/menubar.py`` calls.
 
 The tree computation (:func:`menu_tree`) is a plain function over the
 registry so it tests headless; :func:`build_add_menu` is the thin Qt
@@ -99,9 +102,12 @@ per ``note_present``) is appended to :func:`build_actions_menu` (a
 node's or group's own context menu only -- the parameter pane's
 Actions dropdown omits ``on_note``) and "Add Note" to
 :func:`build_canvas_menu` (an empty-canvas right-click, free note
-only); a note's own right-click menu is :func:`build_note_menu`, a
-single "Delete Note" (detach is gone -- a hosted note's only action,
-besides expand/collapse, is deletion).  The canvas scene
+only), which also grows a Favorites ▸ submenu after Stock ▸ / Saved ▸
+when the scene has a favorites store (:func:`build_actions_menu` grows
+a trailing favorites entry the same way, a node type's toggle or a
+group's "Add to Favorites…"); a note's own right-click menu is
+:func:`build_note_menu`, a single "Delete Note" (detach is gone -- a
+hosted note's only action, besides expand/collapse, is deletion).  The canvas scene
 (:mod:`~_pva.views.canvas.scene`) supplies every callback and emits the
 eventual graph edit.
 """
@@ -114,13 +120,14 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import Signal
-from PySide6.QtGui import QAction
+from PySide6.QtCore import QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QInputDialog,
     QLineEdit,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QTextEdit,
     QWidget,
@@ -128,6 +135,7 @@ from PySide6.QtWidgets import (
 
 from ..base.acceptors import FLAT_CAP, split_for_menu
 from ..base.errors import SessionError
+from ..base.paths import groups_dir
 from ..base.project_templates import stock_project_templates, user_project_templates
 from ..base.registries import NodeSpec
 from ..base.templates import (
@@ -135,6 +143,7 @@ from ..base.templates import (
     TemplateTree,
     load_template,
     stock_groups,
+    template_path,
     user_groups,
 )
 from ..utils.registry import Registry
@@ -150,10 +159,14 @@ __all__ = [
     "build_acceptor_menu",
     "recent_entries",
     "FileMenu",
+    "HelpMenu",
+    "open_external_url",
     "ACTION_SPECS",
     "action_enablement",
     "ORDER_SPECS",
     "ORDER_ACTIONS",
+    "SELECT_SPECS",
+    "SELECT_ACTIONS",
     "build_actions_menu",
     "build_holder_menu",
     "groups_menu_spec",
@@ -401,9 +414,13 @@ def recent_entries(entries: Sequence[str]) -> tuple[tuple[str, str], ...]:
 
 class FileMenu(QMenu):
     """The File menu (SCHEMA "GUI surfaces": menubar File | Nodes |
-    Groups | Capture): New Session / New from Template ▸ / Open
-    Session… / Open Recent ▸ / Save Session / Save Session As… / Save
-    as Template… / Settings….  Every entry is a signal only --
+    Groups | Favorites | View | Macros | Help): New Session / New from
+    Template ▸ / Browse Templates… / Open Session… / Open Recent ▸ /
+    Save Session / Save Session As… / Save as Template… / Export ▸ / Download All Assets… / PVA Home /
+    Settings…, in separator-delimited blocks.  Export ▸ is the
+    optional ``export_menu`` keyword (built by :class:`~_pva.views.
+    capture_ui.ExportMenu`); without one a disabled "Export"
+    placeholder takes its place.  Every entry is a signal only --
     ``views/session_ui.py``'s ``SessionFiles`` owns the file dialogs,
     recents persistence, the unsaved-changes prompt, and the Settings
     dialog's lifecycle.
@@ -433,6 +450,15 @@ class FileMenu(QMenu):
         "Save as Template…" was picked -- writes the live session,
         unchanged, as a new project template (``SessionFiles.
         save_project_template``).
+    browseTemplatesRequested()
+        "Browse Templates…" was picked (the documentation site's
+        template library).
+    downloadAssetsRequested()
+        "Download All Assets…" was picked (also while a download runs,
+        when the entry reads "Cancel Asset Download").
+    pvaHomeRequested()
+        "PVA Home" was picked (opens the PVA home folder in the system
+        file browser).
     settingsRequested()
     clearRecentRequested()
 
@@ -445,17 +471,29 @@ class FileMenu(QMenu):
         empty placeholder.
     """
 
+    _DOWNLOAD_TEXT = "Download All Assets…"
+    _CANCEL_DOWNLOAD_TEXT = "Cancel Asset Download"
+
     newRequested = Signal()
     newFromTemplateRequested = Signal(str)
     openRequested = Signal()
     openRecentRequested = Signal(str)
+    reloadRequested = Signal()
     saveRequested = Signal()
     saveAsRequested = Signal()
     saveTemplateRequested = Signal()
+    browseTemplatesRequested = Signal()
+    downloadAssetsRequested = Signal()
+    pvaHomeRequested = Signal()
     settingsRequested = Signal()
     clearRecentRequested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        export_menu: QMenu | None = None,
+    ) -> None:
         super().__init__("File", parent)
         self.recents_provider: Callable[[], Sequence[str]] | None = None
 
@@ -469,6 +507,12 @@ class FileMenu(QMenu):
         self._fill_template_menus(TemplateTree(), TemplateTree())
         self.addMenu(self._template_menu)
 
+        browse_action = QAction("Browse Templates…", self)
+        browse_action.triggered.connect(
+            lambda *_a: self.browseTemplatesRequested.emit()
+        )
+        self.addAction(browse_action)
+
         open_action = QAction("Open Session…", self)
         apply_shortcut(open_action, "session.load")
         open_action.triggered.connect(lambda *_a: self.openRequested.emit())
@@ -478,6 +522,14 @@ class FileMenu(QMenu):
         self._recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
         self._fill_recent_menu(())
         self.addMenu(self._recent_menu)
+
+        #: Re-reads the current session file; disabled while the
+        #: session has no file.
+        self.reload_action = QAction("Reload Session", self)
+        apply_shortcut(self.reload_action, "session.reload")
+        self.reload_action.triggered.connect(lambda *_a: self.reloadRequested.emit())
+        self.reload_action.setEnabled(False)
+        self.addAction(self.reload_action)
 
         self.addSeparator()
 
@@ -500,11 +552,37 @@ class FileMenu(QMenu):
 
         self.addSeparator()
 
+        if export_menu is None:
+            export_menu = QMenu("Export", self)
+            export_menu.setEnabled(False)
+        self.addMenu(export_menu)
+
+        self.addSeparator()
+
+        self._download_action = QAction(self._DOWNLOAD_TEXT, self)
+        self._download_action.triggered.connect(
+            lambda *_a: self.downloadAssetsRequested.emit()
+        )
+        self.addAction(self._download_action)
+
+        pva_home_action = QAction("PVA Home", self)
+        pva_home_action.triggered.connect(lambda *_a: self.pvaHomeRequested.emit())
+        self.addAction(pva_home_action)
+
+        self.addSeparator()
+
         settings_action = QAction("Settings…", self)
         settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
         apply_shortcut(settings_action, "settings.open")
         settings_action.triggered.connect(lambda *_a: self.settingsRequested.emit())
         self.addAction(settings_action)
+
+    def set_download_running(self, running: bool) -> None:
+        """Flip the download entry between "Download All Assets…" and
+        "Cancel Asset Download"."""
+        self._download_action.setText(
+            self._CANCEL_DOWNLOAD_TEXT if running else self._DOWNLOAD_TEXT
+        )
 
     def set_recents(self, entries: Sequence[tuple[str, str]]) -> None:
         """Rebuild the Open Recent submenu from ``entries`` -- a
@@ -626,6 +704,22 @@ ORDER_ACTIONS: frozenset[str] = frozenset(key for key, _ in ORDER_SPECS)
 #: view-only, never saved.
 _ORDER_TOOLTIP = "Canvas stacking order only -- not saved in the session"
 
+#: Ordered ``(action key, label)`` pairs for the select-by-state block,
+#: appended after the stacking-order block.  Each replaces the current
+#: selection with every node in the named state and needs no selection
+#: of its own.
+SELECT_SPECS: tuple[tuple[str, str], ...] = (
+    ("select_stale", "Select Stale"),
+    ("select_cached", "Select Cached"),
+    ("select_evaluating", "Select Evaluating"),
+    ("select_errors", "Select Errors"),
+)
+
+#: :data:`SELECT_SPECS`'s keys, for the caller's action-key dispatch.
+SELECT_ACTIONS: frozenset[str] = frozenset(key for key, _ in SELECT_SPECS)
+
+_SELECT_TOOLTIP = "Select every node in this state (replaces the current selection)"
+
 
 def action_enablement(
     n_selected: int,
@@ -662,14 +756,15 @@ def action_enablement(
     selection entirely -- it evaluates every stale node, an explicit
     trigger never gated by Auto execution), so they alone stay
     enabled at ``n_selected == 0`` -- every other key is disabled
-    there.
+    there.  The four :data:`SELECT_SPECS` keys need no selection and are
+    always enabled.
     """
     if n_selected == 0:
         return {
             key: False
             for key, _ in (*ACTION_SPECS, *ORDER_SPECS)
             if key not in ("optimize_layout", "run")
-        } | {"optimize_layout": True, "run": True}
+        } | {"optimize_layout": True, "run": True} | dict.fromkeys(SELECT_ACTIONS, True)
     return {
         "evaluate": True,
         "run": True,
@@ -682,6 +777,7 @@ def action_enablement(
         "set_main_plotter": bool(main_plotter_candidate),
         "optimize_layout": True,
         **dict.fromkeys(ORDER_ACTIONS, True),
+        **dict.fromkeys(SELECT_ACTIONS, True),
     }
 
 
@@ -746,6 +842,8 @@ def build_actions_menu(
     on_holder: Callable[[str], None] | None = None,
     on_note: Callable[[], None] | None = None,
     note_present: bool = False,
+    on_favorite: Callable[[], None] | None = None,
+    favorite_label: str = "Add to Favorites",
 ) -> QMenu:
     """Build the shared node-actions menu.
 
@@ -777,6 +875,12 @@ def build_actions_menu(
     note_present : bool, optional
         Whether the target already hosts a note (at most one per
         host); only meaningful alongside ``on_note``.
+    on_favorite : callable, optional
+        ``on_favorite()`` -- when given, a separator and one entry
+        labeled ``favorite_label`` are appended last (the favorites
+        toggle for a node type, or "Add to Favorites…" for a group).
+    favorite_label : str, optional
+        The favorites entry's text.
 
     Notes
     -----
@@ -799,11 +903,24 @@ def build_actions_menu(
         on_action,
         dict.fromkeys((key for key, _ in ORDER_SPECS), _ORDER_TOOLTIP),
     )
+    menu.addSeparator()
+    _add_spec_actions(
+        menu,
+        SELECT_SPECS,
+        enablement,
+        on_action,
+        dict.fromkeys(SELECT_ACTIONS, _SELECT_TOOLTIP),
+    )
     if on_note is not None:
         menu.addSeparator()
         note_action = QAction("Delete Note" if note_present else "Add Note", menu)
-        note_action.triggered.connect(partial(_trigger_note, on_note))
+        note_action.triggered.connect(partial(_trigger_callback, on_note))
         menu.addAction(note_action)
+    if on_favorite is not None:
+        menu.addSeparator()
+        favorite_action = QAction(favorite_label, menu)
+        favorite_action.triggered.connect(partial(_trigger_callback, on_favorite))
+        menu.addAction(favorite_action)
     return menu
 
 
@@ -818,8 +935,8 @@ def _trigger_holder(
         on_holder(type_name)
 
 
-def _trigger_note(on_note: Callable[[], None], *_args: object) -> None:
-    on_note()
+def _trigger_callback(callback: Callable[[], None], *_args: object) -> None:
+    callback()
 
 
 # ---------------------------------------------------------------------------
@@ -917,6 +1034,41 @@ def _trigger_template_pick(
     on_pick(path)
 
 
+def _fill_favorites_menu(
+    menu: QMenu,
+    nodes: Sequence[str],
+    groups: Sequence[tuple[str, Path]],
+    on_node: Callable[[str], None],
+    on_group: Callable[[Path], None],
+) -> None:
+    """Fill ``menu`` with one action per favorite node type, a
+    separator, then one per favorite group ``(label, path)`` -- or the
+    disabled "(none)" placeholder when there are neither.  Shared by the
+    Favorites menu and the canvas menu's Favorites submenu."""
+    menu.clear()
+    if not nodes and not groups:
+        placeholder = QAction("(none)", menu)
+        placeholder.setEnabled(False)
+        menu.addAction(placeholder)
+        return
+    for type_name in nodes:
+        action = QAction(type_name, menu)
+        action.triggered.connect(partial(_trigger_node_pick, on_node, type_name))
+        menu.addAction(action)
+    if nodes and groups:
+        menu.addSeparator()
+    for label, path in groups:
+        action = QAction(label, menu)
+        action.triggered.connect(partial(_trigger_template_pick, on_group, path))
+        menu.addAction(action)
+
+
+def _trigger_node_pick(
+    on_node: Callable[[str], None], type_name: str, *_args: object
+) -> None:
+    on_node(type_name)
+
+
 def build_canvas_menu(
     registry: Registry[str, NodeSpec],
     on_add: Callable[[str], None],
@@ -927,6 +1079,9 @@ def build_canvas_menu(
     *,
     on_note: Callable[[], None] | None = None,
     on_layout: Callable[[], None] | None = None,
+    favorite_nodes: Sequence[str] = (),
+    favorite_groups: Sequence[tuple[str, Path]] = (),
+    favorites_shown: bool = False,
 ) -> QMenu:
     """The canvas background right-click menu (SCHEMA, "GUI surfaces"):
     the full Nodes tree, a separator, then Stock ▸ / Saved ▸ -- built
@@ -956,6 +1111,15 @@ def build_canvas_menu(
         appended last ("Optimize Layout" over the whole canvas --
         ``action_enablement``'s ``optimize_layout`` key
         is always enabled, so this entry carries no enablement check).
+    favorite_nodes : sequence of str, optional
+        The favorite node type names, listed first in the Favorites ▸
+        submenu (picks call ``on_add``).
+    favorite_groups : sequence of (str, Path), optional
+        The favorite group ``(label, path)`` pairs, listed after the
+        nodes (picks call ``on_template``).
+    favorites_shown : bool, optional
+        Add the Favorites ▸ submenu after Stock ▸ / Saved ▸ (a disabled
+        "(none)" when it has nothing to list).
     """
     menu = QMenu(parent)
     _fill_menu(menu, menu_tree(registry), on_add)
@@ -964,10 +1128,15 @@ def build_canvas_menu(
     _fill_template_menu(stock_menu, stock, on_template)
     saved_menu = menu.addMenu("Saved")
     _fill_template_menu(saved_menu, user, on_template)
+    if favorites_shown:
+        favorites_menu = menu.addMenu("Favorites")
+        _fill_favorites_menu(
+            favorites_menu, favorite_nodes, favorite_groups, on_add, on_template
+        )
     if on_note is not None:
         menu.addSeparator()
         note_action = QAction("Add Note", menu)
-        note_action.triggered.connect(partial(_trigger_note, on_note))
+        note_action.triggered.connect(partial(_trigger_callback, on_note))
         menu.addAction(note_action)
     if on_layout is not None:
         menu.addSeparator()
@@ -998,14 +1167,17 @@ def build_note_menu(
     """
     menu = QMenu(parent)
     delete_action = QAction("Delete Note", menu)
-    delete_action.triggered.connect(partial(_trigger_note, on_delete))
+    delete_action.triggered.connect(partial(_trigger_callback, on_delete))
     menu.addAction(delete_action)
     return menu
 
 
-def ask_name(parent: QWidget | None, title: str, label: str = "Name:") -> str | None:
+def ask_name(
+    parent: QWidget | None, title: str, label: str = "Name:", text: str = ""
+) -> str | None:
     """Prompt for a name: a plain :class:`~PySide6.QtWidgets.
-    QInputDialog` text prompt, ``title`` as the window title.
+    QInputDialog` text prompt, ``title`` as the window title and
+    ``text`` prefilled in the entry.
 
     Returns
     -------
@@ -1013,15 +1185,68 @@ def ask_name(parent: QWidget | None, title: str, label: str = "Name:") -> str | 
         The stripped, non-blank name, or ``None`` on Cancel or a
         blank/whitespace-only entry.
     """
-    name, ok = QInputDialog.getText(parent, title, label)
+    name, ok = QInputDialog.getText(parent, title, label, text=text)
     if ok and name.strip():
         return name.strip()
     return None
 
 
+def confirm_replace(parent: QWidget | None, path: Path, what: str) -> bool:
+    """Ask whether to overwrite the existing ``what`` (``"group"`` /
+    ``"template"``) at ``path``: Replace / Cancel, Cancel the default.
+
+    A **module attribute** (like ``session_ui.ask_discard``) so tests
+    monkeypatch ``menus.confirm_replace`` and stay headless -- the real
+    ``QMessageBox.exec()`` blocks on a live event loop.
+    """
+    box = QMessageBox(parent)
+    box.setWindowTitle(f"Replace {what.capitalize()}?")
+    box.setText(f"A {what} named \u201c{path.stem}\u201d already exists.")
+    box.setInformativeText(f"{path}\n\nReplace it?")
+    box.setIcon(QMessageBox.Icon.Warning)
+    replace_button = box.addButton("Replace", QMessageBox.ButtonRole.DestructiveRole)
+    cancel_button = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(cancel_button)
+    box.exec()
+    return box.clickedButton() is replace_button
+
+
+def ask_save_name(
+    parent: QWidget | None,
+    title: str,
+    target: Callable[[str], Path],
+    what: str,
+) -> str | None:
+    """:func:`ask_name`, then an overwrite check: ``target(name)`` is
+    the file the name would be saved to (names normalize, so distinct
+    spellings can land on one file); when it already exists the user is
+    asked via :func:`confirm_replace`, and a declined replace re-opens
+    the name prompt with the previous entry prefilled.
+
+    Returns
+    -------
+    str or None
+        The confirmed name, or ``None`` once the name prompt is
+        cancelled.
+    """
+    text = ""
+    while True:
+        name = ask_name(parent, title, text=text)
+        if name is None:
+            return None
+        path = target(name)
+        if not path.exists() or confirm_replace(parent, path, what):
+            return name
+        text = name
+
+
 def ask_group_name(parent: QWidget | None) -> str | None:
-    """Prompt for a group name ("Save Group…") -- see :func:`ask_name`."""
-    return ask_name(parent, "Save Group")
+    """Prompt for a group name ("Save Group…"): :func:`ask_save_name`
+    over ``PVA_HOME/groups``, confirming before an existing ``.pyvt``
+    of the same slug is replaced."""
+    return ask_save_name(
+        parent, "Save Group", lambda name: template_path(groups_dir(), name), "group"
+    )
 
 
 class GroupsMenu(QMenu):
@@ -1176,3 +1401,38 @@ class EditMenu(QMenu):
         self.redo_action.setText(
             f"Redo {self._history.redo_label}" if can_redo else "Redo"
         )
+
+
+def open_external_url(url: str) -> bool:
+    """Open ``url`` in the system browser; ``False`` when the desktop
+    could not.  The module-level seam tests monkeypatch."""
+    return bool(QDesktopServices.openUrl(QUrl(url)))
+
+
+class HelpMenu(QMenu):
+    """The Help menu: PyVisual Help, a separator, Report an Issue….
+
+    The entries only emit signals; ``views/menubar.py`` opens the
+    documentation and tracker URLs (:mod:`~_pva.views.branding`).
+
+    Signals
+    -------
+    helpRequested()
+        "PyVisual Help" was picked (or its shortcut pressed).
+    feedbackRequested()
+        "Report an Issue…" was picked.
+    """
+
+    helpRequested = Signal()
+    feedbackRequested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__("Help", parent)
+        help_action = QAction("PyVisual Help", self)
+        apply_shortcut(help_action, "help.docs")
+        help_action.triggered.connect(lambda *_a: self.helpRequested.emit())
+        self.addAction(help_action)
+        self.addSeparator()
+        feedback_action = QAction("Report an Issue…", self)
+        feedback_action.triggered.connect(lambda *_a: self.feedbackRequested.emit())
+        self.addAction(feedback_action)

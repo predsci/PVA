@@ -344,3 +344,30 @@ def test_fresh_node_has_no_function_selected_error_path():
     assert isinstance(out, Array)
     with pytest.raises(EvaluationError, match="not connected"):
         node("diff", "0").evaluate({})
+
+
+def _vector_grid_with_phi(comps, p):
+    ones = np.ones((3, 2, 4))
+    return GridDataset(
+        u.Quantity(R, u.R_sun),
+        u.Quantity(T, u.rad),
+        u.Quantity(p, u.rad),
+        {VECTOR_COMPONENTS[i]: u.Quantity(comps[i] * ones, u.G) for i in range(3)},
+    )
+
+
+def test_cross_accepts_round_off_next_to_zero_scale():
+    p = P.copy()
+    p[0] = 1e-9  # a remeshed phi next to the main mesh's exact zero
+    out = CrossNode().evaluate({"a": vector_grid((1.0, 0.0, 0.0)), "b": _vector_grid_with_phi((0.0, 1.0, 0.0), p)})
+    np.testing.assert_allclose(out.component("values_phi").value, 1.0)
+
+
+def test_cross_tolerance_failure_names_the_deviation():
+    p = P.copy()
+    p[0] = 0.5  # a fraction of a cell: a genuine mesh offset
+    with pytest.raises(EvaluationError) as info:
+        CrossNode().evaluate({"a": vector_grid((1.0, 0.0, 0.0)), "b": _vector_grid_with_phi((0.0, 1.0, 0.0), p)})
+    message = str(info.value)
+    assert "shapes agree" in message
+    assert "max deviation 0.5 rad at index 0" in message

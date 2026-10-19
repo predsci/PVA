@@ -950,28 +950,10 @@ class _CallbackOnlyPlotter(_StubPlotter):
         super().enable_mesh_picking(**kwargs)
 
 
-class _FakeMesh:
-    """A recording stand-in for a picked mesh's ``.points``. Mesh
-    picking's ``use_actor=True`` callback derives the points array
-    from the picked actor's own mapper/dataset, not a direct mesh
-    argument."""
-
-    def __init__(self, points) -> None:
-        self.points = np.asarray(points, dtype=float)
-
-
-class _FakeMapper:
-    def __init__(self, dataset: _FakeMesh) -> None:
-        self.dataset = dataset
-
-
 class _FakeActor:
-    """A recording stand-in for a picked ``pv.Actor`` -- only the
-    ``.mapper.dataset.points`` surface :class:`~_pva.views.viewport.
-    _PickArming`'s mesh-picking callback touches (``use_actor=True``)."""
-
-    def __init__(self, points) -> None:
-        self.mapper = _FakeMapper(_FakeMesh(points))
+    """A recording stand-in for a picked ``pv.Actor``: mesh picking
+    (``use_actor=True``) hands the callback the actor itself, which the
+    arming resolves to a Plot id and that Plot's source dataset."""
 
 
 def _camera_spec(**overrides):
@@ -981,7 +963,6 @@ def _camera_spec(**overrides):
         "node_id": 1,
         "position": None,
         "focal": None,
-        "up": None,
         "active": True,
     }
     fields.update(overrides)
@@ -1040,7 +1021,7 @@ class TestPickArmingApplyCamera:
 
 class TestPickArmingApplyCameraSphericalFrame:
     """On a ``"spherical"`` viewport (:attr:`_PickArming.frame`),
-    position/up/focal apply raw -- no ``spherical_to_cartesian`` --
+    position/focal apply raw -- no ``spherical_to_cartesian`` --
     and ``focus_mode``/``p_angle`` are ignored outright ("no
     transform anywhere")."""
 
@@ -1055,13 +1036,12 @@ class TestPickArmingApplyCameraSphericalFrame:
         # apply here.
         assert stub.camera.position == pytest.approx((1.0, 0.0, 0.0))
 
-    def test_up_and_focal_apply_raw(self):
+    def test_focal_applies_raw(self):
         from _pva.views.viewport import _PickArming
 
         stub = _StubPlotter()
         arming = _PickArming(stub, frame="spherical")
-        arming.apply_camera(_camera_spec(up=(0.0, 1.0, 0.0), focal=(2.0, 3.0, 4.0)))
-        assert stub.camera.up == pytest.approx((0.0, 1.0, 0.0))
+        arming.apply_camera(_camera_spec(focal=(2.0, 3.0, 4.0)))
         assert stub.camera.focal_point == pytest.approx((2.0, 3.0, 4.0))
 
     def test_los_focus_mode_is_a_noop_not_an_exception(self):
@@ -1096,7 +1076,7 @@ class TestPickArmingApplyCameraSphericalFrame:
 
 class TestPickArmingApplyCameraFocusModes:
     """The one documented apply order (``apply_camera``'s docstring)
-    -- position; solar north (or a trackball restore); up + p-angle;
+    -- position; solar north (or a trackball restore); p-angle;
     then the focus source (explicit / los / fov)."""
 
     def test_explicit_mode_unaffected_by_the_new_fields(self):
@@ -1607,25 +1587,34 @@ class TestPickArmingTargetFiltering:
         np.testing.assert_array_equal(received[0].hit, [0])
 
     def test_mesh_pick_matching_target_is_delivered(self):
+        from _pva.base.picking import MeshPick
         from _pva.views.viewport import _PickArming
 
         stub = _StubPlotter()
-        actor = _FakeActor([[1.0, 2.0, 3.0]])
-        arming = _PickArming(stub, node_for_actor=lambda a: 7 if a is actor else None)
+        actor = _FakeActor()
+        dataset = object()
+        arming = _PickArming(
+            stub,
+            node_for_actor=lambda a: 7 if a is actor else None,
+            source_for=lambda node_id: dataset if node_id == 7 else None,
+        )
         received = []
         arming.set_pick_chords({"none": ("mesh", received.append, {}, 7)})
         picked = stub.mesh_picking_calls[-1]["callback"]
         picked(actor)
         assert len(received) == 1
-        np.testing.assert_array_equal(received[0].points, [[1.0, 2.0, 3.0]])
-        np.testing.assert_array_equal(received[0].hit, [0])
+        assert isinstance(received[0], MeshPick)
+        assert received[0].node_id == 7
+        assert received[0].data is dataset
 
     def test_mesh_pick_mismatched_target_is_ignored(self):
         from _pva.views.viewport import _PickArming
 
         stub = _StubPlotter()
-        actor = _FakeActor([[1.0, 2.0, 3.0]])
-        arming = _PickArming(stub, node_for_actor=lambda a: 99)
+        actor = _FakeActor()
+        arming = _PickArming(
+            stub, node_for_actor=lambda a: 99, source_for=lambda node_id: object()
+        )
         received = []
         arming.set_pick_chords({"none": ("mesh", received.append, {}, 7)})
         picked = stub.mesh_picking_calls[-1]["callback"]
@@ -1636,15 +1625,52 @@ class TestPickArmingTargetFiltering:
         from _pva.views.viewport import _PickArming
 
         stub = _StubPlotter()
-        actor = _FakeActor([[4.0, 5.0, 6.0]])
-        arming = _PickArming(stub)  # no node_for_actor; target=None ("any")
+        actor = _FakeActor()
+        dataset = object()
+        arming = _PickArming(
+            stub, node_for_actor=lambda a: 3, source_for=lambda node_id: dataset
+        )
         received = []
         arming.set_pick_chords({"none": ("mesh", received.append, {}, None)})
         picked = stub.mesh_picking_calls[-1]["callback"]
         picked(actor)
         assert len(received) == 1
-        np.testing.assert_array_equal(received[0].points, [[4.0, 5.0, 6.0]])
-        np.testing.assert_array_equal(received[0].hit, [0])
+        assert received[0].node_id == 3
+        assert received[0].data is dataset
+
+    def test_mesh_pick_on_an_actor_no_plot_owns_fires_nothing(self):
+        from _pva.views.viewport import _PickArming
+
+        stub = _StubPlotter()
+        arming = _PickArming(
+            stub, node_for_actor=lambda a: None, source_for=lambda node_id: object()
+        )
+        received = []
+        arming.set_pick_chords({"none": ("mesh", received.append, {}, None)})
+        stub.mesh_picking_calls[-1]["callback"](_FakeActor())
+        assert received == []
+
+    def test_mesh_pick_on_a_plot_with_no_source_fires_nothing(self):
+        from _pva.views.viewport import _PickArming
+
+        stub = _StubPlotter()
+        arming = _PickArming(
+            stub, node_for_actor=lambda a: 5, source_for=lambda node_id: None
+        )
+        received = []
+        arming.set_pick_chords({"none": ("mesh", received.append, {}, None)})
+        stub.mesh_picking_calls[-1]["callback"](_FakeActor())
+        assert received == []
+
+    def test_mesh_pick_without_injected_resolvers_fires_nothing(self):
+        from _pva.views.viewport import _PickArming
+
+        stub = _StubPlotter()
+        arming = _PickArming(stub)
+        received = []
+        arming.set_pick_chords({"none": ("mesh", received.append, {}, None)})
+        stub.mesh_picking_calls[-1]["callback"](_FakeActor())
+        assert received == []
 
 
 class TestPickArmingPickThrough:
@@ -1843,14 +1869,19 @@ class TestPickArmingPickThrough:
         np.testing.assert_array_equal(received[0].points, [[1.0, 2.0, 3.0]])
         np.testing.assert_array_equal(received[0].hit, [0])
 
-    def test_mesh_pick_through_concatenates_every_crossed_mesh_nearest_first(self):
+    def test_mesh_pick_through_fires_the_nearest_crossed_plots_dataset(self):
         from _pva.views.viewport import _PickArming
 
         stub = _StubPlotter()
         stub.camera.position = (0.0, 0.0, 10.0)
-        near_actor = _FakeActor([[0.0, 0.0, 1.0], [0.1, 0.0, 1.0], [0.2, 0.0, 1.0]])
-        far_actor = _FakeActor([[0.0, 0.0, -4.0], [0.1, 0.0, -4.0]])
-        arming = _PickArming(stub)
+        near_actor, far_actor = _FakeActor(), _FakeActor()
+        owners = {id(near_actor): 1, id(far_actor): 2}
+        sources = {1: "near-data", 2: "far-data"}
+        arming = _PickArming(
+            stub,
+            node_for_actor=lambda a: owners.get(id(a)),
+            source_for=sources.get,
+        )
         received = []
         arming.set_pick_chords(
             {"none": ("mesh", received.append, {"pick_through": True}, None)}
@@ -1862,19 +1893,42 @@ class TestPickArmingPickThrough:
         picked = stub.mesh_picking_calls[-1]["callback"]
         picked(near_actor)
         assert len(received) == 1
-        hits = received[0]
-        assert hits.points.shape == (5, 3)
-        np.testing.assert_array_equal(hits.hit, [0, 0, 0, 1, 1])
+        assert received[0].node_id == 1
+        assert received[0].data == "near-data"
 
-    def test_mesh_pick_through_target_keeps_only_the_target_mesh(self):
+    def test_mesh_pick_through_skips_a_nearer_actor_no_plot_owns(self):
         from _pva.views.viewport import _PickArming
 
         stub = _StubPlotter()
         stub.camera.position = (0.0, 0.0, 10.0)
-        near_actor = _FakeActor([[0.0, 0.0, 1.0]])
-        far_actor = _FakeActor([[0.0, 0.0, -4.0]])
+        near_actor, far_actor = _FakeActor(), _FakeActor()
         arming = _PickArming(
-            stub, node_for_actor=lambda a: 7 if a is far_actor else None
+            stub,
+            node_for_actor=lambda a: 2 if a is far_actor else None,
+            source_for={2: "far-data"}.get,
+        )
+        received = []
+        arming.set_pick_chords(
+            {"none": ("mesh", received.append, {"pick_through": True}, None)}
+        )
+        picker = _StubPicker()
+        picker._props = [far_actor, near_actor]
+        picker._positions = [(0.0, 0.0, -4.0), (0.0, 0.0, 1.0)]
+        stub.iren.picker = picker
+        stub.mesh_picking_calls[-1]["callback"](near_actor)
+        assert [r.data for r in received] == ["far-data"]
+
+    def test_mesh_pick_through_target_keeps_only_the_targets_plot(self):
+        from _pva.views.viewport import _PickArming
+
+        stub = _StubPlotter()
+        stub.camera.position = (0.0, 0.0, 10.0)
+        near_actor, far_actor = _FakeActor(), _FakeActor()
+        owners = {id(near_actor): 1, id(far_actor): 7}
+        arming = _PickArming(
+            stub,
+            node_for_actor=lambda a: owners.get(id(a)),
+            source_for={1: "near-data", 7: "far-data"}.get,
         )
         received = []
         arming.set_pick_chords(
@@ -1884,21 +1938,20 @@ class TestPickArmingPickThrough:
         picker._props = [far_actor, near_actor]
         picker._positions = [(0.0, 0.0, -4.0), (0.0, 0.0, 1.0)]
         stub.iren.picker = picker
-        picked = stub.mesh_picking_calls[-1]["callback"]
-        picked(near_actor)
+        stub.mesh_picking_calls[-1]["callback"](near_actor)
         assert len(received) == 1
-        hits = received[0]
-        np.testing.assert_array_equal(hits.points, [[0.0, 0.0, -4.0]])
-        np.testing.assert_array_equal(hits.hit, [0])
+        assert received[0].node_id == 7
+        assert received[0].data == "far-data"
 
     def test_mesh_pick_through_target_absent_fires_nothing(self):
         from _pva.views.viewport import _PickArming
 
         stub = _StubPlotter()
         stub.camera.position = (0.0, 0.0, 10.0)
-        near_actor = _FakeActor([[0.0, 0.0, 1.0]])
-        far_actor = _FakeActor([[0.0, 0.0, -4.0]])
-        arming = _PickArming(stub, node_for_actor=lambda a: 99)
+        near_actor, far_actor = _FakeActor(), _FakeActor()
+        arming = _PickArming(
+            stub, node_for_actor=lambda a: 99, source_for=lambda node_id: object()
+        )
         received = []
         arming.set_pick_chords(
             {"none": ("mesh", received.append, {"pick_through": True}, 7)}
@@ -1907,8 +1960,7 @@ class TestPickArmingPickThrough:
         picker._props = [far_actor, near_actor]
         picker._positions = [(0.0, 0.0, -4.0), (0.0, 0.0, 1.0)]
         stub.iren.picker = picker
-        picked = stub.mesh_picking_calls[-1]["callback"]
-        picked(near_actor)
+        stub.mesh_picking_calls[-1]["callback"](near_actor)
         assert received == []
 
     def test_mesh_pick_through_without_a_multi_hit_picker_uses_the_picked_actor(self):
@@ -1916,17 +1968,20 @@ class TestPickArmingPickThrough:
 
         stub = _StubPlotter()
         stub.iren.picker = _SingleHitPicker()
-        actor = _FakeActor([[1.0, 2.0, 3.0]])
-        arming = _PickArming(stub)
+        actor = _FakeActor()
+        arming = _PickArming(
+            stub,
+            node_for_actor=lambda a: 4 if a is actor else None,
+            source_for={4: "picked-data"}.get,
+        )
         received = []
         arming.set_pick_chords(
             {"none": ("mesh", received.append, {"pick_through": True}, None)}
         )
-        picked = stub.mesh_picking_calls[-1]["callback"]
-        picked(actor)
+        stub.mesh_picking_calls[-1]["callback"](actor)
         assert len(received) == 1
-        np.testing.assert_array_equal(received[0].points, [[1.0, 2.0, 3.0]])
-        np.testing.assert_array_equal(received[0].hit, [0])
+        assert received[0].node_id == 4
+        assert received[0].data == "picked-data"
 
     def test_arm_pick_one_shot_still_hands_back_a_plain_triple(self):
         from _pva.views.viewport import _PickArming
@@ -2323,6 +2378,76 @@ class _StubVolumeActor:
         return _NoOpacityProperty()
 
 
+class TestPlotViewportSourceSpecs:
+    """``PlotViewport`` keeps the committed spec beside each actor so a
+    mesh pick can fire the Plot's source dataset (``source_for``)."""
+
+    @staticmethod
+    def _viewport():
+        from _pva.views.viewport import PlotViewport
+
+        stub = _make_stub_widget_plotter()
+        stub.add_volume_dataset = lambda *args, **kwargs: _StubVolumeActor()
+        return PlotViewport(plotter=stub), stub
+
+    @staticmethod
+    def _spec(node_id=1, visible=True):
+        from _pva.base.dataset import VolumeDataset
+        from _pva.base.nodes.leaves import RenderSpec
+
+        vol = VolumeDataset(
+            u.Quantity([0.0, 0.0, 0.0], u.R_sun),
+            u.Quantity([0.1, 0.1, 0.1], u.R_sun),
+            {"br": u.Quantity(np.ones((2, 2, 2)), u.G)},
+        )
+        return RenderSpec(node_id, "add_volume_dataset", vol, visible=visible), vol
+
+    def test_execute_spec_records_the_spec_and_source_for_returns_its_data(
+        self, offscreen_qapp
+    ):
+        view, _stub = self._viewport()
+        spec, vol = self._spec()
+        view.execute_spec(spec)
+        assert view._specs[1] is spec
+        assert view.source_for(1) is vol
+
+    def test_source_for_unknown_node_is_none(self, offscreen_qapp):
+        view, _stub = self._viewport()
+        assert view.source_for(42) is None
+
+    def test_an_invisible_spec_leaves_no_entry(self, offscreen_qapp):
+        view, _stub = self._viewport()
+        spec, _vol = self._spec(visible=False)
+        view.execute_spec(spec)
+        assert view.source_for(1) is None
+
+    def test_an_invisible_recommit_drops_the_previous_entry(self, offscreen_qapp):
+        view, _stub = self._viewport()
+        view.execute_spec(self._spec()[0])
+        view.execute_spec(self._spec(visible=False)[0])
+        assert view.source_for(1) is None
+
+    def test_remove_actor_drops_the_spec(self, offscreen_qapp):
+        view, _stub = self._viewport()
+        view.execute_spec(self._spec()[0])
+        view.remove_actor(1)
+        assert view.source_for(1) is None
+
+    def test_drop_node_drops_the_spec(self, offscreen_qapp):
+        view, _stub = self._viewport()
+        view.execute_spec(self._spec()[0])
+        view.drop_node(1)
+        assert view.source_for(1) is None
+
+    def test_clear_scene_drops_every_spec(self, offscreen_qapp):
+        view, _stub = self._viewport()
+        view.execute_spec(self._spec(1)[0])
+        view.execute_spec(self._spec(2)[0])
+        view.clear_scene()
+        assert view.source_for(1) is None
+        assert view.source_for(2) is None
+
+
 class TestExecuteSpecVolumeOpacityGuard:
     """``execute_spec``/``_apply_pending`` tolerate an actor whose
     property lacks ``GetOpacity``/``SetOpacity`` (a dataset(volume)
@@ -2371,6 +2496,57 @@ class TestExecuteSpecVolumeOpacityGuard:
         view._apply_pending(1, True)  # must not raise; no-op
 
         assert stub.render_calls == renders_before
+
+
+class TestMarkFitted:
+    """``mark_fitted`` keeps a restored camera: the next actor does not
+    refit, and pyvista's ``camera_set`` flag is raised."""
+
+    def test_next_execute_spec_passes_reset_camera_false(self, offscreen_qapp):
+        from _pva.base.dataset import VolumeDataset
+        from _pva.base.nodes.leaves import RenderSpec
+        from _pva.views.viewport import PlotViewport
+
+        stub = _make_stub_widget_plotter()
+        seen: list[dict] = []
+
+        def add(*args, **kwargs):
+            seen.append(kwargs)
+            return _StubVolumeActor()
+
+        stub.add_volume_dataset = add
+        view = PlotViewport(plotter=stub)
+        view.mark_fitted()
+        assert stub.camera_set is True
+        vol = VolumeDataset(
+            u.Quantity([0.0, 0.0, 0.0], u.R_sun),
+            u.Quantity([0.1, 0.1, 0.1], u.R_sun),
+            {"br": u.Quantity(np.ones((2, 2, 2)), u.G)},
+        )
+        view.execute_spec(RenderSpec(1, "add_volume_dataset", vol))
+        assert seen[0]["reset_camera"] is False
+
+    def test_unmarked_first_actor_resets_camera(self, offscreen_qapp):
+        from _pva.base.dataset import VolumeDataset
+        from _pva.base.nodes.leaves import RenderSpec
+        from _pva.views.viewport import PlotViewport
+
+        stub = _make_stub_widget_plotter()
+        seen: list[dict] = []
+
+        def add(*args, **kwargs):
+            seen.append(kwargs)
+            return _StubVolumeActor()
+
+        stub.add_volume_dataset = add
+        view = PlotViewport(plotter=stub)
+        vol = VolumeDataset(
+            u.Quantity([0.0, 0.0, 0.0], u.R_sun),
+            u.Quantity([0.1, 0.1, 0.1], u.R_sun),
+            {"br": u.Quantity(np.ones((2, 2, 2)), u.G)},
+        )
+        view.execute_spec(RenderSpec(1, "add_volume_dataset", vol))
+        assert seen[0]["reset_camera"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -2955,7 +3131,6 @@ class TestSetLosViewEmbedded:
             node_id=1,
             position=None,
             focal=None,
-            up=None,
             active=True,
             focus_mode="fov",
             los_view=None,
@@ -3561,8 +3736,8 @@ class TestPickThroughOffscreen:
             "np.testing.assert_array_equal(targeted[0].hit, [0])\n"
             "np.testing.assert_allclose(targeted[0].points[0], [0.0, 0.0, -3.5], atol=0.05)\n"
             "\n"
-            "n_near = near.mapper.dataset.points.shape[0]\n"
-            "n_far = far.mapper.dataset.points.shape[0]\n"
+            "sources = {'far': 'FAR-DATA', 'near': 'NEAR-DATA'}\n"
+            "arming._source_for = sources.get\n"
             "\n"
             "mesh_hits = []\n"
             "arming.set_pick_chords({\n"
@@ -3571,9 +3746,17 @@ class TestPickThroughOffscreen:
             "})\n"
             "plotter.iren.picker.Pick(cx, cy, 0, plotter.renderer)\n"
             "assert len(mesh_hits) == 1, mesh_hits\n"
-            "assert mesh_hits[0].points.shape[0] == n_near + n_far\n"
-            "expected_hit = [0] * n_near + [1] * n_far\n"
-            "np.testing.assert_array_equal(mesh_hits[0].hit, expected_hit)\n"
+            "assert mesh_hits[0].node_id == 'near'\n"
+            "assert mesh_hits[0].data == 'NEAR-DATA'\n"
+            "\n"
+            "mesh_far = []\n"
+            "arming.set_pick_chords({\n"
+            "    'none': ('mesh', mesh_far.append,\n"
+            "             {'picker': 'cell', 'pick_through': True}, 'far'),\n"
+            "})\n"
+            "plotter.iren.picker.Pick(cx, cy, 0, plotter.renderer)\n"
+            "assert len(mesh_far) == 1, mesh_far\n"
+            "assert mesh_far[0].data == 'FAR-DATA'\n"
             "\n"
             "mesh_off = []\n"
             "arming.set_pick_chords({\n"
@@ -3582,8 +3765,7 @@ class TestPickThroughOffscreen:
             "})\n"
             "plotter.iren.picker.Pick(cx, cy, 0, plotter.renderer)\n"
             "assert len(mesh_off) == 1, mesh_off\n"
-            "assert mesh_off[0].points.shape[0] == n_near\n"
-            "np.testing.assert_array_equal(mesh_off[0].hit, np.zeros(n_near))\n"
+            "assert mesh_off[0].data == 'NEAR-DATA'\n"
             "\n"
             "plotter.close()\n"
             "print('OK')\n"

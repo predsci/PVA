@@ -20,7 +20,7 @@ from _pva.base.recents import (
 
 class TestDefaultPath:
     def test_default_path_is_under_pva_home(self, pva_home: Path) -> None:
-        assert recents_path() == pva_home / RECENTS_FILENAME
+        assert recents_path() == pva_home / "user-settings" / RECENTS_FILENAME
 
 
 class TestLoadRecents:

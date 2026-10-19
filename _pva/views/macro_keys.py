@@ -12,7 +12,8 @@ equal regardless of how it was typed/cased.
 :func:`reserved_macro_keys` is the Macro editor's builder-time refusal
 check: an empty combo, a combo :mod:`.keymap`'s ``KEYMAP`` already
 owns, a Ctrl/⌘+digit (reserved for chorded picking, SCHEMA § Plotter),
-or a combo the pyvista/VTK plotter itself already answers to
+a bare ``1``-``9`` (saved camera view recall), or a combo the
+pyvista/VTK plotter itself already answers to
 (:data:`~.keymap.PLOTTER_BINDINGS` -- macros must never shadow the
 viewport's own bindings).  :func:`macro_problem` runs the very same
 check against an already-*stored* macro's ``keys`` (a session-loaded
@@ -226,13 +227,19 @@ def _is_reserved_pick_chord(normalized: str) -> bool:
     return tail.isdigit()
 
 
+#: The bare digits a viewport reserves for saved camera view recall
+#: (``views/view_recall.py``).
+_RECALL_DIGITS = frozenset("123456789")
+
+
 def reserved_macro_keys(text: str) -> str | None:
     """Why ``text`` cannot be bound as a macro combo, or ``None`` when
     it is fine.
 
     Refuses (in order): an empty/blank combo; one already owned by
     :data:`~.keymap.KEYMAP` (a window shortcut); a Ctrl/⌘+digit
-    (chorded picking); one the pyvista/VTK plotter itself already
+    (chorded picking); a bare ``1``-``9`` (saved camera view recall);
+    one the pyvista/VTK plotter itself already
     answers to (:data:`~.keymap.PLOTTER_BINDINGS`) -- this covers a
     bare ``Wheel Up``/``Wheel Down`` too (an unmodified wheel notch
     always zooms), so a wheel macro needs a modifier.
@@ -248,6 +255,8 @@ def reserved_macro_keys(text: str) -> str | None:
         return f"{normalized} is the {label} shortcut"
     if _is_reserved_pick_chord(normalized):
         return "⌘+digits are reserved for chorded picking"
+    if normalized in _RECALL_DIGITS:
+        return f"{normalized} is reserved: 1-9 recall saved camera views"
     for keys, description in keymap.PLOTTER_BINDINGS:
         if keys == normalized:
             return f"{normalized} is a built-in viewport binding ({description})"

@@ -15,6 +15,11 @@ class TestStyleSpecsVocabulary:
         for spec in STYLE_SPECS:
             style.style_default(spec.section, spec.key)  # raises on a bad key
 
+    def test_grid_switches_are_not_style_rows(self):
+        keys = {(spec.section, spec.key) for spec in STYLE_SPECS}
+        for key in ("show_grid", "snap_nodes", "snap_links"):
+            assert ("app", key) not in keys
+
     def test_every_spec_tab_is_a_known_tab(self):
         for spec in STYLE_SPECS:
             assert spec.tab in STYLE_TABS, spec

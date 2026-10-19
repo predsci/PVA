@@ -1,4 +1,4 @@
-"""Pure, Qt-free helpers behind the Capture menu (SCHEMA, "Capture").
+"""Pure, Qt-free helpers behind the File ▸ Export submenu (SCHEMA, "Capture").
 
 Kept separate from :mod:`~_pva.views.capture_ui` (which owns the Qt
 menu/dialogs) so the filename/settings-resolution logic is headless-

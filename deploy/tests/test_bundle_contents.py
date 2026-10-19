@@ -19,7 +19,8 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
-#: One build per selected --arch lands at pva-deploy/<arch>/dist/PVA.app.
+#: One build per selected --arch/--variant lands at
+#: pva-deploy/<arch>-<variant>/dist/PVA.app.
 #: Parametrized over whatever has actually been built; skipped (empty
 #: parametrize) when none have.
 DIST_APPS = sorted(REPO_ROOT.glob("pva-deploy/*/dist/PVA.app"))
@@ -108,6 +109,12 @@ def test_bundle_contains_stock_templates_and_bundle_id(dist_app):
     with info_plist_path.open("rb") as f:
         info = plistlib.load(f)
     assert info.get("CFBundleIdentifier") == "com.predsci.pva"
+
+    # The plist floor tracks the folder's variant token (<arch>-<variant>).
+    variant = dist_app.parent.parent.name.rsplit("-", 1)[-1]
+    expected_floor = {"macos12": "12.0", "macos15": "15.0"}.get(variant)
+    if expected_floor is not None:
+        assert info.get("LSMinimumSystemVersion") == expected_floor
 
     # File associations: a .pyv opens directly, an .hdf/.h5 seeds the
     # First Axis Slice template (_pva/views/launch.py owns the runtime side).
@@ -238,8 +245,59 @@ def test_env_recipes_pin_lgpl_ffmpeg():
     and the dev recipe keeps the two envs' behavior matched."""
     root_env_text = (REPO_ROOT / "environment.yml").read_text()
     deploy_env_text = (REPO_ROOT / "deploy" / "environment.yml").read_text()
+    macos12_env_text = (REPO_ROOT / "deploy" / "environment-macos12.yml").read_text()
     assert "ffmpeg=*=lgpl*" in root_env_text
     assert "ffmpeg=*=lgpl*" in deploy_env_text
+    assert "ffmpeg=*=lgpl*" in macos12_env_text
+
+
+def _recipe_lines(path: Path) -> list[str]:
+    """Recipe lines with comments stripped and blank lines dropped."""
+    lines = []
+    for raw in path.read_text().splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if line.strip():
+            lines.append(line)
+    return lines
+
+
+def test_env_recipes_differ_only_in_pyside6_pin():
+    """The macos12 recipe is a hand-synced twin of the macos15 one: only
+    the env name and the pyside6 pin may differ."""
+    current = _recipe_lines(REPO_ROOT / "deploy" / "environment.yml")
+    legacy = _recipe_lines(REPO_ROOT / "deploy" / "environment-macos12.yml")
+    assert len(current) == len(legacy)
+    differing = [(a, b) for a, b in zip(current, legacy) if a != b]
+    assert differing == [
+        ("name: pyvisual-apps-deploy", "name: pyvisual-apps-deploy-macos12"),
+        ("    - pyside6==6.11.1", "    - pyside6==6.9.3"),
+    ]
+
+
+def test_env_recipes_agree_on_pyvista_and_vtk_pins():
+    """pyvista and vtk are pinned identically in the dev recipe and both
+    deploy recipes, so every env and bundle renders with the same stack."""
+    recipes = [
+        REPO_ROOT / "environment.yml",
+        REPO_ROOT / "deploy" / "environment.yml",
+        REPO_ROOT / "deploy" / "environment-macos12.yml",
+    ]
+    pins = []
+    for path in recipes:
+        lines = _recipe_lines(path)
+        found = sorted(
+            line.strip() for line in lines if line.strip().startswith(("- pyvista==", "- vtk=="))
+        )
+        assert len(found) == 2, f"{path}: expected a pyvista and a vtk pin, got {found}"
+        pins.append(found)
+    assert pins[0] == pins[1] == pins[2]
+
+
+def test_spec_reads_min_macos_from_env():
+    spec_text = (REPO_ROOT / "deploy" / "pva.spec").read_text()
+    assert 'os.environ.get("PVA_MIN_MACOS"' in spec_text
+    assert '"LSMinimumSystemVersion": PVA_MIN_MACOS' in spec_text
+    assert '"LSMinimumSystemVersion": "1' not in spec_text
 
 
 try:

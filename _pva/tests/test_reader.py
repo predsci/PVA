@@ -19,7 +19,13 @@ import psi_io
 import pytest
 
 from _pva.base import GridDataset, StackDataset
-from _pva.base.engines.reader import MODES, ReaderEngine, _place_by_name
+from _pva.base.engines.reader import (
+    MODES,
+    ReaderEngine,
+    ReaderMetadata,
+    _place_by_name,
+    format_mesh,
+)
 from _pva.base.engines.table import TableEngine
 from _pva.base import EngineError, EvaluationError
 from _pva.base.nodes.abc import Kind
@@ -476,6 +482,71 @@ class TestVSlice:
         with pytest.raises(EngineError, match="no unit metadata"):
             engine.call("vslice", r=u.Quantity([1.2, 1.6], u.km))
 
+    def test_point_window_interpolates(self, raw3d):
+        out = ReaderEngine(raw3d, axes="r,t,p").call("vslice", r=(1.1, 1.1))
+        assert out.shape == (1, 4, 3)
+        np.testing.assert_allclose(out.r.value, [1.1])
+        np.testing.assert_allclose(
+            out.component("values").value, F3[0:1] + 0.4 * (F3[1:2] - F3[0:1])
+        )
+
+    def test_point_window_on_grid_point(self, raw3d):
+        out = ReaderEngine(raw3d, axes="r,t,p").call("vslice", r=(1.25, 1.25))
+        assert out.shape == (1, 4, 3)
+        np.testing.assert_allclose(out.r.value, [1.25])
+        np.testing.assert_allclose(out.component("values").value, F3[1:2])
+
+    def test_two_point_axes(self, raw3d):
+        out = ReaderEngine(raw3d, axes="r,t,p").call(
+            "vslice", r=(1.1, 1.1), t=(0.5, 0.5)
+        )
+        assert out.shape == (1, 1, 3)
+        wr = 0.4
+        wt = 0.5  # T3 step is 1.0
+        expected = np.zeros((1, 1, 3))
+        for ir, fr in ((0, 1 - wr), (1, wr)):
+            for it, ft in ((0, 1 - wt), (1, wt)):
+                expected += fr * ft * F3[ir : ir + 1, it : it + 1, :]
+        np.testing.assert_allclose(out.component("values").value, expected)
+
+    def test_point_window_out_of_range_clamps(self, raw3d):
+        engine = ReaderEngine(raw3d, axes="r,t,p")
+        low = engine.call("vslice", r=(0.5, 0.5))
+        assert low.shape == (1, 4, 3)
+        np.testing.assert_allclose(low.component("values").value, F3[0:1])
+        np.testing.assert_allclose(low.r.value, [1.0])
+        high = engine.call("vslice", r=(3.0, 3.0))
+        np.testing.assert_allclose(high.component("values").value, F3[4:5])
+        np.testing.assert_allclose(high.r.value, [2.0])
+
+    def test_point_window_scales_false(self, raw3d):
+        out = ReaderEngine(raw3d, axes="r,t,p").call(
+            "vslice", r=(1.1, 1.1), scales=False
+        )
+        assert isinstance(out, Array)
+        assert out.shape == (1, 4, 3)
+        np.testing.assert_allclose(
+            out.quantity.value, F3[0:1] + 0.4 * (F3[1:2] - F3[0:1])
+        )
+
+    def test_non_point_window_still_covers(self, raw3d):
+        out = ReaderEngine(raw3d, axes="r,t,p").call("vslice", r=(1.1, 1.3))
+        assert out.shape == (3, 4, 3)
+
+    def test_point_window_descending_scale(self, tmp_path):
+        path = tmp_path / "desc.h5"
+        _write_raw(
+            path,
+            F3[::-1].copy(),
+            {0: ("r_scale", R3[::-1].copy()), 1: ("t_scale", T3), 2: ("p_scale", P3)},
+        )
+        out = ReaderEngine(path, axes="r,t,p").call("vslice", r=(1.1, 1.1))
+        assert out.shape == (1, 4, 3)
+        np.testing.assert_allclose(out.r.value, [1.1])
+        np.testing.assert_allclose(
+            out.component("values").value, F3[0:1] + 0.4 * (F3[1:2] - F3[0:1])
+        )
+
 
 # ---------------------------------------------------------------------------
 # Engine: MAS mode (staggering, units, remesh per call)
@@ -531,6 +602,52 @@ class TestMASMode:
         out_rad = engine.call("vslice", p=(np.pi / 2.0, 3.0 * np.pi / 2.0))
         np.testing.assert_allclose(out_deg.p.value, out_rad.p.value)
         assert out_deg.p.size < P_MAS.size
+
+    def test_vslice_point_window(self, synthetic_mas_br):
+        engine = ReaderEngine(synthetic_mas_br, mode="mas")
+        out = engine.call("vslice", r=(1.25, 1.25))
+        assert out.shape == (1, 4, 5)
+        np.testing.assert_allclose(out.r.value, [1.25])
+        np.testing.assert_allclose(
+            out.component("values").value,
+            0.75 * F_MAS[1:2] + 0.25 * F_MAS[2:3],
+        )
+
+    def test_vslice_point_window_units(self, synthetic_mas_br):
+        engine = ReaderEngine(synthetic_mas_br, mode="mas")
+        plain = engine.call("vslice", r=(1.25, 1.25))
+        quant = engine.call(
+            "vslice", r=u.Quantity([1.25, 1.25], psi_io.PSI_rsun)
+        )
+        np.testing.assert_allclose(
+            quant.component("values").value, plain.component("values").value
+        )
+        np.testing.assert_allclose(quant.r.value, [1.25])
+        deg = engine.call("vslice", p=u.Quantity([90.0, 90.0], u.deg))
+        rad = engine.call("vslice", p=(np.pi / 2.0, np.pi / 2.0))
+        assert deg.shape[2] == 1
+        np.testing.assert_allclose(deg.p.value, rad.p.value)
+        np.testing.assert_allclose(
+            deg.component("values").value, rad.component("values").value
+        )
+
+    def test_mas_vslice_point_window_reaches_psi_io_as_scalar(
+        self, synthetic_mas_br
+    ):
+        engine = ReaderEngine(synthetic_mas_br, mode="mas")
+        engine.build()
+        reader = engine._reader
+        real_vslice = reader.vslice
+        vslice_args = []
+
+        def spy_vslice(*args, **kwargs):
+            vslice_args.append(args)
+            return real_vslice(*args, **kwargs)
+
+        reader.vslice = spy_vslice
+        engine.call("vslice", r=(1.25, 1.25))
+        assert vslice_args[0][0] == 1.25
+        assert not isinstance(vslice_args[0][0], tuple)
 
     def test_vslice_bad_unit_raises(self, synthetic_mas_br):
         engine = ReaderEngine(synthetic_mas_br, mode="mas")
@@ -965,6 +1082,7 @@ class TestFileSourceMixin:
             "path",
             "psi-data-utils",
             "directory",
+            "psi-data-utils-run",
         ]
         assert node.params["source"].value == "path"
         assert node.params["path"].kind is ParamKind.PATH
@@ -1064,6 +1182,196 @@ class TestFileSourceMixin:
         assert node.params["path"].is_blank  # never written by a download
 
 
+class TestPsiRunSource:
+    """MAS File's ``psi-data-utils-run`` source: a directory set over a
+    psi-data-utils run's cache folder."""
+
+    _KEYS = (
+        "run/cor/mhd/br002.h5",
+        "run/cor/mhd/rho002.h5",
+        "run/cor/pfss/br.h5",
+        "run/hel/mhd/vr002.h5",
+    )
+
+    @pytest.fixture(autouse=True)
+    def _fake_registry(self, monkeypatch):
+        datafiles.reset_catalog()
+        monkeypatch.setattr(datafiles, "registry_keys", lambda: self._KEYS)
+        yield
+        datafiles.reset_catalog()
+
+    @pytest.fixture()
+    def data_root(self, monkeypatch, tmp_path):
+        import _pva.base.nodes.readers as readers_mod
+        from _pva.base.settings import Settings
+
+        settings = Settings(tmp_path / "settings.yaml")
+        root = tmp_path / "data"
+        settings.set("data.directory", str(root))
+        monkeypatch.setattr(readers_mod, "get_settings", lambda: settings)
+        return root
+
+    @staticmethod
+    def _run_node(*quantities: str) -> MASFileNode:
+        node = MASFileNode()
+        node.params.set("source", "psi-data-utils-run")
+        node.params.set("dataset", "MAS corona")
+        node.params.set("quantities", [{"name": q} for q in quantities])
+        return node
+
+    def test_only_mas_file_offers_the_choice(self):
+        mas = MASFileNode().params["source"]
+        assert "psi-data-utils-run" in mas.choices
+        assert mas.choice_labels == {"psi-data-utils-run": "psi-data-utils (run)"}
+        for cls in (POT3DFileNode, Custom3DFileNode):
+            assert "psi-data-utils-run" not in cls().params["source"].choices
+
+    def test_visible_rows_per_source(self):
+        node = MASFileNode()
+        node.params.set("source", "psi-data-utils-run")
+        assert node.visible_params()[:5] == (
+            "source",
+            "dataset",
+            "time_mode",
+            "time_index",
+            "quantities",
+        )
+        assert "variable" not in node.visible_params()
+        node.params.set("source", "psi-data-utils")
+        assert node.visible_params()[:3] == ("source", "dataset", "file")
+        node.params.set("source", "directory")
+        assert node.visible_params()[:3] == ("source", "directory", "pattern")
+
+    def test_dataset_choices_follow_the_source(self):
+        node = MASFileNode()
+        assert list(node.params["dataset"].choices) == [
+            "MAS corona",
+            "MAS heliosphere",
+            "PFSS",
+        ]
+        node.params.set("source", "psi-data-utils-run")
+        assert list(node.params["dataset"].choices) == [
+            "MAS corona",
+            "MAS heliosphere",
+        ]
+        node.params.set("source", "psi-data-utils")
+        assert "PFSS" in node.params["dataset"].choices
+
+    def test_dataset_change_narrows_quantities_from_the_catalog(self, monkeypatch):
+        def no_scan(*args, **kwargs):
+            raise AssertionError("the run mode never scans the disk")
+
+        import _pva.base.nodes.readers as readers_mod
+
+        monkeypatch.setattr(readers_mod, "scan_quantities", no_scan)
+        node = MASFileNode()
+        node.params.set("source", "psi-data-utils-run")
+        node.params.set("dataset", "MAS corona")
+        assert tuple(node.params["quantities"].choices) == ("br", "rho")
+        node.params.set("dataset", "MAS heliosphere")
+        assert tuple(node.params["quantities"].choices) == ("vr",)
+
+    def test_resolve_fetches_each_quantity_and_returns_a_directory_spec(
+        self, monkeypatch, data_root
+    ):
+        import _pva.base.nodes.readers as readers_mod
+        from _pva.base.engines.fileset import DirectorySpec
+
+        calls: list[tuple[str, object]] = []
+
+        def fake_fetch(key, *, directory=None, make_pooch=None):
+            calls.append((key, directory))
+            return datafiles.FetchResult(Path(directory) / key, downloaded=True)
+
+        monkeypatch.setattr(readers_mod, "fetch_datafile", fake_fetch)
+        node = self._run_node("br", "rho")
+        spec = node.resolve_source()
+        assert [key for key, _ in calls] == [
+            "run/cor/mhd/br002.h5",
+            "run/cor/mhd/rho002.h5",
+        ]
+        assert all(directory == data_root for _, directory in calls)
+        assert isinstance(spec, DirectorySpec)
+        assert spec.directory == str(data_root / "run/cor/mhd")
+        assert spec.pattern == "{var}{seq:03d}.h5"
+        assert spec.quantities == ("br", "rho")
+        assert spec.time.t0 == "2000-01-01T00:00:00"
+        assert spec.time.scale == "linear"
+        assert spec.time.dt is None
+        assert spec.time.default_unit == u.Unit("FNORMT")
+        assert [e["name"] for e in node._quantity_entries] == ["br", "rho"]
+        assert node.params["path"].is_blank
+
+    def test_blank_dataset_and_empty_quantities_fail_clearly(
+        self, monkeypatch, data_root
+    ):
+        import _pva.base.nodes.readers as readers_mod
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("nothing may be fetched")
+
+        monkeypatch.setattr(readers_mod, "fetch_datafile", forbidden)
+        node = MASFileNode()
+        node.params.set("source", "psi-data-utils-run")
+        with pytest.raises(EvaluationError, match="choose a dataset first"):
+            node.resolve_source()
+        node.params.set("dataset", "MAS corona")
+        with pytest.raises(EvaluationError, match="quantities is blank"):
+            node.resolve_source()
+
+    def test_a_non_run_dataset_is_cleared_when_entering_run_mode(
+        self, monkeypatch, data_root
+    ):
+        node = self._run_node("br")
+        node.params.set("source", "psi-data-utils")
+        node.params.set("dataset", "PFSS")
+        node.params.set("source", "psi-data-utils-run")
+        assert node.params["dataset"].value is None
+        with pytest.raises(EvaluationError, match="choose a dataset first"):
+            node.resolve_source()
+
+    def test_a_non_run_dataset_fails_clearly(self, monkeypatch, data_root):
+        node = self._run_node("br")
+        node.params["dataset"]._value = "PFSS"
+        with pytest.raises(EvaluationError, match="not a run dataset"):
+            node.resolve_source()
+
+    def test_pattern_and_t0_edits_keep_the_catalog_choices(self):
+        node = self._run_node("br")
+        node.params.set("pattern", "{var}{seq:03d}.h5")
+        node.params.set("t0", "2001-01-01T00:00:00")
+        node.params.set("directory", "/does/not/exist")
+        assert tuple(node.params["quantities"].choices) == ("br", "rho")
+
+    def test_evaluate_reads_the_fetched_files(self, monkeypatch, data_root):
+        import shutil
+
+        import _pva.base.nodes.readers as readers_mod
+        from _pva.base import Graph
+        from _pva.tests.helpers import write_mas_file
+
+        template = data_root.parent / "template.h5"
+        template.parent.mkdir(parents=True, exist_ok=True)
+        write_mas_file(template)
+
+        def fake_fetch(key, *, directory=None, make_pooch=None):
+            target = Path(directory) / key
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(template, target)
+            return datafiles.FetchResult(target, downloaded=True)
+
+        monkeypatch.setattr(readers_mod, "fetch_datafile", fake_fetch)
+        graph = Graph()
+        reader = self._run_node("br")
+        read = ReadNode()
+        graph.add_node(reader)
+        graph.add_node(read)
+        graph.connect(reader.id, read.id, "reader")
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed, result.failed
+        assert (data_root / "run/cor/mhd/br002.h5").is_file()
+
+
 # ---------------------------------------------------------------------------
 # Nodes: per-class param surfaces / engine wiring
 # ---------------------------------------------------------------------------
@@ -1082,13 +1390,15 @@ class TestMASAndPOT3DFileNodes:
                 "file",
                 "directory",
                 "pattern",
-                "first_sequence",
                 "t0",
                 "sequence_scale",
                 "dt",
                 "ratio",
                 "deltas",
                 "table_path",
+                "time_mode",
+                "time_index",
+                "time",
                 "quantities",
                 "target",
                 "variable",
@@ -1097,8 +1407,8 @@ class TestMASAndPOT3DFileNodes:
             ]
             variable = node.params["variable"]
             assert variable.kind is ParamKind.CHOICE
-            assert tuple(variable.choices) == ("",) + variables
-            assert variable.value == ""
+            assert tuple(variable.choices) == variables
+            assert variable.value is None
             # No remesh param on the Reader itself (moved to Read, R9).
             assert "remesh" not in node.params
 
@@ -1237,17 +1547,27 @@ class TestMapFileNode:
             "file",
             "directory",
             "pattern",
-            "first_sequence",
             "t0",
             "sequence_scale",
             "dt",
             "ratio",
             "deltas",
             "table_path",
+            "time_mode",
+            "time_index",
+            "time",
             "quantities",
             "target",
             "unit",
         ]
+
+    def test_refresh_unit_derived(self, synthetic_mas_br):
+        node = MapFileNode()
+        assert node.params["unit"].derived == "dimensionless"
+        node.params.set("path", str(synthetic_mas_br))
+        node.refresh_domains({})
+        assert node.params["unit"].is_blank
+        assert node.params["unit"].derived is not None
 
 
 class TestLongLatFileNode:
@@ -1284,6 +1604,106 @@ class TestHDF1DFileNode:
         )
 
 
+class TestResolvedMetadata:
+    def test_resolved_metadata_mas(self, synthetic_mas_br):
+        engine = _mas_reader_engine(synthetic_mas_br)
+        assert engine.resolved_metadata() == ReaderMetadata("br", "MAS_b", "HMM")
+
+    def test_resolved_metadata_pot3d(self, synthetic_pot3d_br):
+        engine = _mas_reader_engine(synthetic_pot3d_br, model="pot3d")
+        assert engine.resolved_metadata() == ReaderMetadata("br", "POT3D_b", "MHH")
+
+    def test_resolved_metadata_honors_overrides(self, synthetic_mas_br):
+        engine = _mas_reader_engine(synthetic_mas_br, name="vr", unit="G", mesh="mmm")
+        assert engine.resolved_metadata() == ReaderMetadata("vr", "G", "MMM")
+
+    def test_resolved_metadata_raw(self, raw3d):
+        engine = _reader(raw3d, name="my_field")
+        assert engine.resolved_metadata() == ReaderMetadata(
+            "my_field", "dimensionless", None
+        )
+        engine = _reader(raw3d, name="my_field", unit="G")
+        assert engine.resolved_metadata().unit == "G"
+
+    def test_format_mesh_order_is_rtp(self):
+        from psi_io.models import Mesh
+
+        assert format_mesh(Mesh.parse(0b100, 3)) == "HMM"
+        assert format_mesh([False, True, True]) == "MHH"
+
+
+class TestDerivedMetadata:
+    def test_refresh_domains_sets_derived_metadata(self, synthetic_mas_br):
+        node = MASFileNode()
+        node.params.set("path", str(synthetic_mas_br))
+        node.refresh_domains({})
+        for name, expected in (("variable", "br"), ("unit", "MAS_b"), ("mesh", "HMM")):
+            param = node.params[name]
+            assert param.derived == expected
+            assert param.is_blank
+            assert param.effective == expected
+            assert name not in node.params.forwarded()
+
+    def test_refresh_domains_pot3d_derived(self, synthetic_pot3d_br):
+        node = POT3DFileNode()
+        node.params.set("path", str(synthetic_pot3d_br))
+        node.refresh_domains({})
+        assert node.params["variable"].derived == "br"
+        assert node.params["unit"].derived == "POT3D_b"
+        assert node.params["mesh"].derived == "MHH"
+
+    def test_typed_value_wins_over_derived(self, synthetic_mas_br):
+        node = MASFileNode()
+        node.params.set("path", str(synthetic_mas_br))
+        node.params.set("unit", "G")
+        node.refresh_domains({})
+        unit = node.params["unit"]
+        assert unit.value == "G"
+        assert unit.effective == "G"
+        assert unit.derived is not None
+        node.params.set("unit", None)
+        node.refresh_domains({})
+        assert unit.derived == "MAS_b"
+
+    def test_refresh_domains_failure_clears_blank_derived_keeps_typed(
+        self, synthetic_mas_br, tmp_path
+    ):
+        node = MASFileNode()
+        node.params.set("path", str(synthetic_mas_br))
+        node.params.set("unit", "G")
+        node.refresh_domains({})
+        node.params.set("path", str(tmp_path / "missing.h5"))
+        node.refresh_domains({})
+        assert node.params["variable"].derived is None
+        assert node.params["mesh"].derived is None
+        assert node.params["unit"].derived is not None
+
+    def test_freeze_omits_blank_variable_and_derived(self, synthetic_mas_br):
+        node = MASFileNode()
+        node.params.set("path", str(synthetic_mas_br))
+        node.refresh_domains({})
+        frozen = node.params.freeze()
+        for name in ("variable", "unit", "mesh"):
+            assert name not in frozen
+
+    @pytest.mark.parametrize(
+        "cls", [Custom3DFileNode, MapFileNode, LongLatFileNode, HDF1DFileNode]
+    )
+    def test_unit_derived_dimensionless_at_declaration(self, cls):
+        assert cls().params["unit"].derived == "dimensionless"
+        assert MASFileNode().params["unit"].derived is None
+
+    def test_raw_refresh_keeps_dimensionless_and_sets_variable_name(self, raw3d):
+        node = Custom3DFileNode()
+        node.params.set("path", str(raw3d))
+        node.params.set("axes", "r,t,p")
+        node.refresh_domains({})
+        assert node.params["unit"].derived == "dimensionless"
+        assert node.params["variable"].derived == "Data"
+        assert node.params["mesh"].derived is None
+
+
+
 # ---------------------------------------------------------------------------
 # Read node
 # ---------------------------------------------------------------------------
@@ -1316,7 +1736,28 @@ class TestReadNodeRegistration:
         assert not node.inputs["reader"].accepts(Kind("generator", "tracer"))
         assert node.inputs["lps"].optional
 
-    def test_eight_drive_ports(self):
+    def test_lps_is_quiet_and_relevant_only_for_points(self):
+        node = ReadNode()
+        assert node.inputs["lps"].quiet is True
+        assert not node.inputs["reader"].quiet
+        assert node.quiet_ports() == ("lps",)
+        assert node.visible_ports() is None
+        node.params.set("method", "points")
+        assert node.visible_ports() == ("lps",)
+        node.params.set("method", "index")
+        assert node.visible_ports() is None
+
+    def test_graph_shows_lps_for_points_or_when_wired(self):
+        from _pva.base import Graph
+
+        graph = Graph()
+        node = ReadNode()
+        graph.add_node(node)
+        assert graph.visible_inputs(node.id) == ("reader",)
+        node.params.set("method", "points")
+        assert graph.visible_inputs(node.id) == ("reader", "lps")
+
+    def test_six_drive_ports(self):
         node = ReadNode()
         assert set(node.inputs) == {"lps", "reader"}
         assert set(node.port_catalog()) == {
@@ -1326,8 +1767,6 @@ class TestReadNodeRegistration:
             "r",
             "t",
             "p",
-            "time_index",
-            "time",
         }
 
 
@@ -1433,6 +1872,15 @@ class TestReadNodeEvaluate:
         node.params.set("r", (1.2, 1.6))
         out = node.evaluate({"reader": _reader(raw3d)})
         assert out.r.value.min() <= 1.2
+
+    def test_value_method_equal_pair_reads_one_sample(self, raw3d):
+        node = ReadNode()
+        node.params.set("method", "value")
+        node.params["r"].set_unit("R_sun")
+        node.params.set("r", (1.1, 1.1))
+        out = node.evaluate({"reader": _reader(raw3d)})
+        assert out.shape[0] == 1
+        np.testing.assert_allclose(out.r.value, [1.1])
 
     def test_raw_engine_value_window_degrades_to_bare_floats(self, raw3d):
         node = ReadNode()
@@ -1636,7 +2084,7 @@ class TestReadNodeClipsValueWindows:
     def test_value_window_below_extent_clips_to_first_shell(self, synthetic_mas_br):
         node = ReadNode()
         node.params.set("method", "value")
-        node.params.set("r", (1.0, 1.0))
+        node.params.set("r", (0.5, 0.9))
         engine = _mas_reader_engine(synthetic_mas_br)
         out = node.evaluate({"reader": engine})
         assert out.r.value.size <= 2
@@ -1659,13 +2107,13 @@ class TestTableNodeTimeParams:
 
     def test_time_unit_and_time_origin_hidden_while_time_is_blank(self, tmp_path):
         node = self._node_with_columns(tmp_path)
-        assert node.params["time"].value is None
+        assert node.params["time_column"].value is None
         assert "time_unit" not in node.visible_params()
         assert "time_origin" not in node.visible_params()
 
-    def test_time_unit_and_time_origin_visible_once_time_is_set(self, tmp_path):
+    def test_time_unit_and_time_origin_visible_once_time_column_is_set(self, tmp_path):
         node = self._node_with_columns(tmp_path)
-        node.params.set("time", "tm")
+        node.params.set("time_column", "tm")
         assert "time_unit" in node.visible_params()
         assert "time_origin" in node.visible_params()
 
@@ -1676,7 +2124,7 @@ class TestTableNodeTimeParams:
         node.params.set("c1", "r")
         node.params.set("c2", "t")
         node.params.set("c3", "p")
-        node.params.set("time", "tm")
+        node.params.set("time_column", "tm")
         node.params.set("time_unit", "h")
         node.params.set("time_origin", "2020-01-01T00:00:00")
         out = node.evaluate({})

@@ -198,7 +198,7 @@ class Controller:
         Parameters
         ----------
         severity : str
-            ``'info'`` or ``'error'``.
+            ``'error'``, ``'warning'``, or ``'info'``.
         message : str
             The message text.
         node_id : int, optional

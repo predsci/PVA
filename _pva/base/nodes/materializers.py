@@ -63,7 +63,7 @@ import numpy as np
 
 from ..dataset import FieldLines, StackDataset
 from ..engines.vector_field import VectorFieldEngine
-from ..engines.fileset import FileSetEngine, blend
+from ..engines.fileset import FileSetEngine
 from ..engines.geometry_file import GeometryEngine
 from ..engines.reader import AxisDomain, ReaderEngine
 from ..engines.spacecraft import SpacecraftEngine
@@ -78,10 +78,10 @@ from ..engines.tracer import (
 from ..errors import EvaluationError
 from ..geometry import points_from_payload
 from ..params import ParamKind, Parameter, ParameterSet
-from ..primitives import Array, iso_from_mjd, mjd_from_iso
+from ..primitives import Array
 from ..registries import register_node
 from ..settings import get_settings
-from ..timeaxis import TimeAxis
+from ..usedfiles import engine_files
 from .abc import Kind, MaterializerNode, Port
 
 __all__ = [
@@ -131,28 +131,24 @@ launch_points_from = points_from_payload
 @dataclass(frozen=True)
 class _Upstream:
     """The last successful :meth:`ReadNode.refresh_domains` pass's
-    upstream shape (extends the ``(mode, rank,
-    sequences)`` triple with ``kind``): ``mode``/``rank`` come from a
+    upstream shape: ``mode``/``rank`` come from a
     generic :meth:`~_pva.base.engines.reader.ReaderEngine.axis_domains`
     probe (a bare :class:`ReaderEngine`, or -- unresolved-quantity -- a
     :class:`~_pva.base.engines.fileset.FileSetEngine`/
     :class:`~_pva.base.engines.vector_field.VectorFieldEngine`'s own delegated
-    probe); ``sequences`` is the wired fileset's/vector field's shared
-    on-disk sequence numbers, or ``None`` off a plain single-file
-    reader (or an all-static vector field); ``kind`` is ``'reader'`` |
+    probe); ``kind`` is ``'reader'`` |
     ``'fileset'`` | ``'vector_field'`` (a table or geometry reader never
     reaches here -- :meth:`refresh_domains` resets ``_upstream`` to
     ``None`` for either) -- except a *directory-set* Table/Geometry
     reader, which reaches here as ``mode='stack'``, ``rank=None``,
-    ``kind='fileset'`` (a stack fileset: no axis domains at all, only a
-    shared sequence axis; :meth:`ReadNode._mas3` excludes it since its
-    ``mode`` is never ``'mas'``).
+    ``kind='fileset'`` (a stack fileset: no axis domains at all;
+    :meth:`ReadNode._mas3` excludes it since its ``mode`` is never
+    ``'mas'``).
     Gates ``remesh``'s visibility (:meth:`ReadNode._mas3`): hidden
     for a vector field, whose per-call remesh is always forced True."""
 
     mode: str
     rank: int | None
-    sequences: tuple[int, ...] | None = None
     kind: str = "reader"
 
 
@@ -180,6 +176,8 @@ class ReadNode(MaterializerNode):
       hard bounds, and a window beyond that range is left as set --
       the reader clips it to the grid at read time rather than
       blanking the parameter.
+      An equal pair ``(v, v)`` names one coordinate: that axis comes
+      back at size 1, linearly interpolated to ``v``.
     - ``'points'`` -- sample the reader at arbitrary points (``lps``);
       output is a ``dataset(stack)`` of the points with the sampled
       values attached (``scales`` does not apply and is hidden).
@@ -205,24 +203,19 @@ class ReadNode(MaterializerNode):
     :class:`~_pva.base.engines.fileset.FileSetEngine` resolves which
     quantity to read from the ``reader`` port's ``Port.component`` (a
     quantity drag, or the sole quantity when only one is configured --
-    :meth:`~_pva.base.engines.fileset.FileSetEngine.resolve_quantity`),
-    then picks which sequence(s) to read: ``time_index`` (an axis
-    position, ``method in {'index', 'all'}``) or ``time`` (a point in
-    time, ``method in {'value', 'points'}`` -- :attr:`time_interp`
-    ``'nearest'`` reads **exactly one** file (the closer of the two
-    bracketing sequences, by weight -- the other is never opened, and
-    :func:`~_pva.base.engines.fileset.blend` is never called);
-    ``'linear'`` reads both bracketing sequences and blends them,
-    :func:`~_pva.base.engines.fileset.blend`). A Table/Geometry
+    :meth:`~_pva.base.engines.fileset.FileSetEngine.resolve_quantity`)
+    and materializes the one sequence its reader selected; the step
+    rows and the step note live on the reader.  A Table/Geometry
     directory set (a stack fileset) accepts ``method='all'`` only,
-    same as its single-file form; a non-blank or wired ``time`` picks
-    the nearest sequence (``linear`` is refused), and a blank ``time``
-    falls back to ``time_index``.
+    same as its single-file form.
     """
 
-    __slots__ = ("_last_domains", "_upstream")
+    __slots__ = ("_last_domains", "_upstream", "_used_files")
 
     def __init__(self, title: str | None = None) -> None:
+        #: The ``(label, absolute path)`` pairs the last evaluation
+        #: read (:meth:`used_files`).
+        self._used_files: tuple[tuple[str, str], ...] = ()
         #: Cached axis domains, keyed by the ``remesh`` flag they were
         #: computed under -- lets a live ``remesh``/unit edit
         #: (:meth:`_on_param_change`) re-derive bounds immediately
@@ -230,8 +223,7 @@ class ReadNode(MaterializerNode):
         self._last_domains: dict[bool, tuple[AxisDomain, ...]] = {}
         #: The last successful domain refresh's upstream shape, or
         #: ``None`` (no reader connected / not yet refreshed) -- gates
-        #: ``remesh``/``time_index``/``time``'s visibility (class
-        #: docstring).
+        #: ``remesh``'s visibility.
         self._upstream: _Upstream | None = None
         super().__init__(title)
 
@@ -256,6 +248,13 @@ class ReadNode(MaterializerNode):
                 doc="Points to sample at (method = points)",
             ),
         )
+
+    def visible_ports(self) -> tuple[str, ...] | None:
+        """``lps`` is relevant exactly while ``method`` reads
+        ``'points'``."""
+        if self.params["method"].value == "points":
+            return ("lps",)
+        return None
 
     def declare_params(self) -> ParameterSet:
         entries = [
@@ -291,36 +290,15 @@ class ReadNode(MaterializerNode):
                 )
             )
         entries.append(Parameter("scales", ParamKind.BOOL, True, label="Return Scales"))
-        entries.append(
-            Parameter(
-                "time_index",
-                ParamKind.INT,
-                None,
-                minimum=0,
-                step=1,
-                label="Time Index",
-            )
-        )
-        entries.append(Parameter("time", ParamKind.DATETIME, "", label="Time"))
-        entries.append(
-            Parameter(
-                "time_interp",
-                ParamKind.CHOICE,
-                "nearest",
-                choices=["nearest", "linear"],
-                label="Time Interpolation",
-            )
-        )
         return ParameterSet(tuple(entries))
 
     def visible_params(self) -> tuple[str, ...]:
         if self._is_stack_fileset():
             # A stack (table/geometry) directory set carries no axis
-            # windowing at all -- only the shared sequence axis
-            # (module docstring, "Directory sets"); `method` stays
-            # visible so a stale non-'all' value still surfaces its
-            # own evaluate-time failure.
-            return ("method", "time_index", "time", "time_interp")
+            # windowing at all; `method` stays visible so a stale
+            # non-'all' value still surfaces its own evaluate-time
+            # failure.
+            return ("method",)
         method = self.params["method"].value
         names = ["method"]
         if self._mas3():
@@ -331,11 +309,6 @@ class ReadNode(MaterializerNode):
             names += ["r", "t", "p"]
         if method != "points":
             names.append("scales")
-        if self._has_sequences():
-            if method in ("index", "all"):
-                names.append("time_index")
-            elif method in ("value", "points"):
-                names += ["time", "time_interp"]
         return tuple(names)
 
     # -- output --------------------------------------------------------------
@@ -365,13 +338,9 @@ class ReadNode(MaterializerNode):
             and self._upstream.rank == 3
         )
 
-    def _has_sequences(self) -> bool:
-        return self._upstream is not None and self._upstream.sequences is not None
-
     def _is_stack_fileset(self) -> bool:
         """True for a directory-set Table/Geometry reader (a stack
-        fileset, class docstring): no axis domains at all, only a
-        shared sequence axis."""
+        fileset, class docstring): no axis domains at all."""
         return self._upstream is not None and self._upstream.mode == "stack"
 
     def on_input_kinds(self, port: str, kinds: tuple[Kind, ...] | None) -> None:
@@ -397,14 +366,11 @@ class ReadNode(MaterializerNode):
     def refresh_domains(self, inputs: dict[str, object]) -> None:
         """Re-derive the index/value window bounds from the reader's
         domains, at both ``remesh`` slots when the wired engine is a
-        rank-3 mas reader, and (a directory set or a vector field) the
-        ``time_index``/``time`` bounds/derived defaults from its shared
-        sequence axis.  A table/geometry reader has nothing to window,
-        directory set or not: a plain one resets ``_upstream`` outright,
-        and a directory set's own per-file reader (probed via
-        :meth:`~_pva.base.engines.fileset.FileSetEngine.probe`) only
-        ever derives the shared time params (``mode='stack'``, no axis
-        domains at all).  A vector field's own remesh is always forced True
+        rank-3 mas reader.  A table/geometry reader has nothing to
+        window, directory set or not: a plain one resets ``_upstream``
+        outright, and a directory set's own per-file reader (probed via
+        :meth:`~_pva.base.engines.fileset.FileSetEngine.probe`) records
+        ``mode='stack'`` (no axis domains at all).  A vector field's own remesh is always forced True
         (:meth:`_mas3` excludes ``kind == 'vector_field'``, so both slots
         below are simply identical).  Failures leave the domains
         pending — never raise."""
@@ -432,9 +398,8 @@ class ReadNode(MaterializerNode):
             except Exception:  # noqa: BLE001 -- domains stay pending
                 return
             if isinstance(probe, (TableEngine, GeometryEngine)):
-                self._upstream = _Upstream("stack", None, engine.sequences, "fileset")
+                self._upstream = _Upstream("stack", None, "fileset")
                 self._last_domains = {}
-                self._refresh_time_params(engine, engine.sequences)
                 return
         kind = self._engine_kind(engine)
         try:
@@ -451,16 +416,9 @@ class ReadNode(MaterializerNode):
                     domains_true = domains_false
         except Exception:  # noqa: BLE001 -- domains stay pending
             return
-        sequences = (
-            engine.sequences
-            if isinstance(engine, (FileSetEngine, VectorFieldEngine))
-            else None
-        )
-        self._upstream = _Upstream(engine.mode, rank, sequences, kind)
+        self._upstream = _Upstream(engine.mode, rank, kind)
         self._last_domains = {False: domains_false, True: domains_true}
         self._refresh_axis_params(self._active_remesh())
-        if sequences is not None:
-            self._refresh_time_params(engine, sequences)
 
     def _active_remesh(self) -> bool:
         return bool(self.params["remesh"].value) if self._mas3() else False
@@ -534,24 +492,6 @@ class ReadNode(MaterializerNode):
                     if (new_lo, new_hi) != (lo, hi):
                         index_param.set((new_lo, new_hi), notify=False)
 
-    def _refresh_time_params(
-        self, engine: FileSetEngine | VectorFieldEngine, sequences: tuple[int, ...]
-    ) -> None:
-        """Derive ``time_index``'s bounds/derived (an axis position,
-        ``0 .. n - 1``) and ``time``'s bounds/derived (the first/last
-        on-disk ISO timestamp) from the shared fileset/vector field time
-        axis."""
-        time_index_param = self.params["time_index"]
-        time_index_param.set_bounds(0, len(sequences) - 1)
-        time_index_param.set_derived(0)
-        axis = engine.time_axis
-        assert axis is not None  # `sequences is not None` implies a real axis
-        first_iso = iso_from_mjd(axis.mjd[0])
-        last_iso = iso_from_mjd(axis.mjd[-1])
-        time_param = self.params["time"]
-        time_param.set_bounds(first_iso, last_iso)
-        time_param.set_derived(first_iso)
-
     def _on_param_change(self, param: Parameter) -> None:
         """Re-derive bounds immediately on a live ``remesh`` or window
         edit (most notably a unit change) -- the pane would otherwise
@@ -563,7 +503,13 @@ class ReadNode(MaterializerNode):
 
     # -- evaluation --------------------------------------------------------
 
+    def used_files(self) -> tuple[tuple[str, str], ...]:
+        """The files the last evaluation read, for the wired reader's
+        selected quantity (``()`` before an evaluation)."""
+        return self._used_files
+
     def evaluate(self, inputs: dict[str, object]) -> object:
+        self._used_files = ()
         engine = self.require_engine(
             inputs,
             "reader",
@@ -575,6 +521,7 @@ class ReadNode(MaterializerNode):
                 VectorFieldEngine,
             ),
         )
+        self._used_files = engine_files(engine, self.inputs["reader"].component)
         method = self.params["method"].value
 
         if isinstance(engine, (TableEngine, GeometryEngine)):
@@ -593,92 +540,20 @@ class ReadNode(MaterializerNode):
             return self._evaluate_vector_field(engine, method, inputs)
         return self._materialize(engine, method, inputs)
 
-    def _resolve_index_step(
-        self, time_axis: TimeAxis
-    ) -> tuple[int, int | None, float, str | None]:
-        """The ``time_index`` axis-position pick, shared by a grid
-        fileset/vector field's ``index``/``all`` methods and a stack
-        fileset's own blank-``time`` fallback (:meth:`_resolve_time_step`)."""
-        sequences = time_axis.sequences
-        index = self.params["time_index"].effective
-        if index is None:
-            index = 0
-        if not (0 <= index < len(sequences)):
-            self._fail(f"time_index {index} outside 0..{len(sequences) - 1}")
-        return sequences[index], None, 0.0, None
-
-    def _resolve_time_step(
-        self, time_axis: TimeAxis, method: str, *, stack: bool = False
-    ) -> tuple[int, int | None, float, str | None]:
-        """Read's own sequence-selection over a shared
-        :class:`~_pva.base.timeaxis.TimeAxis` (a directory set's or a
-        vector field's alike): ``(seq_lo, seq_hi, w, interp)`` -- ``seq_hi
-        is None`` means "read exactly ``seq_lo``" (an index/all pick,
-        or a nearest/exact time hit -- nearest reads exactly one file,
-        no second read, no blend call at all); otherwise the caller
-        blends ``seq_lo``/
-        ``seq_hi`` by ``w`` under ``interp``.
-
-        ``stack=True`` (a stack fileset -- a directory-set Table/
-        Geometry reader) ignores ``method`` for this dispatch: a
-        non-blank ``time`` (its raw :attr:`~_pva.base.params.Parameter.
-        value`/:attr:`~_pva.base.params.Parameter.is_blank` -- unlike
-        the grid branch below, this never falls through to ``time``'s
-        own presentation-only derived default) always resolves the
-        nearest sequence alone (a set ``time_interp`` of ``'linear'``
-        fails outright -- a table/geometry payload carries no natural
-        interpolation surface to blend); a blank ``time`` falls back to
-        ``time_index``, same as a grid fileset's own ``index``/``all``
-        branch below -- a DateTime node wired to ``time`` drives the
-        step either way."""
-        if stack:
-            time_param = self.params["time"]
-            if time_param.is_blank:
-                return self._resolve_index_step(time_axis)
-            if self.params["time_interp"].value == "linear":
-                self._fail(
-                    "linear interpolation is not available for table or "
-                    "geometry file sets; use nearest"
-                )
-            seq_lo, seq_hi, w = time_axis.neighbors(mjd_from_iso(time_param.value))
-            seq = seq_lo if w <= 0.5 else seq_hi
-            return seq, None, 0.0, None
-        if method in ("index", "all"):
-            return self._resolve_index_step(time_axis)
-        # 'value' / 'points': resolve the bracketing sequence(s) from `time`.
-        iso = self.params["time"].effective
-        if iso is None:
-            self._fail("time is blank and no derived default is available")
-        seq_lo, seq_hi, w = time_axis.neighbors(mjd_from_iso(iso))
-        interp = self.params["time_interp"].value
-        if interp == "nearest" or seq_hi == seq_lo:
-            seq = seq_lo if w <= 0.5 else seq_hi
-            return seq, None, 0.0, None
-        return seq_lo, seq_hi, w, interp
-
     def _evaluate_fileset(
         self, engine: FileSetEngine, method: str, inputs: dict[str, object]
     ) -> object:
+        """Materialize the sequence the fileset's reader selected."""
         quantity = engine.resolve_quantity(self.inputs["reader"].component)
-        view = engine.sub(quantity)
-        probe = view.reader(view.sequences[0])
-        if isinstance(probe, (TableEngine, GeometryEngine)):
+        reader = engine.sub(quantity).reader()
+        if isinstance(reader, (TableEngine, GeometryEngine)):
             if method != "all":
                 self._fail("a table or geometry reader supports method='all' only")
-            seq, _, _, _ = self._resolve_time_step(view.time_axis, method, stack=True)
-            reader = view.reader(seq)
             label = (
-                "table readall"
-                if isinstance(reader, TableEngine)
-                else "geometry readall"
+                "table readall" if isinstance(reader, TableEngine) else "geometry readall"
             )
             return self.run_engine(functools.partial(reader.call, "readall"), label)
-        seq_lo, seq_hi, w, interp = self._resolve_time_step(view.time_axis, method)
-        result_lo = self._materialize(view.reader(seq_lo), method, inputs)
-        if seq_hi is None:
-            return result_lo
-        result_hi = self._materialize(view.reader(seq_hi), method, inputs)
-        return blend(result_lo, result_hi, w, mode=interp)
+        return self._materialize(reader, method, inputs)
 
     def _evaluate_vector_field(
         self, engine: VectorFieldEngine, method: str, inputs: dict[str, object]
@@ -690,26 +565,14 @@ class ReadNode(MaterializerNode):
         members = (component,) if component is not None else None
         if method == "points":
             return self._materialize_vector_field_points(engine, inputs, members)
-        time_axis = engine.time_axis
-        if time_axis is None:
-            return self._materialize_vector_field(engine, method, members, sequence=None)
-        seq_lo, seq_hi, w, interp = self._resolve_time_step(time_axis, method)
-        result_lo = self._materialize_vector_field(engine, method, members, sequence=seq_lo)
-        if seq_hi is None:
-            return result_lo
-        result_hi = self._materialize_vector_field(engine, method, members, sequence=seq_hi)
-        return blend(result_lo, result_hi, w, mode=interp)
+        return self._materialize_vector_field(engine, method, members)
 
     def _window_kwargs(self, method: str) -> tuple[str, dict[str, Any]]:
         """The forwarded window kwargs for one materialization routine
         -- shared by a plain :class:`ReaderEngine`, a directory set's
-        per-sequence reader, and a vector field alike.  ``time_index``/
-        ``time``/``time_interp`` are Read's own sequence-selection
-        params (:meth:`_evaluate_fileset`/:meth:`_evaluate_vector_field`),
-        never forwarded to the engine call itself."""
+        selected-sequence reader, and a vector field alike."""
         forwarded = self.params.forwarded()
-        for name in ("method", "time_index", "time", "time_interp"):
-            forwarded.pop(name, None)
+        forwarded.pop("method", None)
         if method == "index":
             routine = "slice"
             for axis in ("r", "t", "p"):
@@ -785,8 +648,6 @@ class ReadNode(MaterializerNode):
         engine: VectorFieldEngine,
         method: str,
         members: tuple[str, ...] | None,
-        *,
-        sequence: int | None,
     ) -> object:
         """Run one windowed (readall/slice/vslice) materialization
         against a vector field handle, merged across every (or the
@@ -802,7 +663,6 @@ class ReadNode(MaterializerNode):
         return self.run_engine(
             functools.partial(engine.call, routine),
             f"vector field routine {routine!r}",
-            sequence=sequence,
             **forwarded,
         )
 
@@ -819,22 +679,13 @@ class ReadNode(MaterializerNode):
             points = launch_points_from(points_payload)
         except EvaluationError as exc:
             self._fail(str(exc), cause=exc)
-        time_axis = engine.time_axis
-        if time_axis is None:
-            return self._interpolate_vector_field(engine, points, members, None)
-        seq_lo, seq_hi, w, interp = self._resolve_time_step(time_axis, "points")
-        result_lo = self._interpolate_vector_field(engine, points, members, seq_lo)
-        if seq_hi is None:
-            return result_lo
-        result_hi = self._interpolate_vector_field(engine, points, members, seq_hi)
-        return blend(result_lo, result_hi, w, mode=interp)
+        return self._interpolate_vector_field(engine, points, members)
 
     def _interpolate_vector_field(
         self,
         engine: VectorFieldEngine,
         points: np.ndarray,
         members: tuple[str, ...] | None,
-        sequence: int | None,
     ) -> StackDataset:
         """One vector field ``interpolate`` call, split by name into a
         stack of N named value arrays -- a single addressed name
@@ -848,7 +699,6 @@ class ReadNode(MaterializerNode):
         sampled = self.run_engine(
             functools.partial(engine.call, "interpolate"),
             "vector field interpolate",
-            sequence=sequence,
             **kwargs,
         )
         values = sampled.quantity if isinstance(sampled, Array) else sampled
@@ -879,7 +729,11 @@ def _trace_params() -> list[Parameter]:
     configure the ``polarity`` boundary check and are irrelevant
     otherwise (:meth:`_TraceLaunchMixin.visible_params`).  ``r0``/``r1``
     start blank -- :meth:`_TraceLaunchMixin._derive_boundaries` derives
-    a presentation default from the wired Tracer(s)' own mapfl domain.
+    a presentation default from the wired Tracer(s)' boundary radii.
+    The three are in ``PSI_rsun`` -- the field file's own radial
+    coordinate, which mapfl traces in -- not astropy's ``R_sun`` (0.043%
+    smaller), so an exact mesh boundary stays exact; the unit is not a
+    display-policy length unit and is never converted.
     """
     settings = get_settings()
     return [
@@ -918,7 +772,7 @@ def _trace_params() -> list[Parameter]:
             ParamKind.FLOAT,
             None,
             minimum=0.0,
-            unit="R_sun",
+            unit="PSI_rsun",
             label="Inner Boundary",
         ),
         Parameter(
@@ -926,7 +780,7 @@ def _trace_params() -> list[Parameter]:
             ParamKind.FLOAT,
             None,
             minimum=0.0,
-            unit="R_sun",
+            unit="PSI_rsun",
             label="Outer Boundary",
         ),
         Parameter(
@@ -934,7 +788,7 @@ def _trace_params() -> list[Parameter]:
             ParamKind.FLOAT,
             _POLARITY_ATOL,
             minimum=0.0,
-            unit="R_sun",
+            unit="PSI_rsun",
             label="Boundary Tolerance (atol)",
         ),
     ]
@@ -1069,7 +923,17 @@ class _TraceLaunchMixin:
 class _TraceNodeBase(_TraceLaunchMixin, MaterializerNode):
     """Shared single-domain trace implementation."""
 
-    __slots__ = ()
+    __slots__ = ("_used_files",)
+
+    def __init__(self, title: str | None = None) -> None:
+        #: The Tracer's field files the last evaluation read
+        #: (:meth:`used_files`).
+        self._used_files: tuple[tuple[str, str], ...] = ()
+        super().__init__(title)
+
+    def used_files(self) -> tuple[tuple[str, str], ...]:
+        """The wired Tracer's field files from the last evaluation."""
+        return self._used_files
 
     #: The engine routine this node runs.
     _ROUTINE: ClassVar[str] = "trace_fwd"
@@ -1091,19 +955,22 @@ class _TraceNodeBase(_TraceLaunchMixin, MaterializerNode):
         return Kind("dataset", "stack")
 
     def refresh_domains(self, inputs: dict[str, object]) -> None:
-        """Derive ``r0``/``r1`` from the wired Tracer's own base mapfl
-        domain radii (:meth:`~_pva.base.engines.tracer.TracerEngine.
-        domain_radii`).  Failures leave the domains pending -- never
-        raise (like the Reader materializers)."""
+        """Derive ``r0``/``r1`` from the wired Tracer's boundary radii
+        (:meth:`~_pva.base.engines.tracer.TracerEngine.
+        boundary_radii`: its mapfl domain clamped to the field mesh).
+        Failures leave the domains pending -- never raise (like the
+        Reader materializers)."""
         try:
             engine = self.require_engine(inputs, "tracer", TracerEngine)
-            r0, r1 = engine.domain_radii()
+            r0, r1 = engine.boundary_radii()
         except Exception:  # noqa: BLE001 -- domains stay pending
             return
         self._derive_boundaries(r0, r1)
 
     def evaluate(self, inputs: dict[str, object]) -> FieldLines:
+        self._used_files = ()
         engine = self.require_engine(inputs, "tracer", TracerEngine)
+        self._used_files = engine_files(engine)
         kwargs = self._launch_kwargs(inputs)
         result = self.run_engine(
             functools.partial(engine.call, self._ROUTINE),
@@ -1176,7 +1043,18 @@ class TraceMultiDomainNode(_TraceLaunchMixin, MaterializerNode):
     borrows the subprocesses of its inputs.
     """
 
-    __slots__ = ()
+    __slots__ = ("_used_files",)
+
+    def __init__(self, title: str | None = None) -> None:
+        #: Both Tracers' field files the last evaluation read
+        #: (:meth:`used_files`).
+        self._used_files: tuple[tuple[str, str], ...] = ()
+        super().__init__(title)
+
+    def used_files(self) -> tuple[tuple[str, str], ...]:
+        """Both wired Tracers' field files from the last evaluation,
+        labeled ``cor br`` ... ``hel bp``."""
+        return self._used_files
 
     def declare_ports(self) -> Iterable[Port]:
         return (
@@ -1234,21 +1112,27 @@ class TraceMultiDomainNode(_TraceLaunchMixin, MaterializerNode):
         return Kind("dataset", "stack")
 
     def refresh_domains(self, inputs: dict[str, object]) -> None:
-        """Derive ``r0`` from the coronal Tracer's inner domain radius
-        and ``r1`` from the heliospheric Tracer's outer domain radius.
+        """Derive ``r0`` from the coronal Tracer's inner boundary radius
+        and ``r1`` from the heliospheric Tracer's outer boundary radius.
         Failures leave the domains pending -- never raise."""
         try:
             cor = self.require_engine(inputs, "cor", TracerEngine)
             hel = self.require_engine(inputs, "hel", TracerEngine)
-            r0 = cor.domain_radii()[0]
-            r1 = hel.domain_radii()[1]
+            r0 = cor.boundary_radii()[0]
+            r1 = hel.boundary_radii()[1]
         except Exception:  # noqa: BLE001 -- domains stay pending
             return
         self._derive_boundaries(r0, r1)
 
     def evaluate(self, inputs: dict[str, object]) -> FieldLines:
+        self._used_files = ()
         cor = self.require_engine(inputs, "cor", TracerEngine)
         hel = self.require_engine(inputs, "hel", TracerEngine)
+        self._used_files = tuple(
+            (f"{port} {label}", path)
+            for port, engine in (("cor", cor), ("hel", hel))
+            for label, path in engine_files(engine)
+        )
         kwargs = self._launch_kwargs(inputs)
         result = self.run_engine(
             functools.partial(trace_multi_domain, cor, hel),

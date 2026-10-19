@@ -31,8 +31,9 @@ from .style import METRICS, shadow_margin
 
 if TYPE_CHECKING:
     from ..app import PvaMainWindow
+    from ..controllers.editing import GraphEditingController
 
-__all__ = ["optimize_layout"]
+__all__ = ["optimize_layout", "select_by_state", "wire_edge_routes"]
 
 
 def _node_size(scene: GraphScene, node_id: int) -> tuple[float, float]:
@@ -98,3 +99,37 @@ def optimize_layout(window: PvaMainWindow) -> None:
     )
     if not selection:
         window.graph_view.fit_all()
+
+
+#: Select-by-state action key -> predicate over a :class:`~_pva.models.
+#: node.NodeModel`.
+_STATE_PREDICATES = {
+    "select_stale": lambda m: m.badge in ("dirty", "pending", "evaluating"),
+    "select_cached": lambda m: m.has_cache,
+    "select_evaluating": lambda m: m.badge in ("evaluating", "pending"),
+    "select_errors": lambda m: m.badge == "error",
+}
+
+
+def select_by_state(window: PvaMainWindow, key: str) -> None:
+    """Replace the selection with every node in the state ``key`` names
+    (a :data:`~_pva.views.menus.SELECT_SPECS` key); no match clears it."""
+    graph_model = window.core.graph_model
+    predicate = _STATE_PREDICATES[key]
+    ids = tuple(m.node_id for m in graph_model.node_models() if predicate(m))
+    if ids:
+        graph_model.select_many(ids)
+    else:
+        graph_model.deselect()
+
+
+def wire_edge_routes(scene: GraphScene, editing: GraphEditingController) -> None:
+    """Connect the scene's connector-route signals (Cut Connections,
+    angled-link segment drags, break-point edits, Reset path) to the
+    editing controller."""
+    scene.cutRequested.connect(editing.cut_edges)
+    scene.routeDragStarted.connect(editing.begin_route_drag)
+    scene.routeDragMoved.connect(editing.record_route_drag_move)
+    scene.routeDragEnded.connect(editing.end_route_drag)
+    scene.routeEditRequested.connect(editing.set_edge_route)
+    scene.resetRouteRequested.connect(editing.reset_edge_route)

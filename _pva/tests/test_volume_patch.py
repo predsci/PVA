@@ -366,3 +366,19 @@ class TestRefreshDomains:
         node.params.set("pos", (1.5, 0.5, 0.5))
         node.refresh_domains({"x": grid})
         assert node.params["pos"].value == pytest.approx((1.5, 0.5, 0.5))
+
+
+def test_query_on_the_polar_axis_of_a_remeshed_theta_is_interpolated():
+    # A remeshed theta starts a round-off above 0; a patch point exactly
+    # on the polar axis (theta = 0) must snap onto that end, not fill
+    # with NaN.
+    grid = _grid(t_lo=9.3e-10, t_hi=np.pi - 9.3e-10)
+    node = VolumePatchNode()
+    node.params.set("pos", (3.0, 0.0, 0.0))  # on the polar axis
+    node.params.set("size", 0.5)
+    node.params.set("resolution", 5)  # odd: the center column lies on the axis
+    out = node.evaluate({"x": grid})
+    assert isinstance(out, VolumeDataset)
+    values = next(iter(out.values.values())).value
+    assert np.isfinite(values).all()
+

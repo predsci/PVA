@@ -117,3 +117,135 @@ def test_refresh_domains_keeps_a_points_r_selection_against_a_stack():
     n.refresh_domains({"x": stack})
     assert "points_r" in n.params["component"].choices
     assert n.params["component"].value == "points_r"
+
+
+def test_points_of_a_mixed_unit_stack_extract_dimensionless_rtp():
+    stack = StackDataset(
+        u.Quantity(np.linspace(1.0, 2.0, 4), u.R_sun),
+        u.Quantity(np.linspace(0.1, 1.0, 4), u.rad),
+        u.Quantity(np.linspace(0.0, 2.0, 4), u.rad),
+    )
+    n = ExtractNode()
+    n.params.set("component", "points")
+    out = n.evaluate({"x": stack})
+    assert isinstance(out, Array)
+    assert out.shape == (3, 4)
+    assert out.quantity.unit == u.dimensionless_unscaled
+    np.testing.assert_allclose(out.quantity.value[0], np.linspace(1.0, 2.0, 4))
+
+
+def _vector_group_stack(units=("G", "G", "G")) -> StackDataset:
+    pts = u.Quantity(np.linspace(1.0, 2.0, 4), u.R_sun)
+    values = {
+        "spine_r": np.arange(4.0) * u.Unit(units[0]),
+        "spine_t": np.arange(4.0) * 2 * u.Unit(units[1]),
+        "spine_p": np.arange(4.0) * 3 * u.Unit(units[2]),
+        "fan_normal_r": np.ones(4) * u.one,
+        "fan_normal_t": np.zeros(4) * u.one,
+        "fan_normal_p": np.zeros(4) * u.one,
+    }
+    return StackDataset(pts, pts, pts, values)
+
+
+def test_stack_offers_vector_groups_and_keeps_scalar_choices():
+    n = ExtractNode()
+    n.refresh_domains({"x": _vector_group_stack()})
+    choices = n.params["component"].choices
+    assert "spine" in choices and "fan_normal" in choices
+    assert "spine_r" in choices and "points" in choices
+    assert choices.count("points") == 1  # points_r/t/p is not a second group
+
+
+def test_vector_group_extracts_stacked_array_with_shared_unit():
+    stack = _vector_group_stack()
+    n = ExtractNode()
+    n.refresh_domains({"x": stack})
+    n.params.set("component", "spine")
+    out = n.evaluate({"x": stack})
+    assert out.shape == (3, 4)
+    assert out.quantity.unit == u.G
+    np.testing.assert_allclose(out.quantity.value[1], np.arange(4.0) * 2)
+    np.testing.assert_allclose(out.quantity.value[2], np.arange(4.0) * 3)
+
+
+def test_vector_group_converts_to_the_first_components_unit():
+    stack = _vector_group_stack(units=("m", "km", "m"))
+    n = ExtractNode()
+    n.refresh_domains({"x": stack})
+    n.params.set("component", "spine")
+    out = n.evaluate({"x": stack})
+    assert out.quantity.unit == u.m
+    np.testing.assert_allclose(out.quantity.value[1], np.arange(4.0) * 2000.0)
+
+
+def test_vector_group_with_incompatible_units_raises():
+    stack = _vector_group_stack(units=("G", "s", "G"))
+    n = ExtractNode()
+    n.refresh_domains({"x": stack})
+    n.params.set("component", "spine")
+    with pytest.raises(EvaluationError, match="spine"):
+        n.evaluate({"x": stack})
+
+
+def test_grid_with_a_triple_offers_the_group():
+    shape = (3, 2, 4)
+    grid = GridDataset(
+        u.Quantity([1.0, 2.0, 3.0], u.R_sun),
+        u.Quantity([0.5, 1.0], u.rad),
+        u.Quantity([0.0, 1.0, 2.0, 3.0], u.rad),
+        {
+            "e_r": np.ones(shape) * u.G,
+            "e_t": 2 * np.ones(shape) * u.G,
+            "e_p": 3 * np.ones(shape) * u.G,
+        },
+    )
+    n = ExtractNode()
+    n.refresh_domains({"x": grid})
+    assert "e" in n.params["component"].choices
+    assert "e_r" in n.params["component"].choices
+    n.params.set("component", "e")
+    out = n.evaluate({"x": grid})
+    assert out.shape == (3, 3, 2, 4)
+
+
+def test_blank_default_choice_is_unchanged_by_groups():
+    n = ExtractNode()
+    n.refresh_domains({"x": _vector_group_stack()})
+    assert n.params["component"].value is None
+    with pytest.raises(EvaluationError, match="no single default"):
+        n.evaluate({"x": _vector_group_stack()})
+
+
+def test_one_point_stack_group_is_three_by_one():
+    one = StackDataset(
+        u.Quantity([1.0], u.R_sun),
+        u.Quantity([1.0], u.rad),
+        u.Quantity([1.0], u.rad),
+        {"v_r": [1.0] * u.one, "v_t": [2.0] * u.one, "v_p": [3.0] * u.one},
+    )
+    n = ExtractNode()
+    n.refresh_domains({"x": one})
+    n.params.set("component", "v")
+    assert n.evaluate({"x": one}).shape == (3, 1)
+
+
+def test_real_component_wins_over_a_same_named_triple():
+    pts = u.Quantity(np.linspace(1.0, 2.0, 4), u.R_sun)
+    stack = StackDataset(
+        pts,
+        pts,
+        pts,
+        {
+            "x": np.full(4, 7.0) * u.G,
+            "x_r": np.ones(4) * u.G,
+            "x_t": np.ones(4) * u.G,
+            "x_p": np.ones(4) * u.G,
+        },
+    )
+    n = ExtractNode()
+    n.refresh_domains({"x": stack})
+    assert n.params["component"].choices.count("x") == 1
+    n.params.set("component", "x")
+    out = n.evaluate({"x": stack})
+    assert out.shape == (4,)
+    np.testing.assert_allclose(out.quantity.value, 7.0)

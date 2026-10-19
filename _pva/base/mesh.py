@@ -33,7 +33,7 @@ so ``import _pva.base`` stays pyvista-free (precedent: ``shapes.py``,
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 __all__ = [
     "MeshDataset",
     "expand_array_name",
+    "vector_groups",
     "to_mesh",
     "from_mesh",
     "to_cartesian",
@@ -81,6 +82,25 @@ def expand_array_name(name: str, ncomp: int) -> tuple[str, ...]:
     if ncomp == 3:
         return (f"{name}_r", f"{name}_t", f"{name}_p")
     return tuple(f"{name}_{i}" for i in range(ncomp))
+
+
+def vector_groups(names: Iterable[str]) -> tuple[str, ...]:
+    """The three-component groups present in ``names``: every base
+    ``X`` whose ``X_r``, ``X_t`` and ``X_p`` all appear, in order of
+    first appearance.  The inverse of :func:`expand_array_name` for a
+    3-component array."""
+    names = tuple(names)
+    present = set(names)
+    groups: list[str] = []
+    for name in names:
+        if not name.endswith(("_r", "_t", "_p")):
+            continue
+        base = name[:-2]
+        if base and base not in groups and all(
+            f"{base}{suffix}" in present for suffix in ("_r", "_t", "_p")
+        ):
+            groups.append(base)
+    return tuple(groups)
 
 
 def _ncomp(arr: np.ndarray) -> int:

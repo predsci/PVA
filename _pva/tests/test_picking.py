@@ -10,7 +10,9 @@ import numpy as np
 import pytest
 from astropy import units as u
 
-from _pva.base.picking import PickHits, hits_to_stack, order_by_distance
+import dataclasses
+
+from _pva.base.picking import MeshPick, PickHits, hits_to_stack, order_by_distance
 
 
 class TestPickHitsConstructors:
@@ -81,3 +83,16 @@ class TestHitsToStack:
         hits = PickHits.single((1.0, 0.0, 0.0))
         stack = hits_to_stack(hits, frame="cartesian")
         np.testing.assert_array_equal(stack.values["hit"].value, [0])
+
+
+class TestMeshPick:
+    def test_construction_carries_the_node_and_the_dataset_itself(self):
+        data = object()
+        pick = MeshPick(7, data)
+        assert pick.node_id == 7
+        assert pick.data is data
+
+    def test_is_frozen(self):
+        pick = MeshPick(7, object())
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            pick.node_id = 8  # type: ignore[misc]

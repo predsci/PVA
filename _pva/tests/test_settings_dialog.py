@@ -375,6 +375,12 @@ class TestMakeSettingEditor:
         assert widget.findChild(QLineEdit).text() == "/z"
         assert commits == []
 
+    def test_dialog_is_not_a_tool_window(self, offscreen_qapp, tmp_path):
+        from PySide6.QtCore import Qt
+
+        dialog = SettingsDialog(Settings(path=tmp_path / "s.yaml"))
+        assert (dialog.windowFlags() & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Window
+
     def test_dialog_folder_rows_carry_browse_buttons(self, offscreen_qapp, tmp_path):
         dialog = SettingsDialog(Settings(path=tmp_path / "s.yaml"))
         for key in ("data.directory", "capture.directory"):
@@ -1233,6 +1239,89 @@ class TestChromeRolesAndSpacing:
 # ---------------------------------------------------------------------------
 # Groups tab
 # ---------------------------------------------------------------------------
+
+
+class TestGroupsTabFavorites:
+    @staticmethod
+    def _tab(favorites):
+        from _pva.base.paths import groups_dir
+
+        directory = groups_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory, _GroupsTab(groups_directory=directory, favorites=favorites)
+
+    def test_star_buttons_reflect_and_toggle_favorites(self, offscreen_qapp):
+        from PySide6.QtWidgets import QToolButton
+
+        from _pva.base.favorites import Favorites, template_key
+        from _pva.base.templates import stock_groups
+
+        favorites = Favorites(autosave=False)
+        directory, tab = self._tab(favorites)
+        path = _save(directory, "Mine")
+        favorites.add(("group", template_key(path)))
+        tab.refresh()
+
+        user_stars = tab._user_box.findChildren(QToolButton)
+        stars = [b for b in user_stars if b.toolTip() == "Favorite"]
+        assert len(stars) == 1
+        assert stars[0].isChecked()
+        stars[0].click()
+        assert ("group", template_key(path)) not in favorites
+        stars[0].click()
+        assert ("group", template_key(path)) in favorites
+
+        stock_stars = [
+            b for b in tab._stock_box.findChildren(QToolButton) if b.toolTip() == "Favorite"
+        ]
+        assert len(stock_stars) == len(stock_groups().flat())
+        stock_stars[0].click()
+        assert any(key.startswith("stock:") for key in favorites.groups)
+
+    def test_rename_rewrites_key_at_same_index(self, offscreen_qapp):
+        from _pva.base.favorites import Favorites, template_key
+
+        favorites = Favorites(autosave=False)
+        directory, tab = self._tab(favorites)
+        path = _save(directory, "Original")
+        favorites.add(("node", "Slice"))
+        favorites.add(("group", template_key(path)))
+        favorites.add(("node", "Tracer"))
+        tab.refresh()
+        name_edit = next(
+            w for w in tab._user_box.findChildren(QLineEdit) if w.text() == "Original"
+        )
+        name_edit.setText("Renamed")
+        name_edit.editingFinished.emit()
+        assert favorites.entries[1] == ("group", "user:renamed")
+        assert len(favorites) == 3
+
+    def test_delete_removes_key(self, offscreen_qapp):
+        from _pva.base.favorites import Favorites, template_key
+
+        favorites = Favorites(autosave=False)
+        directory, tab = self._tab(favorites)
+        path = _save(directory, "Original")
+        favorites.add(("group", template_key(path)))
+        tab.refresh()
+        button = next(iter(tab._user_box.findChildren(ConfirmButton)))
+        button.click()
+        button.click()
+        assert not path.exists()
+        assert len(favorites) == 0
+
+    def test_no_store_means_no_star_buttons(self, offscreen_qapp, tmp_path):
+        from PySide6.QtWidgets import QToolButton
+
+        _save(tmp_path, "Mine")
+        tab = _GroupsTab(groups_directory=tmp_path)
+        tab.refresh()
+        assert not [
+            b
+            for box in (tab._user_box, tab._stock_box)
+            for b in box.findChildren(QToolButton)
+            if b.toolTip() == "Favorite"
+        ]
 
 
 class TestGroupsTab:

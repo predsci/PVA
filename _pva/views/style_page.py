@@ -226,7 +226,6 @@ STYLE_SPECS: tuple[StyleSpec, ...] = (
         "canvas_colors", "sticky_text", "Sticky note text", StyleKind.COLOR, "Canvas"
     ),
     StyleSpec("edges", "data_color", "Edge color", StyleKind.COLOR, "Canvas"),
-    StyleSpec("app", "show_grid", "Show grid", StyleKind.BOOL, "Canvas"),
     StyleSpec(
         "app",
         "edge_style",
@@ -276,6 +275,7 @@ STYLE_SPECS: tuple[StyleSpec, ...] = (
     StyleSpec(
         "metrics", "chrome_radius", "Chrome corner radius", StyleKind.FLOAT, "Layout"
     ),
+    StyleSpec("metrics", "menu_radius", "Menu corner radius", StyleKind.FLOAT, "Layout"),
     StyleSpec("metrics", "field_min_h", "Field min height", StyleKind.FLOAT, "Layout"),
     StyleSpec(
         "metrics", "form_row_spacing", "Form row spacing", StyleKind.FLOAT, "Layout"

@@ -1,4 +1,4 @@
-version: 0.1.0
+version: 1.0.0
 name: Trace Forward
 nodes:
 - type: MAS File
@@ -36,8 +36,6 @@ nodes:
   params:
     r: {value: 1.0, unit: R_sun}
     values: polarity
-    r0: {value: 1.0, unit: R_sun}
-    r1: {value: 30.0, unit: R_sun}
 - type: Plot
   title: Plot
   position: [600, 240]

@@ -1,0 +1,107 @@
+version: 1.0.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [2130, 0]
+- id: 1
+  type: MAS File
+  title: MAS File
+  position: [70, 120]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 2
+  type: Read
+  title: Read All
+  position: [370, 120]
+- id: 3
+  type: To Mesh
+  title: To Mesh
+  position: [670, 120]
+- id: 4
+  type: Contour
+  title: Br = 0
+  position: [970, 120]
+  params:
+    isosurfaces: 1
+    range: [0.0, 0.0]
+- id: 5
+  type: Plot
+  title: Plot
+  position: [1270, 120]
+  params:
+    color_by: solid
+    color: '#c2975a'
+    show_scalar_bar: false
+- id: 6
+  type: MAS File
+  title: MAS File
+  position: [70, 360]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: rho002
+- id: 7
+  type: Read
+  title: Read All
+  position: [370, 360]
+- id: 8
+  type: Log10
+  title: Log10
+  position: [670, 360]
+- id: 9
+  type: Sample
+  title: Sample
+  position: [1550, 180]
+- id: 10
+  type: Plot
+  title: Plot
+  position: [1850, 180]
+  params:
+    cmap: viridis
+edges:
+- {src: 1, dst: 2, port: reader}
+- {src: 2, dst: 3, port: x}
+- {src: 3, dst: 4, port: x}
+- {src: 4, dst: 5, port: in}
+- {src: 6, dst: 7, port: reader}
+- {src: 7, dst: 8, port: x}
+- {src: 4, dst: 9, port: x}
+- {src: 8, dst: 9, port: field}
+- {src: 9, dst: 10, port: in}
+- {src: 5, dst: 0, port: scene}
+- {src: 10, dst: 0, port: scene}
+groups:
+- {id: 0, name: Sampled Current Sheet, members: [9, 10], collapsed: false, parent: null}
+- {id: 1, name: Current Sheet, members: [1, 2, 3, 4, 5], collapsed: false, parent: 0}
+- {id: 2, name: Log10 Density, members: [6, 7, 8], collapsed: true, parent: 0}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    Current Sheet Sampled colors the current sheet (the Br = 0 isosurface, same recipe as the Current Sheet template) by a second quantity: Sample interpolates log10 density onto the sheet's own mesh points.
+
+    Swap the density MAS File node's path for a t002 (temperature) file to color the sheet by temperature instead -- Sample works with whatever field you wire into its field port.
+
+    Built from: Groups ▸ Stock ▸ Surfaces ▸ Current Sheet.
+- id: 1
+  title: Sampled Current Sheet
+  body: The current sheet surface, colored by a second, interpolated quantity.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Current Sheet
+  body: The Br = 0 isosurface -- the current sheet.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Log10 Density
+  body: Density read in and log10'd, ready to promote to a mesh or sample.
+  collapsed: true
+  group: 2
+camera: null
+plotter: 0

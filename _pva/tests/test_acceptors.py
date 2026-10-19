@@ -126,3 +126,30 @@ class TestSplitForMenu:
         assert len(flat) == 5
         assert len(rest) == 10
         assert not ({n for n, _ in flat} & {n for n, _ in rest})
+
+
+class TestAdaptation:
+    def test_grid_source_with_component_is_an_array(self):
+        node = GridScalarNode()
+        assert source_kinds(node, component="values") == (Kind("primitive", "array"),)
+
+    def test_array_source_component_kind_is_unchanged(self):
+        node = GridScalarNode()
+        assert source_kinds(node) != (Kind("primitive", "array"),)
+
+    def test_array_reaches_a_number_only_port(self):
+        from _pva.base.acceptors import _first_accepting_port
+
+        array = Kind("primitive", "array")
+        ports = (("n", (Kind("primitive", "number"),)),)
+        assert _first_accepting_port(ports, (array,)) == ("n", array)
+
+    def test_time_reaches_no_array_port(self):
+        from _pva.base.acceptors import _first_accepting_port
+
+        ports = (("a", (Kind("primitive", "array"),)),)
+        assert _first_accepting_port(ports, (Kind("primitive", "time"),)) is None
+
+    def test_array_kind_still_lists_registered_acceptors(self):
+        matches = acceptors_for((Kind("primitive", "array"),), NODE_REGISTRY)
+        assert matches

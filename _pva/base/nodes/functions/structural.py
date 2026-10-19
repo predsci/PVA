@@ -40,11 +40,15 @@ from collections.abc import Iterable
 import astropy.units as u
 import numpy as np
 
-from ...dataset import AXIS_NAMES, GridDataset, StackDataset, rebuild_stack
+from ...align import cell_size
+from ...dataset import AXIS_NAMES, GridDataset, StackDataset
+from ...errors import EvaluationError
 from ...params import Parameter, ParamKind, ParameterSet
 from ...registries import register_node
+from ...slicing import slice_grid, slice_stack
 from ..abc import FunctionNode, Kind, Port
 from ._scaffold import evaluation_error, get_input, guard, require
+from .registry_entries import live_rtol
 
 __all__ = ["SliceNode", "VSliceNode", "_inclusive_window"]
 
@@ -141,21 +145,14 @@ class _StructuralBase(FunctionNode):
         value (index space for Slice, value space for VSlice)."""
 
     def _slice_grid(self, ds: GridDataset) -> GridDataset:
-        windows = [
+        windows = tuple(
             self._axis_window(ds, i, axis) or slice(None)
             for i, axis in enumerate(AXIS_NAMES)
-        ]
-        scales = [s[w] for s, w in zip(ds.scales, windows)]
-        for axis, scale in zip(AXIS_NAMES, scales):
-            require(
-                self,
-                scale.size > 0,
-                f"axis {axis}: the window selects no points",
-            )
-        values = {
-            name: v[windows[0], windows[1], windows[2]] for name, v in ds.values.items()
-        }
-        return GridDataset(scales[0], scales[1], scales[2], values)
+        )
+        try:
+            return slice_grid(ds, windows)
+        except EvaluationError as exc:
+            raise evaluation_error(self, str(exc)) from exc
 
     # -- stack helpers -----------------------------------------------------
 
@@ -186,13 +183,10 @@ class _StructuralBase(FunctionNode):
             )
         else:
             raise evaluation_error(self, f"unsupported stack point rank {ndim}")
-        points = [q[windows] for q in (ds.r, ds.t, ds.p)]
-        values = {name: v[windows] for name, v in ds.values.items()}
-        # Time indexes axis 0 (the entry axis) -- windows[0] is the
-        # line window for a 2-D stack, the point window for a 1-D one;
-        # either way it's the same axis a time scale indexes.
-        time = ds.time[windows[0]] if ds.time is not None else None
-        return rebuild_stack(ds, points[0], points[1], points[2], values, time=time)
+        try:
+            return slice_stack(ds, windows)
+        except EvaluationError as exc:
+            raise evaluation_error(self, str(exc)) from exc
 
     # -- evaluation --------------------------------------------------------
 
@@ -309,7 +303,7 @@ class VSliceNode(_StructuralBase):
         #: bounds/derived default without waiting for the next
         #: stale-domains refresh (mirrors the Reader materializer's
         #: `_last_domains`).
-        self._native_spans: dict[str, tuple[float, float, u.UnitBase]] = {}
+        self._native_spans: dict[str, tuple[float, float, u.UnitBase, int]] = {}
         super().__init__(title)
 
     def _resolve_window(
@@ -334,7 +328,11 @@ class VSliceNode(_StructuralBase):
         if lo == hi:
             index = int(np.argmin(np.abs(values - scale_lo)))
             return slice(index, index + 1)  # pin at the nearest point
-        selected = (values >= scale_lo) & (values <= scale_hi)
+        # A window endpoint typed as an exact 0 or pi must still take a
+        # remeshed scale point a round-off away from it: widen the
+        # closed window by the alignment tolerance of one grid spacing.
+        tol = live_rtol() * cell_size(values)
+        selected = (values >= scale_lo - tol) & (values <= scale_hi + tol)
         require(
             self,
             bool(np.any(selected)),
@@ -354,8 +352,8 @@ class VSliceNode(_StructuralBase):
     ) -> None:
         scale = ds.scales[axis_index]
         lo, hi = float(np.min(scale.value)), float(np.max(scale.value))
-        self._native_spans[AXIS_NAMES[axis_index]] = (lo, hi, scale.unit)
-        self._apply_derived_from_native(param, lo, hi, scale.unit)
+        self._native_spans[AXIS_NAMES[axis_index]] = (lo, hi, scale.unit, int(scale.size))
+        self._apply_derived_from_native(param, lo, hi, scale.unit, int(scale.size))
 
     @staticmethod
     def _apply_derived_from_native(
@@ -363,6 +361,7 @@ class VSliceNode(_StructuralBase):
         lo: float,
         hi: float,
         native_unit: u.UnitBase | None,
+        size: int = 2,
     ) -> None:
         """Convert a native-unit ``(lo, hi)`` span into ``param``'s
         *current* unit and write ``minimum``/``maximum``/``derived``
@@ -381,7 +380,11 @@ class VSliceNode(_StructuralBase):
         ):
             span = u.Quantity([lo, hi], native_unit).to(param.unit)
             lo, hi = float(span[0].value), float(span[1].value)
-        param.set_bounds(lo, hi)
+        # The bounds admit the alignment tolerance of one grid spacing
+        # beyond the data extent, so a window typed as exactly 0 (or pi)
+        # is accepted on a remeshed axis that starts a round-off away.
+        slack = live_rtol() * abs(hi - lo) / max(size - 1, 1)
+        param.set_bounds(lo - slack, hi + slack)
         param.set_derived((lo, hi))
 
     def _on_param_change(self, param: Parameter) -> None:

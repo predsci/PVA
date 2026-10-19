@@ -2,8 +2,8 @@
 
 Moved out of ``app.py`` (the app.py line-budget test,
 ``test_app_line_count_stays_under_budget`` -- adding the Macros menu
-needed the room): the File / Edit / Nodes / Groups / View / Capture /
-Macros menus, their cross-menu wiring, and the window-wide
+needed the room): the File / Edit / Nodes / Groups / Favorites / View /
+Macros / Help menus (Export ▸ under File), their cross-menu wiring, and the window-wide
 ``QShortcut``s (graph delete/evaluate/run, Auto execution toggle) and
 the quick-add palette's own shortcut.  The Edit menu is the one wired here rather than in
 ``app.py`` too, per the same line-budget discipline.  The View menu
@@ -28,20 +28,53 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from PySide6.QtGui import QShortcut
+from PySide6.QtWidgets import QApplication
 
+from ..base.paths import pva_home
 from ..base.registries import NODE_REGISTRY
-from .capture_ui import CaptureMenu
+from .branding import DOCS_URL, FEEDBACK_URL, TEMPLATES_URL
+from .capture_ui import ExportMenu
+from .datafiles_ui import DatafileDownloadUI
+from .favorites_ui import FavoritesMenu, on_palette_accepted
 from .keymap import key_sequences
 from .macro_ui import MacrosMenu
-from .menus import EditMenu, FileMenu, GroupsMenu, build_add_menu
+from . import menus
+from .menus import (
+    EditMenu,
+    FileMenu,
+    GroupsMenu,
+    HelpMenu,
+    build_add_menu,
+    groups_snapshot,
+)
 from .palette import QuickAddPalette
 from .session_ui import SessionFiles
 from .view_menu import ViewMenu
+from .view_recall import install_view_recall
 
 if TYPE_CHECKING:
     from ..app import PvaMainWindow
 
 __all__ = ["build_menus", "on_main_plotter_changed"]
+
+
+def _open_link(window: PvaMainWindow, url: str) -> None:
+    """Open ``url`` in the system browser and log the outcome."""
+    if menus.open_external_url(url):
+        window._log("help", f"opened {url}")
+    else:
+        window._log("help", f"could not open {url}", ok=False)
+
+
+def _open_pva_home(window: PvaMainWindow) -> None:
+    """Open the PVA home folder (created if missing) in the system file
+    browser and log the outcome."""
+    home = pva_home()
+    home.mkdir(parents=True, exist_ok=True)
+    if menus.open_external_url(home.as_uri()):
+        window._log("file", f"opened {home}")
+    else:
+        window._log("file", f"could not open {home}", ok=False)
 
 
 def on_main_plotter_changed(window: PvaMainWindow, node_id: int) -> None:
@@ -81,13 +114,33 @@ def on_main_plotter_changed(window: PvaMainWindow, node_id: int) -> None:
 def build_menus(window: PvaMainWindow) -> None:
     """Build and wire the main window's whole menu bar."""
     bar = window.menuBar()
-    window.file_menu = FileMenu(window)
+    window.export_menu = ExportMenu.for_window(window)
+    window.file_menu = FileMenu(window, export_menu=window.export_menu)
     bar.addMenu(window.file_menu)
     window.session_files = SessionFiles(window, window.core.session, log=window._log)
     window.session_files.before_replace = window.core.worker.supersede
     window.session_files.on_setting_applied = window.pane_docks.on_setting_applied
     window.session_files.connect_menu(window.file_menu)
+    canvas_tab = window.pane_docks.canvas_tab
+    canvas_tab.reloadRequested.connect(window.session_files.reload_session)
+    canvas_tab.settingsRequested.connect(window.session_files.open_settings)
+
+    def _on_path_changed(path) -> None:
+        window.file_menu.reload_action.setEnabled(path is not None)
+        canvas_tab.set_reload_enabled(path is not None)
+
+    window.session_files.on_path_changed = _on_path_changed
+    window.file_menu.browseTemplatesRequested.connect(
+        partial(_open_link, window, TEMPLATES_URL)
+    )
+    window.file_menu.pvaHomeRequested.connect(partial(_open_pva_home, window))
     window.session_files.update_title()
+    window.datafile_download = DatafileDownloadUI(
+        window, window.file_menu, log=window._log
+    )
+    app = QApplication.instance()
+    if app is not None:
+        app.aboutToQuit.connect(window.datafile_download.shutdown)
 
     window.edit_menu = EditMenu(window.core.history, window)
     bar.addMenu(window.edit_menu)
@@ -108,12 +161,29 @@ def build_menus(window: PvaMainWindow) -> None:
     )
     window.groups_menu.on_error = window._template_error
     bar.addMenu(window.groups_menu)
+    groups_provider = partial(groups_snapshot, window._template_error)
+    window.favorites_menu = FavoritesMenu(
+        window.favorites,
+        NODE_REGISTRY,
+        window._on_add_node,
+        groups_provider=groups_provider,
+        parent=window,
+    )
+    window.favorites_menu.templateRequested.connect(window.core.editing.add_template)
+    window.favorites_menu.on_error = window._template_error
+    bar.addMenu(window.favorites_menu)
     window.view_menu = ViewMenu(window.pane_docks, window.graph_view)
     bar.addMenu(window.view_menu)
-    window.capture_menu = CaptureMenu.for_window(window)
-    bar.addMenu(window.capture_menu)
     window.macros_menu = MacrosMenu.for_window(window)
     bar.addMenu(window.macros_menu)
+    window.help_menu = HelpMenu(window)
+    window.help_menu.helpRequested.connect(partial(_open_link, window, DOCS_URL))
+    window.help_menu.feedbackRequested.connect(partial(_open_link, window, FEEDBACK_URL))
+    bar.addMenu(window.help_menu)
+    # Installed after the macro key filter on purpose: the most recently
+    # installed application filter runs first, so a bare-digit macro
+    # never fires inside a viewport.
+    install_view_recall(window)
     for sequence in key_sequences("graph.delete"):
         shortcut = QShortcut(sequence, window.graph_view)
         shortcut.activated.connect(window._on_delete_selection)
@@ -132,8 +202,14 @@ def build_menus(window: PvaMainWindow) -> None:
         )
     # The other half of the Nodes menu: everything the menu offers,
     # reachable by name (views/palette.py).
-    window.quick_add = QuickAddPalette(NODE_REGISTRY, window)
-    window.quick_add.accepted.connect(window._on_palette_accepted)
+    window.quick_add = QuickAddPalette(
+        NODE_REGISTRY,
+        window,
+        groups_provider=groups_provider,
+        favorites=window.favorites,
+    )
+    window.quick_add.accepted.connect(partial(on_palette_accepted, window))
+    window.pane_docks.canvas_tab.set_favorites(window.favorites)
     for sequence in key_sequences("palette.open"):
         shortcut = QShortcut(sequence, window)
         shortcut.activated.connect(window._open_palette)

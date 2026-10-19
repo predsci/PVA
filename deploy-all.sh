@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# deploy-all.sh — build every PVA packaging target (macOS arm64/x86_64,
-# Linux aarch64/x86_64) in one run
+# deploy-all.sh — build every PVA packaging target (macOS arm64/x86_64 in
+# the macos15 and macos12 variants, Linux aarch64/x86_64) in one run
 # ─────────────────────────────────────────────────────────────────────────────
 #
 # Usage: ./deploy-all.sh [options]
-#   --targets LIST     comma list from macos-arm64, macos-x86_64,
-#                       linux-aarch64, linux-x86_64, all (default: all)
+#   --targets LIST     comma list from macos15-arm64, macos12-arm64,
+#                       macos15-x86_64, macos12-x86_64, linux-aarch64,
+#                       linux-x86_64, all (default: all). The macosNN
+#                       prefix is the deploy.sh --variant: four macOS
+#                       builds, two per arch.
 #   --out DIR           forwarded to both scripts (default: repo root);
 #                       "desktop" is shorthand for ~/Desktop, "~" is expanded
 #   --version X         override version (default: _pva/__init__.py
@@ -81,8 +84,11 @@ _banner() {
 _usage() {
     cat <<'EOF'
 Usage: ./deploy-all.sh [options]
-  --targets LIST     comma list from macos-arm64, macos-x86_64,
-                     linux-aarch64, linux-x86_64, all (default: all)
+  --targets LIST     comma list from macos15-arm64, macos12-arm64,
+                     macos15-x86_64, macos12-x86_64, linux-aarch64,
+                     linux-x86_64, all (default: all). The macosNN
+                     prefix is the deploy.sh --variant: four macOS
+                     builds, two per arch.
   --out DIR          forwarded to both scripts (default: repo root);
                      "desktop" is shorthand for ~/Desktop, "~" is expanded
   --version X        override version (default: _pva/__init__.py
@@ -152,12 +158,13 @@ _resolve_out_dir() {
 }
 
 _all_targets() {
-    printf '%s\n' "macos-arm64" "macos-x86_64" "linux-aarch64" "linux-x86_64"
+    printf '%s\n' "macos15-arm64" "macos12-arm64" "macos15-x86_64" "macos12-x86_64" \
+        "linux-aarch64" "linux-x86_64"
 }
 
 _valid_target() {
     case "$1" in
-        macos-arm64|macos-x86_64|linux-aarch64|linux-x86_64) return 0 ;;
+        macos15-arm64|macos12-arm64|macos15-x86_64|macos12-x86_64|linux-aarch64|linux-x86_64) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -176,17 +183,26 @@ _targets_for_selection() {
 
 _arch_for_target() {
     case "$1" in
-        macos-arm64) echo "arm64" ;;
-        macos-x86_64) echo "x86_64" ;;
+        macos15-arm64|macos12-arm64) echo "arm64" ;;
+        macos15-x86_64|macos12-x86_64) echo "x86_64" ;;
         linux-aarch64) echo "aarch64" ;;
         linux-x86_64) echo "x86_64" ;;
         *) _die "Unknown target: $1" ;;
     esac
 }
 
+# deploy.sh --variant for a macOS target.
+_variant_for_target() {
+    case "$1" in
+        macos15-*) echo "macos15" ;;
+        macos12-*) echo "macos12" ;;
+        *) _die "Not a macOS target: $1" ;;
+    esac
+}
+
 _is_macos_target() {
     case "$1" in
-        macos-arm64|macos-x86_64) return 0 ;;
+        macos15-arm64|macos12-arm64|macos15-x86_64|macos12-x86_64) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -195,14 +211,15 @@ _log_path_for_target() {
     echo "${LOGS_DIR}/$1.log"
 }
 
-# <out>/pva-deploy/<arch>/dist/PVA-<ver>-<arch>.dmg or
+# <out>/pva-deploy/<arch>-<variant>/dist/PVA-<ver>-<arch>-<variant>.dmg or
 # <out>/pva-deploy-linux/<arch>/dist/PVA-<ver>-<arch>.AppImage -- the same
 # naming rules deploy.sh/deploy-linux.sh use for their own output.
 _artifact_path_for_target() {
-    local target="$1" arch
+    local target="$1" arch variant
     arch="$(_arch_for_target "${target}")"
     if _is_macos_target "${target}"; then
-        echo "${OUT_ROOT}/pva-deploy/${arch}/dist/${APP_NAME}-${PVA_VERSION}-${arch}.dmg"
+        variant="$(_variant_for_target "${target}")"
+        echo "${OUT_ROOT}/pva-deploy/${arch}-${variant}/dist/${APP_NAME}-${PVA_VERSION}-${arch}-${variant}.dmg"
     else
         echo "${OUT_ROOT}/pva-deploy-linux/${arch}/dist/${APP_NAME}-${PVA_VERSION}-${arch}.AppImage"
     fi
@@ -213,11 +230,12 @@ _artifact_path_for_target() {
 # rather than a function return value -- bash 3.2 has no clean way to
 # return an array from a function.
 _build_target_cmd() {
-    local target="$1" arch
+    local target="$1" arch variant
     arch="$(_arch_for_target "${target}")"
 
     if _is_macos_target "${target}"; then
-        TARGET_CMD=(bash "${DEPLOY_SH}" --arch "${arch}" --out "${OUT_ROOT}")
+        variant="$(_variant_for_target "${target}")"
+        TARGET_CMD=(bash "${DEPLOY_SH}" --arch "${arch}" --variant "${variant}" --out "${OUT_ROOT}")
         [[ -n "${version_override}" ]] && TARGET_CMD+=(--version "${version_override}")
         ${skip_env} && TARGET_CMD+=(--skip-env)
         ${no_smoke} && TARGET_CMD+=(--no-smoke)
@@ -239,9 +257,10 @@ _build_target_cmd() {
 # Populates TARGET_CMD with a `deploy.sh --env-only` invocation for $1 (a
 # validated macOS target name) -- used by --prepare-envs.
 _build_prepare_env_cmd() {
-    local target="$1" arch
+    local target="$1" arch variant
     arch="$(_arch_for_target "${target}")"
-    TARGET_CMD=(bash "${DEPLOY_SH}" --arch "${arch}" --env-only --out "${OUT_ROOT}")
+    variant="$(_variant_for_target "${target}")"
+    TARGET_CMD=(bash "${DEPLOY_SH}" --arch "${arch}" --variant "${variant}" --env-only --out "${OUT_ROOT}")
 }
 
 #------------------------------------------------------------------------------
@@ -313,11 +332,11 @@ done
 # variable error, not the friendly message this validation exists to give.
 if [[ "${targets_selection}" != "all" ]]; then
     [[ -n "${targets_selection}" ]] \
-        || _die "--targets must be a comma list from: macos-arm64, macos-x86_64, linux-aarch64, linux-x86_64, or 'all' (got: \"\")"
+        || _die "--targets must be a comma list from: macos15-arm64, macos12-arm64, macos15-x86_64, macos12-x86_64, linux-aarch64, linux-x86_64, or 'all' (got: \"\")"
     IFS=',' read -r -a requested_targets <<< "${targets_selection}"
     for target_name in "${requested_targets[@]}"; do
         _valid_target "${target_name}" \
-            || _die "--targets must be a comma list from: macos-arm64, macos-x86_64, linux-aarch64, linux-x86_64, or 'all' (got: ${target_name})"
+            || _die "--targets must be a comma list from: macos15-arm64, macos12-arm64, macos15-x86_64, macos12-x86_64, linux-aarch64, linux-x86_64, or 'all' (got: ${target_name})"
     done
 fi
 

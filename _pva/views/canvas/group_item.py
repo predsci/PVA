@@ -67,7 +67,7 @@ from ..style import (
     paint_card_shadow,
     shadow_margin,
 )
-from .card_layout import side_normal
+from .card_layout import grid_snap, side_normal, snap_point
 from .grouping import card_layout, card_origin, group_frame
 from .node_item import (
     PortDot,
@@ -209,7 +209,11 @@ class GroupCardItem(_CardPaintMixin, QGraphicsObject):
         group_model.nameChanged.connect(self._on_name_changed)
 
         self._last_pos = card_origin(m.position for m in self.members)
-        self.setPos(*self._last_pos)
+        self._syncing_pos = True
+        try:
+            self.setPos(*self._last_pos)
+        finally:
+            self._syncing_pos = False
         self.setToolTip(tooltip_text("Group", self.group_id))
 
     # -- construction --------------------------------------------------------
@@ -466,6 +470,14 @@ class GroupCardItem(_CardPaintMixin, QGraphicsObject):
     def itemChange(  # noqa: N802 (Qt API)
         self, change: QGraphicsItem.GraphicsItemChange, value: object
     ) -> object:
+        if (
+            change == QGraphicsItem.GraphicsItemChange.ItemPositionChange
+            and not self._syncing_pos
+        ):
+            spacing = grid_snap("nodes")
+            if spacing is not None:
+                x, y = snap_point(value.x(), value.y(), spacing)
+                return QPointF(x, y)
         if change == QGraphicsItem.GraphicsItemChange.ItemPositionHasChanged:
             new_pos = (self.x(), self.y())
             if not self._syncing_pos:

@@ -472,7 +472,7 @@ class MacroEditor(QDialog):
     def __init__(
         self, graph_model: GraphModel, parent: QWidget | None = None
     ) -> None:
-        super().__init__(parent, Qt.WindowType.Tool)
+        super().__init__(parent, Qt.WindowType.Window)
         self.setWindowTitle("Edit Macros")
         self.resize(int(APP["macro_editor_width"]), int(APP["macro_editor_height"]))
         self._graph_model = graph_model
@@ -700,7 +700,11 @@ class MacroEditor(QDialog):
         self._form.setRowVisible(self._amount_stack, show_amount)
         if show_amount and param is not None:
             amount = default_amount(param)
-            if param.kind in (ParamKind.INT, ParamKind.INTRANGE):
+            if param.kind in (
+                ParamKind.INT,
+                ParamKind.INTRANGE,
+                ParamKind.INTVECTOR,
+            ):
                 self._amount_stack.setCurrentWidget(self._amount_int)
                 self._amount_int.setValue(int(round(amount)))
             else:

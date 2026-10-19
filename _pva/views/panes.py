@@ -54,7 +54,7 @@ from __future__ import annotations
 import contextlib
 import html
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -82,7 +82,7 @@ from ..base.nodes.abc import PortGroup
 from ..base.units import is_angle_unit, is_length_unit, preferred_unit
 from ..models.metrics import MetricsModel
 from ..models.params import ParameterSetModel, ParamRow
-from ..models.terminal import LogRecord, TerminalModel
+from ..models.terminal import SEVERITIES, LogRecord, TerminalModel
 from .editors import make_editor
 from .cards import ParamCard
 from .style import (
@@ -128,7 +128,7 @@ def format_record(record: LogRecord) -> str:
     source = record.title
     if record.node_id is not None:
         source = f"{record.title} (node {record.node_id})"
-    return f"[{stamp}] {record.severity.upper():5s} {source}: {record.message}"
+    return f"[{stamp}] {record.severity.upper():7s} {source}: {record.message}"
 
 
 def format_record_html(record: LogRecord) -> str:
@@ -249,6 +249,22 @@ class PaneHeader(QWidget):
         layout.setContentsMargins(pad, 0, pad, 0)
         layout.addWidget(self._label)
         layout.addStretch(1)
+        #: One count badge per terminal severity (see :meth:`set_badges`),
+        #: hidden at zero: a circle ``unread_badge_diameter`` across
+        #: (fixed height, minimum width), growing sideways into a pill
+        #: once the count needs more than one digit.
+        self._badges: dict[str, QLabel] = {}
+        diameter = int(METRICS["unread_badge_diameter"])
+        for severity in SEVERITIES:
+            badge = QLabel("0", self)
+            badge.setProperty("role", "badge")
+            badge.setProperty("severity", severity)
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge.setFixedHeight(diameter)
+            badge.setMinimumWidth(diameter)
+            badge.hide()
+            layout.addWidget(badge)
+            self._badges[severity] = badge
 
         #: The height last pinned by :meth:`set_bar_height`, or
         #: ``None`` before the first polish pass -- mirrored into
@@ -258,6 +274,15 @@ class PaneHeader(QWidget):
 
         if dock is not None:
             dock.windowTitleChanged.connect(self.set_text)
+
+    def set_badges(self, counts: Mapping[str, int]) -> None:
+        """Show one badge per terminal severity carrying its count
+        (``counts`` maps severity -> int); a zero or absent count hides
+        its badge.  The badges sit inside the pinned bar height."""
+        for severity, badge in self._badges.items():
+            count = int(counts.get(severity, 0))
+            badge.setText(str(count))
+            badge.setVisible(count > 0)
 
     def set_bar_height(self, height: int) -> None:
         """Pin the bar to ``height`` px (the main-window tab bar's
@@ -312,16 +337,19 @@ class PaneHeader(QWidget):
         self.layout().setContentsMargins(pad, 0, pad, 0)
 
 
-def _payload_rows(payload: Any) -> list[tuple[str, str]]:
+def _payload_rows(payload: Any, source: str | None = None) -> list[tuple[str, str]]:
     """The selected node's payload section (after the fixed rows):
     ``Payload`` (caption, or the dirty placeholder), ``Shape`` /
     ``Dtype`` / ``Units`` for a primitive, and one indented row per
-    dataset component (SCHEMA, "Node representation")."""
+    dataset component (SCHEMA, "Node representation").  A payload whose
+    ``source`` is ``"last pass"`` (the node's cache is gone, only the
+    last pass's summary survives) labels the caption row to say so."""
     if isinstance(payload, str):  # the "dirty" sentinel
         return [("Payload", "not evaluated — Evaluate")]
     if payload is None:
         return [("Payload", "—")]
-    rows = [("Payload", payload.caption)]
+    label = "Payload (last pass, not cached)" if source == "last pass" else "Payload"
+    rows = [(label, payload.caption)]
     if payload.shape is not None:
         rows.append(("Shape", str(payload.shape)))
         rows.append(("Dtype", str(payload.dtype)))
@@ -330,6 +358,27 @@ def _payload_rows(payload: Any) -> list[tuple[str, str]]:
         rows.append(
             (f"  {comp.name}", f"{comp.shape} · {comp.dtype} · {comp.unit or '—'}")
         )
+    return rows
+
+
+def _file_rows(files: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The Metrics pane's files-in-use rows: ``File`` for a node's one
+    plain file, ``File <label>`` for a labeled one (``Time table`` for
+    a directory set's time table); a repeated label gets a `` (2)``,
+    `` (3)`` suffix so every row label stays unique."""
+    rows: list[tuple[str, str]] = []
+    seen: dict[str, int] = {}
+    for label, path in files:
+        if label == "file":
+            name = "File"
+        elif label == "time table":
+            name = "Time table"
+        else:
+            name = f"File {label}"
+        seen[name] = seen.get(name, 0) + 1
+        if seen[name] > 1:
+            name = f"{name} ({seen[name]})"
+        rows.append((name, path))
     return rows
 
 
@@ -343,10 +392,16 @@ def format_metrics(snapshot: Mapping[str, Any]) -> list[tuple[str, str]]:
     duration = snapshot.get("last_pass_duration")
     pass_text = "—" if duration is None else f"{duration * 1e3:.1f} ms"
     cache_hits = snapshot.get("cache_hits") or {}
+    scene_rows = (
+        [("Scene memory", human_bytes(int(snapshot["scene_memory"])))]
+        if "scene_memory" in snapshot
+        else []
+    )
     rows = [
         ("Nodes", str(snapshot.get("node_count", 0))),
         ("Selected", selected),
         ("Payload memory", human_bytes(int(snapshot.get("memory_total", 0)))),
+        *scene_rows,
         ("Last pass", pass_text),
         (
             "Failed / skipped",
@@ -355,7 +410,20 @@ def format_metrics(snapshot: Mapping[str, Any]) -> list[tuple[str, str]]:
         ("Cache hits", str(sum(cache_hits.values()))),
     ]
     if "selected_payload" in snapshot:
-        rows.extend(_payload_rows(snapshot["selected_payload"]))
+        rows.extend(
+            _payload_rows(
+                snapshot["selected_payload"], snapshot.get("selected_payload_source")
+            )
+        )
+    rows.extend(_file_rows(snapshot.get("selected_files") or ()))
+    for entry in snapshot.get("scene_entries") or ():
+        rows.append(
+            (
+                f"In Plotter {entry.plotter_id}",
+                f"{entry.n_points} pts · {entry.n_cells} cells · "
+                f"{len(entry.arrays)} arrays · {human_bytes(entry.nbytes)}",
+            )
+        )
     return rows
 
 
@@ -367,7 +435,19 @@ def format_metrics(snapshot: Mapping[str, Any]) -> list[tuple[str, str]]:
 #: blank, else ``derived`` -- SCHEMA, derived defaults) with an "auto"
 #: caption and a "↺" reset button (tooltip "Reset to auto").
 _AUTO_CAPTION_KINDS = frozenset(
-    {"INT", "FLOAT", "RANGE", "INTRANGE", "VECTOR", "BOOL", "DATETIME", "STRLIST"}
+    {
+        "INT",
+        "FLOAT",
+        "RANGE",
+        "INTRANGE",
+        "VECTOR",
+        "INTVECTOR",
+        "BOOL",
+        "DATETIME",
+        "STRLIST",
+        "STR",
+        "CHOICE",
+    }
 )
 
 
@@ -387,12 +467,12 @@ def _row_linked(row: ParamRow, group: PortGroup | None) -> bool:
 def _row_value_is_blank(row: ParamRow) -> bool:
     """Whether ``row.value`` means "nothing to reset" -- ``None`` for
     every ``_AUTO_CAPTION_KINDS`` member except DATETIME, whose blank
-    is ``""``, and STRLIST, whose blank is an empty list/tuple
-    (SCHEMA § Parameter dictionaries; mirrors ``base/params.py``'s
+    is ``""``, STR, whose blank is also ``""``, and STRLIST, whose blank
+    is an empty list/tuple (SCHEMA § Parameter dictionaries; mirrors ``base/params.py``'s
     ``Parameter.is_blank``)."""
     if row.value is None:
         return True
-    if row.kind == "DATETIME":
+    if row.kind in ("DATETIME", "STR"):
         return row.value == ""
     if row.kind == "STRLIST":
         return len(row.value) == 0
@@ -769,6 +849,17 @@ class ParameterPane(QWidget):
             else:
                 cards.addWidget(self._add_group_card(group, member_rows, model))
         outer.addLayout(cards)
+        quiet_groups = model.quiet_port_groups()
+        if quiet_groups:
+            heading = QLabel("Optional ports", content)
+            heading.setProperty("role", "muted")
+            heading.setFont(canvas_font("caption"))
+            outer.addWidget(heading)
+            quiet_cards = QVBoxLayout()
+            quiet_cards.setSpacing(int(METRICS["param_card_gap"]))
+            for group in quiet_groups:
+                quiet_cards.addWidget(self._add_group_card(group, [], model))
+            outer.addLayout(quiet_cards)
         if passthrough:
             advanced = QCollapsible("Advanced", content)
             advanced.setDuration(int(APP["collapsible_ms"]))
@@ -847,14 +938,17 @@ class ParameterPane(QWidget):
         selected, which should not happen -- the button only ever
         renders inside a node's own form)."""
         button = QToolButton(self)
+        quiet = not group.params
         if group.exposed:
             button.setText(icon_glyph("unexpose"))
+            verb = "Hide" if quiet else "Remove"
             button.setToolTip(
-                f"Remove input port {group.port!r} (disconnects its edge)"
+                f"{verb} input port {group.port!r} (disconnects its edge)"
             )
         else:
             button.setText(icon_glyph("expose"))
-            button.setToolTip(f"Add input port {group.port!r}: {group.doc}")
+            verb = "Show" if quiet else "Add"
+            button.setToolTip(f"{verb} input port {group.port!r}: {group.doc}")
         button.setProperty("role", "glyph")
         button.setFixedWidth(int(METRICS["pick_button_width"]))
         button.clicked.connect(partial(self._on_port_toggle, group.port))
@@ -884,7 +978,7 @@ class ParameterPane(QWidget):
         card.setProperty("role", "param_port_card" if group.exposed else "param_card")
         labels = ", ".join(model.base[name].label for name in group.params)
         header = QHBoxLayout()
-        title = QLabel(f"{group.label} ({labels})", card)
+        title = QLabel(f"{group.label} ({labels})" if labels else group.label, card)
         title.setProperty("role", "param_card_title")
         title.setFont(canvas_font("param_label"))
         header.addWidget(title, 1)
@@ -935,6 +1029,11 @@ class ParameterPane(QWidget):
 
         line = QHBoxLayout()
         line.addWidget(editor, 1)
+        # A two-line editor (a framed VECTOR) hosts the trailing
+        # widgets on its own second line instead of the card's line.
+        trailing = getattr(editor, "trailing_line", None)
+        if trailing is None:
+            trailing = line
 
         auto_label: QLabel | None = None
         reset_button: QToolButton | None = None
@@ -949,7 +1048,7 @@ class ParameterPane(QWidget):
             auto_label.setFont(canvas_font("caption"))
             auto_label.setProperty("role", "derived")
             auto_label.setVisible(bool(caption_text))
-            line.addWidget(auto_label)
+            trailing.addWidget(auto_label)
             reset_button = QToolButton(card)
             reset_button.setText(icon_glyph("reset"))
             reset_button.setProperty("role", "glyph")
@@ -962,7 +1061,7 @@ class ParameterPane(QWidget):
             reset_button.clicked.connect(
                 lambda *_args, name=row.name, m=model: m.reset_auto(name)
             )
-            line.addWidget(reset_button)
+            trailing.addWidget(reset_button)
 
         def updater(
             r: ParamRow, u=base_updater, lbl=auto_label, btn=reset_button, grp=group
@@ -1017,9 +1116,9 @@ class ParameterPane(QWidget):
             pick.setToolTip("Pick from the 3-D view")
             pick.setEnabled(row.enabled)
             pick.clicked.connect(lambda *_args, name=row.name: self._on_pick(name))
-            line.addWidget(pick)
+            trailing.addWidget(pick)
         if group is not None:
-            line.addWidget(self._toggle_button(group))
+            trailing.addWidget(self._toggle_button(group))
         card.body.addLayout(line)
 
         error = QLabel("", card)
@@ -1101,11 +1200,25 @@ class TerminalPane(QWidget):
     empties the model
     (:meth:`clear`) instead sits in :attr:`clear_row`, a slim right-
     aligned row at the top of the pane body -- the surface refreshes
-    through the same ``cleared`` path as any other clear."""
+    through the same ``cleared`` path as any other clear.
+
+    The pane also counts the records that arrived since it was last
+    marked read, per severity (:attr:`unread`, :meth:`mark_read`,
+    :attr:`unreadChanged`).  The counts are GUI-side view state: they
+    never enter the model, and a model ``cleared`` resets them.  An
+    optional focus probe (:meth:`set_focus_probe`) reports whether the
+    pane is being looked at; a record that arrives while it returns
+    true is already read and is not counted."""
+
+    #: The per-severity unread counts changed: a ``{severity: count}``
+    #: dict over :data:`~_pva.models.terminal.SEVERITIES`.
+    unreadChanged = Signal(object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._model: TerminalModel | None = None
+        self._unread: dict[str, int] = dict.fromkeys(SEVERITIES, 0)
+        self._is_read: Callable[[], bool] | None = None
         self.clear_button = QToolButton()
         self.clear_button.setText("Clear")
         self.clear_button.setAutoRaise(True)
@@ -1153,13 +1266,36 @@ class TerminalPane(QWidget):
         if self._model is not None:
             self._model.clear()
 
+    def set_focus_probe(self, is_read: Callable[[], bool] | None) -> None:
+        """Install (or clear) the zero-argument probe consulted for each
+        new record: true means the pane has focus, so the record is
+        already read."""
+        self._is_read = is_read
+
+    @property
+    def unread(self) -> dict[str, int]:
+        """A copy of the per-severity unread counts."""
+        return dict(self._unread)
+
+    def mark_read(self) -> None:
+        """Zero the unread counts, emitting :attr:`unreadChanged` only
+        when any was non-zero."""
+        if any(self._unread.values()):
+            self._unread = dict.fromkeys(SEVERITIES, 0)
+            self.unreadChanged.emit(self.unread)
+
     def _on_record(self, record: LogRecord) -> None:
         self._text.appendHtml(format_record_html(record))
         bar = self._text.verticalScrollBar()
         bar.setValue(bar.maximum())
+        if self._is_read is not None and self._is_read():
+            return
+        self._unread[record.severity] += 1
+        self.unreadChanged.emit(self.unread)
 
     def _reload(self) -> None:
         self._text.clear()
+        self.mark_read()
         if self._model is None:
             return
         for record in self._model.records():
@@ -1223,12 +1359,15 @@ class MetricsPane(QWidget):
         if labels == self._labels:
             for label, text in rows:
                 self._values[label].setText(text)
+                self._values[label].setToolTip(text)
             return
         while self._form.rowCount():
             self._form.removeRow(0)
         self._values = {}
         for label, text in rows:
             value = QLabel(text, self)
+            value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            value.setToolTip(text)
             self._values[label] = value
             self._form.addRow(QLabel(label, self), value)
         self._labels = labels

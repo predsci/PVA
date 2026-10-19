@@ -165,6 +165,57 @@ class TestPayloadEqual:
 # ---------------------------------------------------------------------------
 
 
+def _padded_line(scale: float = 1.0, values: dict | None = None) -> FieldLines:
+    """A one-line FieldLines NaN-padded past its third point, as a
+    Tracer pads every trace shorter than the longest."""
+    r = np.ones((1, 5)) * scale
+    r[0, 3:] = np.nan
+    ang = np.ones((1, 5))
+    ang[0, 3:] = np.nan
+    return FieldLines(
+        u.Quantity(r, u.R_sun),
+        u.Quantity(ang, u.rad),
+        u.Quantity(ang, u.rad),
+        values if values is not None else {"polarity": u.Quantity(np.ones((1, 5)))},
+    )
+
+
+class TestNaNPaddedEntries:
+    """NaN never equals NaN under a plain array comparison, which made a
+    NaN-padded line unequal to itself: every pull pushed it again and a
+    Pop was undone by the next pull."""
+
+    def test_nan_padded_line_equals_itself(self):
+        assert payload_equal(_padded_line(), _padded_line())
+
+    def test_finite_difference_still_differs(self):
+        other = _padded_line()
+        other.r.value[0, 0] = 2.0
+        assert not payload_equal(_padded_line(), other)
+
+    def test_repeated_pulls_hold_one_entry(self):
+        node = AccumulatorNode()
+        for _ in range(3):
+            node.evaluate({"x": _padded_line()})
+        assert len(node.entries) == 1
+
+    def test_pop_sticks_and_a_new_line_is_held(self):
+        node = AccumulatorNode()
+        node.evaluate({"x": _padded_line(1.0)})
+        node.evaluate({"x": _padded_line(2.0)})
+        assert len(node.entries) == 2
+        node.handle_action("pop")
+        node.evaluate({"x": _padded_line(2.0)})
+        assert len(node.entries) == 1
+        node.evaluate({"x": _padded_line(3.0)})
+        assert len(node.entries) == 2
+        assert float(node.entries[-1].r.value[0, 0]) == 3.0
+
+    def test_integer_hit_arrays_still_compare(self):
+        hit = {"hit": u.Quantity(np.zeros((1, 5), dtype=np.int64))}
+        assert payload_equal(_padded_line(values=hit), _padded_line(values=hit))
+
+
 class TestPushRule:
     def test_push_appends_new_entries(self):
         node = AccumulatorNode()

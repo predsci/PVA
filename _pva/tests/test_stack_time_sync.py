@@ -1,7 +1,7 @@
 """Sync end-to-end test: one DateTime controller
-driving both a directory-backed Read (``time_mode`` via the model's own
-sequence axis) and a Stack Slice over an ephemeris-shaped stack (its
-own time scale) -- the exact scenario the Ephemeris Camera
+driving both a directory-backed reader's ``time`` port (nearest file on
+the model's own sequence axis, read through a Read node) and a Stack Slice over an ephemeris-shaped stack (its
+own time scale) -- the exact scenario the library's Ephemeris Camera
 template uses, exercised here against synthetic data so it needs no
 real MAS files or network access.
 """
@@ -28,7 +28,7 @@ def _directory_reader(directory) -> MASFileNode:
     node.params.set("directory", str(directory))
     node.params.set("pattern", "{var}{seq:06d}.h5")
     node.params.set("quantities", [{"name": "br"}])
-    node.params.set("first_sequence", 1)
+    node.params.set("time_mode", "value")
     node.params.set("t0", "2024-01-01T00:00:00")
     node.params.set("sequence_scale", "linear")
     node.params["dt"].set_unit("h")
@@ -60,8 +60,7 @@ def _build_graph(tmp_path):
     graph = Graph()
     reader = _directory_reader(directory)
     read = ReadNode()
-    read.params.set("method", "value")
-    read.params.set("time_interp", "nearest")
+    read.params.set("method", "all")
     graph.add_node(reader)
     graph.add_node(read)
     graph.connect(reader.id, read.id, "reader")
@@ -76,9 +75,9 @@ def _build_graph(tmp_path):
     dt_node = DateTimeNode()
     dt_node.params.set("value", "2024-01-01T01:00:00")
     graph.add_node(dt_node)
-    graph.expose_port(read.id, "time")  # catalog-eligible
+    graph.expose_port(reader.id, "time")  # catalog-eligible
     graph.expose_port(stack_slice.id, "time")
-    graph.connect(dt_node.id, read.id, "time")
+    graph.connect(dt_node.id, reader.id, "time")
     graph.connect(dt_node.id, stack_slice.id, "time")
 
     return graph, read, stack_slice, dt_node

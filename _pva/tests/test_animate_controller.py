@@ -178,6 +178,7 @@ def _controller(
     viewport: FakeViewport | None = None,
     history: FakeHistory | None = None,
     process: FakeProcess | None = None,
+    camera_views=None,
 ) -> tuple[AnimateController, FakeDispatch, FakeProcess]:
     dispatch = dispatch if dispatch is not None else FakeDispatch()
     viewport = viewport if viewport is not None else FakeViewport()
@@ -189,6 +190,7 @@ def _controller(
         terminal_model=terminal,
         history=history,
         spawn=lambda: process,
+        camera_views=camera_views,
     )
     return controller, dispatch, process
 
@@ -289,6 +291,73 @@ class TestRender:
         }
         controller.cancel()  # avoid leaving the FakeProcess "running"
 
+    def _saved_camera(self, process: FakeProcess) -> dict:
+        from _pva.base.session import load_session
+
+        _program, args = process.started_with
+        reloaded = load_session(Path(args[args.index("--headless") + 1]))
+        return reloaded.animation_named("orbit")
+
+    def _store(self):
+        from _pva.base.camera_views import CameraView, CameraViews
+
+        pose = {
+            "position": [9.0, 8.0, 7.0],
+            "focal": [0.0, 0.0, 0.0],
+            "up": [0.0, 0.0, 1.0],
+            "view_angle": 25.0,
+            "parallel": False,
+        }
+        return CameraViews([CameraView("Wide", pose, "explicit", False, None)], autosave=False)
+
+    def test_camera_view_resolves_through_the_store(self):
+        graph, model, terminal, sid, pid, ptid = _build()
+        anim_id = _add_animation(graph, sid)
+        graph.update_animation(anim_id, camera_view="Wide")
+        controller, _dispatch, process = _controller(
+            model, terminal, camera_views=self._store()
+        )
+
+        assert controller.render(anim_id) is True
+        saved = self._saved_camera(process)
+        assert saved.camera["position"] == [9.0, 8.0, 7.0]
+        assert saved.camera_view == "Wide"
+        controller.cancel()
+
+    def test_resolved_view_renders_without_a_live_viewport(self):
+        graph, model, terminal, sid, pid, ptid = _build()
+        anim_id = _add_animation(graph, sid)
+        graph.update_animation(anim_id, camera_view="Wide")
+        process = FakeProcess()
+        controller = AnimateController(
+            model,
+            dispatch=FakeDispatch(),
+            viewport_for_plotter=lambda pid: None,
+            terminal_model=terminal,
+            spawn=lambda: process,
+            camera_views=self._store(),
+        )
+
+        assert controller.render(anim_id) is True
+        assert self._saved_camera(process).camera["position"] == [9.0, 8.0, 7.0]
+        controller.cancel()
+
+    def test_missing_view_falls_back_to_live_with_a_warning(self):
+        graph, model, terminal, sid, pid, ptid = _build()
+        anim_id = _add_animation(graph, sid)
+        graph.update_animation(anim_id, camera_view="Gone")
+        controller, _dispatch, process = _controller(
+            model, terminal, camera_views=self._store()
+        )
+
+        assert controller.render(anim_id) is True
+        saved = self._saved_camera(process)
+        assert saved.camera["position"] == [1.0, 2.0, 3.0]
+        assert saved.camera_view == "Gone"
+        warnings_ = [r for r in terminal.records() if r.severity == "warning"]
+        assert any("'Gone' not found" in r.message for r in warnings_)
+        controller.cancel()
+
     def test_launch_argv_names_the_animation_and_jobs(self):
         graph, model, terminal, sid, pid, ptid = _build()
         anim_id = _add_animation(graph, sid)
@@ -366,7 +435,37 @@ class TestRender:
         assert finished == [True]
         assert not session_path.exists()
         assert not data_dir.exists()
+        assert not session_path.parent.exists()  # the whole scratch folder
         assert controller.running is False
+
+    def test_session_snapshot_lives_in_a_tempfile_scratch_folder(self):
+        import tempfile
+
+        from _pva.base.paths import pva_home
+
+        graph, model, terminal, sid, pid, ptid = _build()
+        anim_id = _add_animation(graph, sid)
+        controller, _dispatch, process = _controller(model, terminal)
+
+        controller.render(anim_id)
+        _program, args = process.started_with
+        session_path = Path(args[args.index("--headless") + 1]).resolve()
+        assert session_path.parent.name.startswith("pva-animate-")
+        assert Path(tempfile.gettempdir()).resolve() in session_path.parents
+        assert pva_home().resolve() not in session_path.parents
+        controller.cancel()
+
+    def test_pva_frames_line_logs_the_folder(self):
+        graph, model, terminal, sid, pid, ptid = _build()
+        anim_id = _add_animation(graph, sid)
+        controller, _dispatch, process = _controller(model, terminal)
+
+        controller.render(anim_id)
+        process.feed_stdout("PVA_FRAMES /x\n")
+        assert any(
+            r.severity == "info" and "/x" in r.message for r in terminal.records()
+        )
+        controller.cancel()
 
     def test_on_finished_reports_false_for_nonzero_exit(self):
         graph, model, terminal, sid, pid, ptid = _build()

@@ -1,9 +1,9 @@
-version: 0.1.0
+version: 1.0.0
 name: Radial Slice (Value)
 nodes:
 - type: MAS File
   title: MAS Reader
-  position: [0, 120]
+  position: [0, 0]
   ports: {inputs: top, outputs: bottom}
   params:
     source: psi-data-utils
@@ -11,7 +11,7 @@ nodes:
     file: br002
 - type: Read
   title: Radial Slice
-  position: [0, 240]
+  position: [0, 120]
   ports: {inputs: top, outputs: right}
   params:
     method: value
@@ -20,7 +20,7 @@ nodes:
   - r
 - type: Plot
   title: Plot
-  position: [300, 240]
+  position: [300, 120]
   ports: {inputs: left, outputs: right}
   params:
     axis: 0

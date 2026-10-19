@@ -99,7 +99,7 @@ class PassDispatch(QObject):
     timer_factory : callable, optional
         ``() -> QTimer``-shaped object -- the seam tests inject a
         recording double through; defaults to a real ``QTimer``
-        factory.  Backs the slow-evaluation-pass warning timer
+        factory.  Backs the per-node slow-computation warning timer
         (below).
     parent : QObject, optional
         The usual Qt ownership parent.
@@ -112,8 +112,8 @@ class PassDispatch(QObject):
         ``(root_id, payload)`` per committed demand root (GUI thread).
     on_node_state : callable or None
         ``(node_id, action)`` per displayed-state change (GUI thread);
-        ``action`` is the same ``'pending'`` / ``'clear'`` /
-        ``'refresh'`` vocabulary the worker reports -- the exact
+        ``action`` is the same ``'pending'`` / ``'started'`` /
+        ``'clear'`` / ``'refresh'`` vocabulary the worker reports -- the exact
         value applied, not a re-read of the model afterward.
 
     Notes
@@ -121,20 +121,17 @@ class PassDispatch(QObject):
     Every dirty node in a pass's demanded closure is marked
     ``'pending'`` up front and cleared only as the pass's result is
     applied (:mod:`~_pva.controllers.worker`'s module docstring, "Node
-    runtime states") -- so a slow *evaluation*, not a slow node, is
-    what a user waiting on a long field-line trace needs to hear
-    about.  This class therefore times the pass, not each node: the
-    first ``'pending'`` of a pass (no timer running yet) arms one
-    single-shot timer, read live from ``evaluation.slow_warning`` (0
-    disables); every further ``'pending'`` before it fires adds to the
-    same pass's still-pending node id set, and every ``'clear'`` /
-    ``'refresh'`` drops from that set (emptying it cancels the timer
-    early). If the timer fires, one warning naming the still-pending
-    nodes is appended to the terminal log -- before the tracer's own
-    ``tracer.timeout`` fires, when one of them is a trace node. The
-    timer and the pending set are also dropped the moment the pass
-    completes (``_relay_pass``), whether or not the warning ever
-    fired.
+    runtime states").  When a node actually begins computing the worker
+    reports ``'started'``: this class puts the node's model in the
+    ``'evaluating'`` runtime state and arms one single-shot timer for
+    that node, read live from ``evaluation.slow_warning`` (0 disables).
+    A later node's ``'started'`` replaces the timer, so at most one runs
+    and each node start yields at most one line.  If the timer fires, a
+    ``warning`` record naming the node is appended to the terminal log,
+    mentioning ``tracer.timeout`` when the node is a trace node.  The
+    timer is dropped when its node's ``'clear'`` / ``'refresh'``
+    arrives and when the pass completes (``_relay_pass``), whether or
+    not the warning ever fired.
     """
 
     _passRequested = Signal(object)  # generation: int | None
@@ -159,7 +156,7 @@ class PassDispatch(QObject):
         self.metrics_model = metrics_model
         self._timer_factory = timer_factory if timer_factory is not None else QTimer
         self._slow_timer: QTimer | None = None
-        self._slow_pending: set[int] = set()
+        self._slow_node: int | None = None
         self.on_pass_completed: Callable[[PassResult, tuple[int, ...]], None] | None = (
             None
         )
@@ -255,7 +252,6 @@ class PassDispatch(QObject):
     # -- worker-signal relays (GUI thread) -- model application ------------
 
     def _relay_pass(self, result: PassResult, roots: tuple[int, ...]) -> None:
-        self._slow_pending.clear()
         self._cancel_slow_timer()
         if self.on_pass_completed is not None:
             self.on_pass_completed(result, tuple(roots))
@@ -273,25 +269,24 @@ class PassDispatch(QObject):
             if model is not None:
                 if action == "pending":
                     model.set_runtime_state("pending")
+                elif action == "started":
+                    model.set_runtime_state("evaluating")
                 elif action == "clear":
                     model.clear_runtime_state()
                 elif action == "refresh":
                     model.refresh_state()
-        if action == "pending":
-            self._slow_pending.add(node_id)
-            self._arm_slow_timer()
-        else:
-            self._slow_pending.discard(node_id)
-            if not self._slow_pending:
-                self._cancel_slow_timer()
+        if action == "started":
+            self._arm_slow_timer(node_id)
+        elif action in ("clear", "refresh") and node_id == self._slow_node:
+            self._cancel_slow_timer()
         if self.on_node_state is not None:
             self.on_node_state(node_id, action)
 
-    def _arm_slow_timer(self) -> None:
-        """Start the pass's slow-evaluation timer, unless one is
-        already running or ``evaluation.slow_warning`` disables it."""
-        if self._slow_timer is not None:
-            return
+    def _arm_slow_timer(self, node_id: int) -> None:
+        """Start the slow-computation timer for ``node_id`` (replacing
+        any running one), unless ``evaluation.slow_warning`` disables
+        it."""
+        self._cancel_slow_timer()
         settings = get_settings()
         threshold = settings.get("evaluation.slow_warning")
         if threshold <= 0:
@@ -300,44 +295,41 @@ class PassDispatch(QObject):
         timer = self._timer_factory()
         timer.setParent(self)
         timer.setSingleShot(True)
-        timer.timeout.connect(lambda: self._warn_slow_pass(threshold, tracer_timeout))
+        timer.timeout.connect(
+            lambda: self._warn_slow_node(node_id, threshold, tracer_timeout)
+        )
         self._slow_timer = timer
+        self._slow_node = node_id
         timer.start(round(threshold * 1000))
 
     def _cancel_slow_timer(self) -> None:
-        """Stop and drop the pass's slow-evaluation timer, if any."""
+        """Stop and drop the slow-computation timer, if any."""
         timer = self._slow_timer
         self._slow_timer = None
+        self._slow_node = None
         if timer is not None:
             timer.stop()
 
-    def _warn_slow_pass(self, threshold: float, tracer_timeout: float) -> None:
-        """The pass timer's fired slot: log one warning naming the
-        nodes still pending, mentioning ``tracer.timeout`` when one of
-        them is a Tracer / trace node."""
+    def _warn_slow_node(
+        self, node_id: int, threshold: float, tracer_timeout: float
+    ) -> None:
+        """The timer's fired slot: log one warning naming the node,
+        mentioning ``tracer.timeout`` when it is a trace node."""
         self._slow_timer = None
-        pending_ids = sorted(self._slow_pending)
-        titles: list[str] = []
-        has_trace = False
-        if self.graph_model is not None:
-            for node_id in pending_ids:
-                try:
-                    model = self.graph_model.node_model(node_id)
-                except KeyError:
-                    continue
-                titles.append(model.title)
-                if "Trace" in type(model.base).__name__:
-                    has_trace = True
-        shown = ", ".join(titles[:4])
-        if len(titles) > 4:
-            shown += "…"
+        self._slow_node = None
+        if self.graph_model is None:
+            return
+        try:
+            model = self.graph_model.node_model(node_id)
+        except KeyError:
+            return
         message = (
-            f"evaluation has been running for {threshold:.0f} s "
-            f"({len(pending_ids)} node(s) still pending: {shown})"
+            f"{model.title} is still computing after {threshold:.0f} s; "
+            "this may take a moment"
         )
-        if has_trace:
-            message += f" -- the tracer times out after {tracer_timeout:.0f} s"
-        self._relay_log(LogRecord("info", None, "evaluate", message))
+        if "Trace" in type(model.base).__name__:
+            message += f" (the tracer times out after {tracer_timeout:.0f} s)"
+        self._relay_log(LogRecord("warning", node_id, model.title, message))
 
     def _relay_log(self, record: LogRecord) -> None:
         if self.terminal_model is not None:

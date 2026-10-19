@@ -1,6 +1,7 @@
-"""Headless-mode command line: ``--headless``/``--screenshot``/``--animate``
-argument parsing, the frozen/dev re-entry command, and the child process's
-stdout progress protocol (SCHEMA, "Headless mode").
+"""Headless-mode command line: ``--headless``/``--screenshot``/``--animate``/
+``--export-scene`` (plus ``--zoom``) argument parsing, the frozen/dev re-entry
+command, and the child process's stdout progress protocol (SCHEMA,
+"Headless mode").
 
 Stdlib only (no PySide6, no pyvista) so ``_pva/run.py`` can import this
 module at the very top of ``main()``, before the GUI import chain, and so
@@ -32,14 +33,14 @@ class HeadlessArgs:
     session : Path
         The ``.pyv`` file to load.
     screenshot : Path or None
-        Screenshot-mode output path; ``None`` in animate mode.
+        Screenshot-mode output path; ``None`` in the other modes.
     animate : str or None
         Animate-mode target: a saved animation's name, a blank string
         (``--animate`` with no value -- the session's only animation),
-        or a path to a YAML spec file; ``None`` in screenshot mode.
-        Exactly one of :attr:`screenshot`/:attr:`animate` is not
-        ``None`` (enforced by :func:`parse_headless`'s argument
-        parser).
+        or a path to a YAML spec file; ``None`` in the other modes.
+        Exactly one of :attr:`screenshot`/:attr:`animate`/
+        :attr:`export_scene` is set (enforced by
+        :func:`parse_headless`'s argument parser).
     out : Path or None
         Animate-mode movie output path override; ``None`` defers to
         the animation's own ``output`` (or, blank, the resolved
@@ -58,10 +59,18 @@ class HeadlessArgs:
         measures the first frame's memory footprint and caps the
         worker count against available memory.
     frames_dir : Path or None
-        Animate-mode frame directory override; ``None`` uses a
-        temporary directory.
+        Animate-mode frame directory override; ``None`` uses the
+        kept-frames sibling folder or a temporary directory.
     keep_frames : bool
         Keep the rendered PNG frame sequence after assembly.
+    frames_only : bool
+        Render the PNG frame sequence only: no ffmpeg, frames kept.
+    export_scene : Path or None
+        Export-scene-mode glTF output path (a ``.scene.json`` sidecar
+        is written beside it); ``None`` in the other modes.
+    zoom : float
+        Camera zoom factor applied after the scene's camera fit in
+        screenshot and export-scene modes; always positive.
     """
 
     session: Path
@@ -73,12 +82,19 @@ class HeadlessArgs:
     jobs: int
     frames_dir: Path | None
     keep_frames: bool
+    frames_only: bool = False
+    export_scene: Path | None = None
+    zoom: float = 1.0
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pva --headless",
-        description="Render a .pyv session's Plotter scene off-screen.",
+        description=(
+            "Render a .pyv session's Plotter scene off-screen: a PNG "
+            "(--screenshot), a movie (--animate) or a glTF scene with a "
+            "styling sidecar (--export-scene)."
+        ),
     )
     parser.add_argument("--headless", required=True, type=Path, metavar="SESSION")
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -90,12 +106,21 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="NAME_OR_YAML",
     )
+    mode.add_argument(
+        "--export-scene",
+        dest="export_scene",
+        type=Path,
+        default=None,
+        metavar="OUT.gltf",
+    )
+    parser.add_argument("--zoom", type=float, default=1.0, metavar="F")
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--plotter", type=int, default=None)
     parser.add_argument("--size", type=str, default=None, metavar="WxH")
     parser.add_argument("--jobs", type=int, default=0)
     parser.add_argument("--frames-dir", dest="frames_dir", type=Path, default=None)
     parser.add_argument("--keep-frames", dest="keep_frames", action="store_true")
+    parser.add_argument("--frames-only", dest="frames_only", action="store_true")
     return parser
 
 
@@ -130,15 +155,18 @@ def parse_headless(argv: list[str]) -> HeadlessArgs | None:
     SystemExit
         With code 2 (argparse's own convention) on any malformed
         ``--headless`` invocation once ``--headless`` itself is
-        present -- neither/both of ``--screenshot``/``--animate``, an
-        unparsable ``--size``, or any other argparse-level error;
-        the message goes to stderr.
+        present -- not exactly one of ``--screenshot``/``--animate``/
+        ``--export-scene``, a non-positive ``--zoom``, an unparsable
+        ``--size``, or any other argparse-level error; the message goes
+        to stderr.
     """
     if not any(arg == "--headless" or arg.startswith("--headless=") for arg in argv):
         return None
     parser = _build_parser()
     ns = parser.parse_args(argv)
     size = _parse_size(parser, ns.size)
+    if not ns.zoom > 0.0:
+        parser.error(f"--zoom must be positive; got {ns.zoom!r}")
     return HeadlessArgs(
         session=ns.headless,
         screenshot=ns.screenshot,
@@ -149,6 +177,9 @@ def parse_headless(argv: list[str]) -> HeadlessArgs | None:
         jobs=ns.jobs,
         frames_dir=ns.frames_dir,
         keep_frames=ns.keep_frames,
+        frames_only=ns.frames_only,
+        export_scene=ns.export_scene,
+        zoom=ns.zoom,
     )
 
 
@@ -167,10 +198,16 @@ def headless_command() -> list[str]:
     return [sys.executable, "-m", "_pva.run"]
 
 
-#: The four progress-line prefixes a headless child process prints to
+#: The five progress-line prefixes a headless child process prints to
 #: stdout, one per line -- the parent (``AnimateController``) never
 #: parses anything else off that stream.
-_PROGRESS_PREFIXES = ("PVA_PROGRESS", "PVA_JOBS", "PVA_DONE", "PVA_ERROR")
+_PROGRESS_PREFIXES = (
+    "PVA_PROGRESS",
+    "PVA_JOBS",
+    "PVA_FRAMES",
+    "PVA_DONE",
+    "PVA_ERROR",
+)
 
 
 def parse_progress_line(line: str) -> tuple[str, ...] | None:
@@ -180,7 +217,8 @@ def parse_progress_line(line: str) -> tuple[str, ...] | None:
     total)``; ``"PVA_JOBS <jobs> <footprint_mb> <available_mb>"`` ->
     ``("PVA_JOBS", jobs, footprint_mb, available_mb)`` (an animate
     render's worker-count decision, printed once before any worker
-    starts); ``"PVA_DONE <path>"`` -> ``("PVA_DONE", path)``;
+    starts); ``"PVA_FRAMES <dir>"`` -> ``("PVA_FRAMES", dir)`` (where kept
+    frames went); ``"PVA_DONE <path>"`` -> ``("PVA_DONE", path)``;
     ``"PVA_ERROR <message>"`` -> ``("PVA_ERROR", message)`` (the
     message is everything after the prefix, spaces included).
     ``None`` for a blank line, a line with an unrecognized prefix, or a

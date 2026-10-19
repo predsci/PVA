@@ -1,7 +1,7 @@
 """Reader nodes: primitives holding the file path.
 
 SCHEMA (Generators > Reader): a Reader is a **root generator**
-(``[] -> generator(reader)``, no ports -- like :class:`~.generators.
+(``[] -> generator(reader)``, no input ports -- like :class:`~.generators.
 SpacecraftNode`): the file path itself is now the reader's own
 identity-defining state (the ``source``/``path``/``dataset``/``file``
 parameters this module's :class:`_FileSourceMixin` declares -- the
@@ -14,7 +14,14 @@ machinery and fixes its own engine configuration:
 - **MAS File** / **POT3D File** -- ``model='mas'``/``'pot3d'``, the
   model-aware :class:`~_pva.base.engines.reader.ReaderEngine` path
   (mesh staggering, native units); ``variable`` offers the model's
-  known quantities, blank lets psi_io infer it from the filename.
+  known quantities.  Blank ``variable`` / ``unit`` / ``mesh`` fields
+  show what the reader resolved (the quantity inferred from the
+  filename, the model's unit, the file's mesh staggering) as their
+  derived default; psi_io still decides at read time.
+  MAS File alone also offers ``psi-data-utils-run``: a directory set
+  over a psi-data-utils run's cache folder -- ``dataset`` picks the
+  run, ``quantities`` lists its catalog variables, and missing files
+  are fetched on evaluate.
 - **Custom 3D File** -- the full interpretation surface: mas
   mode (PsiData, ``model='custom'``) when ``scales == 'attached'`` and
   ``mesh`` is set, else the generic raw backend (any other
@@ -42,14 +49,19 @@ machinery and fixes its own engine configuration:
 
 Every one of the ten also offers a ``directory`` source (SCHEMA,
 "directory sets"): a pattern-matched set of on-disk sequences, read one
-at a time through Read's ``time_index``/``time``.  The Table and
+sequence at a time: the reader's ``time_mode`` / ``time_index`` /
+``time`` rows choose the sequence it emits.  The Table and
 Geometry readers carry no per-quantity override the way the HDF forms
 do (their own ``variable``/``unit``/``mesh`` fields per entry) -- each
 configured quantity there just names a distinct pattern-var file, and
-every sequence is read as one whole file (nearest-only time
-interpolation; Read's ``method`` still accepts ``'all'`` only).
+every sequence is read as one whole file (Read's ``method`` still
+accepts ``'all'`` only).
 
-Every reader parameter is identity-defining (module docstring,
+The other HDF readers show ``dimensionless`` as the derived default of
+a blank ``unit`` until a built engine reports otherwise.
+
+Every reader parameter except the step rows (``time_mode``,
+``time_index``, ``time``) is identity-defining (module docstring,
 generators.py): an edit reinitializes the underlying engine
 (:meth:`GeneratorNode.mark_identity_dirty`) and reruns every downstream
 Read node on the next demand.
@@ -57,6 +69,8 @@ Read node on the next demand.
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterable
 from typing import Any, ClassVar
 
 import astropy.units as u
@@ -67,15 +81,22 @@ from ..datafiles import catalog, data_directory, fetch_datafile
 from ..engines.abc import Engine
 from ..engines.fileset import DirectorySpec, FileSetEngine, scan_quantities
 from ..engines.geometry_file import ANGLE_UNITS, GeometryEngine
-from ..engines.reader import ReaderEngine
+from ..engines.reader import DIMENSIONLESS_TEXT, ReaderEngine
 from ..engines.table import TABLE_FORMATS, TIME_UNITS, TableEngine
 from ..errors import EvaluationError, ValidationError
 from ..params import ParamKind, Parameter, ParameterSet
 from ..primitives import FileRef
 from ..registries import register_node
 from ..settings import get_settings
-from ..timeaxis import TimeSpec
-from .abc import GeneratorNode, Kind
+from ..timeaxis import (
+    TimeSpec,
+    TimeStepNote,
+    select_sequence,
+    set_time_param_domains,
+    step_note,
+)
+from ..usedfiles import engine_files
+from .abc import GeneratorNode, Kind, Port, _param_port_kinds
 
 __all__ = [
     "MAS_VARIABLES",
@@ -123,7 +144,8 @@ class _FileSourceMixin:
     between a hand-typed ``path``, a ``psi-data-utils`` ``dataset``/
     ``file`` picker pair, or (``_DIRECTORY_SOURCE``-gated) a
     pattern-matched directory of
-    on-disk sequences; :meth:`resolve_file` is the ``FileNode.
+    on-disk sequences, or (``_PSI_RUN_SOURCE``-gated) a directory set
+    over a psi-data-utils run's cache folder; :meth:`resolve_file` is the ``FileNode.
     evaluate`` body, returning the resolved
     :class:`~_pva.base.primitives.FileRef` instead of yielding one as a
     separate node's payload, and :meth:`resolve_source` is its
@@ -141,6 +163,16 @@ class _FileSourceMixin:
     #: True on every registered reader; a subclass may set this False
     #: to drop the choice.
     _DIRECTORY_SOURCE: ClassVar[bool] = True
+
+    #: True admits ``"psi-data-utils-run"`` as a ``source`` choice: the
+    #: directory-set behavior over a psi-data-utils run's cache folder
+    #: (``dataset`` picks the run, ``quantities`` its variables, missing
+    #: files are fetched on evaluate).  Needs ``_DIRECTORY_SOURCE``;
+    #: True on ``MASFileNode`` only.
+    _PSI_RUN_SOURCE: ClassVar[bool] = False
+
+    #: The default ``t0`` of a directory set.
+    _DEFAULT_T0: ClassVar[str] = "2000-01-01T00:00:00"
 
     #: The directory group's default filename pattern
     #: (:mod:`~_pva.base.patterns`).
@@ -187,7 +219,7 @@ class _FileSourceMixin:
         per editable override -- default a lone ``unit`` STR (Map /
         LongLat); every other reader overrides this."""
         return (
-            Parameter("unit", ParamKind.STR, "", label="Unit (blank = model default)"),
+            Parameter("unit", ParamKind.STR, "", label="Unit"),
         )
 
     def _file_source_params(self) -> tuple[Parameter, ...]:
@@ -195,12 +227,17 @@ class _FileSourceMixin:
         choices = ["path", "psi-data-utils"]
         if self._DIRECTORY_SOURCE:
             choices.append("directory")
+        labels = None
+        if self._DIRECTORY_SOURCE and self._PSI_RUN_SOURCE:
+            choices.append("psi-data-utils-run")
+            labels = {"psi-data-utils-run": "psi-data-utils (run)"}
         entries = [
             Parameter(
                 "source",
                 ParamKind.CHOICE,
                 "path",
                 choices=choices,
+                choice_labels=labels,
                 label="Source",
             ),
             Parameter("path", ParamKind.PATH, ""),
@@ -217,6 +254,45 @@ class _FileSourceMixin:
             entries.extend(self._directory_params())
         return tuple(entries)
 
+    #: The step-selection rows every directory-capable reader carries.
+    _STEP_PARAM_NAMES: ClassVar[tuple[str, ...]] = ("time_mode", "time_index", "time")
+
+    def _step_params(self) -> tuple[Parameter, ...]:
+        """The rows choosing the one on-disk sequence this reader
+        emits: ``time_mode`` picks between the sequence number
+        (``time_index``) and a time (``time``, nearest file)."""
+        return (
+            Parameter(
+                "time_mode",
+                ParamKind.CHOICE,
+                "index",
+                choices=["index", "value"],
+                choice_labels={"index": "By Sequence", "value": "By Time"},
+                label="Time Mode",
+            ),
+            Parameter(
+                "time_index",
+                ParamKind.INT,
+                None,
+                minimum=0,
+                step=1,
+                label="Sequence",
+                port=True,
+            ),
+            Parameter(
+                "time",
+                ParamKind.DATETIME,
+                "",
+                label="Time (nearest file)",
+                port=True,
+            ),
+        )
+
+    def _step_visible(self) -> tuple[str, ...]:
+        if self.params["time_mode"].value == "value":  # type: ignore[attr-defined]
+            return ("time_mode", "time")
+        return ("time_mode", "time_index")
+
     def _directory_params(self) -> tuple[Parameter, ...]:
         """The directory group's own params (SCHEMA, "directory
         sets"), in the design-decision-6 declared order: the scanned
@@ -229,14 +305,7 @@ class _FileSourceMixin:
                 "pattern", ParamKind.PATTERN, self._DEFAULT_PATTERN, label="Pattern"
             ),
             Parameter(
-                "first_sequence",
-                ParamKind.INT,
-                1,
-                minimum=0,
-                label="First Sequence",
-            ),
-            Parameter(
-                "t0", ParamKind.DATETIME, "2000-01-01T00:00:00", label="t0"
+                "t0", ParamKind.DATETIME, self._DEFAULT_T0, label="t0"
             ),
             Parameter(
                 "sequence_scale",
@@ -256,6 +325,7 @@ class _FileSourceMixin:
             Parameter("ratio", ParamKind.FLOAT, 2.0, minimum=0.0, label="Ratio"),
             Parameter("deltas", ParamKind.STRLIST, (), label="Deltas"),
             Parameter("table_path", ParamKind.PATH, "", label="Table Path"),
+            *self._step_params(),
             Parameter(
                 "quantities",
                 ParamKind.QUANTITIES,
@@ -270,10 +340,13 @@ class _FileSourceMixin:
         """The ``path`` row for ``source == "path"``, the ``dataset``/
         ``file`` picker pair for ``source == "psi-data-utils"``, or the
         directory group's own rows for ``source == "directory"`` --
-        never more than one of the three."""
+        never more than one of the three.  ``"psi-data-utils-run"``
+        shows ``dataset``, the step rows and ``quantities`` only."""
         source = self.params["source"].value  # type: ignore[attr-defined]
         if source == "path":
             return ("source", "path")
+        if self._in_psi_run_mode():
+            return ("source", "dataset") + self._step_visible() + ("quantities",)
         if self._DIRECTORY_SOURCE and source == "directory":
             return ("source",) + self._directory_visible()
         return ("source", "dataset", "file")
@@ -282,7 +355,6 @@ class _FileSourceMixin:
         names = [
             "directory",
             "pattern",
-            "first_sequence",
             "t0",
             "sequence_scale",
         ]
@@ -295,6 +367,7 @@ class _FileSourceMixin:
             names.append("deltas")
         elif scale == "table":
             names.append("table_path")
+        names.extend(self._step_visible())
         names.append("quantities")
         return tuple(names)
 
@@ -305,6 +378,15 @@ class _FileSourceMixin:
         return (
             self._DIRECTORY_SOURCE
             and self.params["source"].value == "directory"  # type: ignore[attr-defined]
+        )
+
+    def _in_psi_run_mode(self) -> bool:
+        """True while ``source == "psi-data-utils-run"`` on a reader that
+        admits it."""
+        return (
+            self._DIRECTORY_SOURCE
+            and self._PSI_RUN_SOURCE
+            and self.params["source"].value == "psi-data-utils-run"  # type: ignore[attr-defined]
         )
 
     def _hidden_shared_param_names(self) -> frozenset[str]:
@@ -332,14 +414,44 @@ class _FileSourceMixin:
             scan_quantities(directory, pattern)
         )
 
+    def _narrow_run_domains(self) -> None:
+        """Run mode: restrict ``dataset``'s choices to the catalog's run
+        datasets and ``quantities``' to the chosen run's variables,
+        quietly (catalog only, never a disk scan)."""
+        cat = catalog()
+        dataset = self.params["dataset"]  # type: ignore[attr-defined]
+        runs = cat.run_datasets(self._DEFAULT_PATTERN)
+        dataset.narrow_choices(list(runs) or [""])
+        if dataset.value is not None and dataset.value not in runs:
+            dataset.set(None, notify=False)
+        self.params["quantities"].narrow_choices(  # type: ignore[attr-defined]
+            cat.run_variables(dataset.value or "", self._DEFAULT_PATTERN)
+        )
+
+    def _restore_dataset_choices(self) -> None:
+        """Picker mode: ``dataset`` offers every catalog dataset."""
+        self.params["dataset"].narrow_choices(  # type: ignore[attr-defined]
+            list(catalog().datasets) or [""]
+        )
+
     def _on_file_source_change(self, param: Parameter) -> None:
         """``dataset`` re-narrows ``file``'s domain, quietly, to its
-        own catalog entries; ``directory``/``pattern`` re-narrow
-        ``quantities``' domain to a fresh on-disk scan."""
+        own catalog entries (and, in run mode, ``quantities``' to the
+        run's variables); ``directory``/``pattern`` re-narrow
+        ``quantities``' domain to a fresh on-disk scan; ``source`` swaps
+        ``dataset``'s domain between the run datasets and the full
+        catalog."""
         if param.name == "dataset":
             self._narrow_files(param.value)
-        elif param.name in ("directory", "pattern"):
+            if self._in_psi_run_mode():
+                self._narrow_run_domains()
+        elif param.name in ("directory", "pattern") and not self._in_psi_run_mode():
             self._rescan_quantities()
+        elif param.name == "source" and self._DIRECTORY_SOURCE and self._PSI_RUN_SOURCE:
+            if self._in_psi_run_mode():
+                self._narrow_run_domains()
+            else:
+                self._restore_dataset_choices()
 
     def _narrow_files(self, dataset: str | None) -> None:
         """Re-derive ``file``'s choices from ``dataset``'s catalog
@@ -409,7 +521,8 @@ class _FileSourceMixin:
         """Resolve the current source: a single file
         (``path``/``psi-data-utils``, :meth:`resolve_file`) or a
         directory-set spec (``source == "directory"``, SCHEMA,
-        "directory sets") -- the identity :meth:`build_engine` builds
+        "directory sets"; ``"psi-data-utils-run"``,
+        :meth:`_resolve_psi_run`) -- the identity :meth:`build_engine` builds
         either a :class:`~_pva.base.engines.reader.ReaderEngine` or a
         :class:`~_pva.base.engines.fileset.FileSetEngine` from.
 
@@ -417,12 +530,65 @@ class _FileSourceMixin:
         ------
         EvaluationError
             See :meth:`resolve_file`, or (directory mode) a blank
-            ``directory``/``pattern``/``quantities``.
+            ``directory``/``pattern``/``quantities``, or (run mode) a
+            blank ``dataset``, blank ``quantities``, a dataset that is
+            not a run, or a failed fetch.
         """
         source = self.params["source"]  # type: ignore[attr-defined]
         if self._DIRECTORY_SOURCE and source.value == "directory":
             return self._resolve_directory()
+        if self._in_psi_run_mode():
+            return self._resolve_psi_run()
         return self.resolve_file()
+
+    def _resolve_psi_run(self) -> DirectorySpec:
+        """``"psi-data-utils-run"``: fetch every ticked quantity's file
+        into the data directory (a cache hit costs a hash check) and
+        describe the run's cache folder as a directory set."""
+        dataset = self.params["dataset"]  # type: ignore[attr-defined]
+        if dataset.is_blank:
+            self._fail("choose a dataset first")  # type: ignore[attr-defined]
+        entries = self.params["quantities"].value or ()  # type: ignore[attr-defined]
+        if not entries:
+            self._fail("quantities is blank — add at least one quantity")  # type: ignore[attr-defined]
+        cat = catalog()
+        try:
+            if cat.problem is not None:
+                raise ValidationError(
+                    f"{self.type_name} (node {self.id}): {cat.problem}"  # type: ignore[attr-defined]
+                )
+            if dataset.value not in cat.run_datasets(self._DEFAULT_PATTERN):
+                raise ValidationError(
+                    f"{self.type_name} (node {self.id}): dataset "  # type: ignore[attr-defined]
+                    f"{dataset.value!r} is not a run dataset"
+                )
+            run_directory = cat.run_directory(dataset.value)
+            keys = [
+                cat.run_key(dataset.value, entry["name"], self._DEFAULT_PATTERN)
+                for entry in entries
+            ]
+        except ValidationError as exc:
+            raise EvaluationError(str(exc), node_id=self.id) from exc  # type: ignore[attr-defined]
+        root = data_directory(get_settings())
+        for key in keys:
+            self.run_engine(  # type: ignore[attr-defined]
+                fetch_datafile, "download", key=key, directory=root
+            )
+        self._quantity_entries = tuple(entries)  # type: ignore[attr-defined]
+        return DirectorySpec(
+            directory=str(root / run_directory),
+            pattern=self._DEFAULT_PATTERN,
+            quantities=tuple(entry["name"] for entry in entries),
+            time=TimeSpec(
+                t0=self._DEFAULT_T0,
+                scale="linear",
+                dt=None,
+                ratio=2.0,
+                deltas=(),
+                table_path="",
+                default_unit=u.Unit(self._DEFAULT_TIME_UNIT),
+            ),
+        )
 
     def _resolve_directory(self) -> DirectorySpec:
         directory = self.params["directory"]  # type: ignore[attr-defined]
@@ -442,7 +608,7 @@ class _FileSourceMixin:
         self._quantity_entries = tuple(entries)  # type: ignore[attr-defined]
         dt_param = self.params["dt"]  # type: ignore[attr-defined]
         time_spec = TimeSpec(
-            t0=self.params["t0"].value or "2000-01-01T00:00:00",  # type: ignore[attr-defined]
+            t0=self.params["t0"].value or self._DEFAULT_T0,  # type: ignore[attr-defined]
             scale=self.params["sequence_scale"].value,  # type: ignore[attr-defined]
             dt=None if dt_param.is_blank else dt_param.forwarded_value(),
             ratio=float(self.params["ratio"].value or 2.0),  # type: ignore[attr-defined]
@@ -454,7 +620,6 @@ class _FileSourceMixin:
             directory=directory.value,
             pattern=pattern.value,
             quantities=tuple(entry["name"] for entry in entries),
-            first_sequence=self.params["first_sequence"].value or 0,  # type: ignore[attr-defined]
             time=time_spec,
         )
 
@@ -492,11 +657,16 @@ class _DirectoryReaderMixin(_FileSourceMixin, GeneratorNode):
     it for the HDF forms' quantity-aware per-entry overrides (mesh/unit
     per MAS variable)."""
 
-    __slots__ = ("_source", "_quantity_entries")
+    __slots__ = ("_source", "_quantity_entries", "last_time_step")
 
     def __init__(self, title: str | None = None) -> None:
         super().__init__(title)
         self._source: FileRef | DirectorySpec | None = None
+        #: The step the last directory-set evaluation emitted
+        #: (``None`` outside directory mode or before an evaluation);
+        #: read duck-typed by the evaluation worker for the node-card
+        #: caption tag.
+        self.last_time_step: TimeStepNote | None = None
         #: The current directory-mode ``quantities`` entries, stashed
         #: by :meth:`_FileSourceMixin._resolve_directory` for a
         #: quantity-aware :meth:`_build_directory_engine` override
@@ -505,6 +675,47 @@ class _DirectoryReaderMixin(_FileSourceMixin, GeneratorNode):
         #: below; empty outside directory mode / before the first
         #: resolve.
         self._quantity_entries: tuple[dict[str, str], ...] = ()
+
+    def declare_ports(self) -> Iterable[Port]:
+        """A directory-capable reader's two catalog drive ports (the
+        step rows); every other reader is portless."""
+        if not self._DIRECTORY_SOURCE:
+            return ()
+        return (
+            Port(
+                "time_index",
+                _param_port_kinds(ParamKind.INT),
+                optional=True,
+                shadows=("time_index",),
+                drives="time_index",
+                doc="Drives the Sequence parameter while connected",
+            ),
+            Port(
+                "time",
+                _param_port_kinds(ParamKind.DATETIME),
+                optional=True,
+                shadows=("time",),
+                drives="time",
+                doc="Drives the Time parameter while connected",
+            ),
+        )
+
+    def _on_param_change(self, param: Parameter) -> None:
+        """Every reader parameter is read configuration: the ``file``
+        domain narrows first (file-source mixin), then the underlying
+        engine is scheduled to reinitialize -- except the step rows,
+        which only select a sequence of the same engine."""
+        self._on_file_source_change(param)
+        if param.name not in self._STEP_PARAM_NAMES:
+            self.mark_identity_dirty()
+        super()._on_param_change(param)
+
+    def _refresh_step_domains(self) -> None:
+        """Bound and derive the step rows from the directory set's time
+        axis (no-op outside directory mode)."""
+        engine = self.engine  # type: ignore[attr-defined]
+        if isinstance(engine, FileSetEngine):
+            set_time_param_domains(self.params, engine.time_axis)  # type: ignore[attr-defined]
 
     def _adopt_resolved(self, source: FileRef | DirectorySpec) -> None:
         if self._source is not None and source != self._source:
@@ -541,7 +752,32 @@ class _DirectoryReaderMixin(_FileSourceMixin, GeneratorNode):
 
     def evaluate(self, inputs: dict[str, object]) -> Engine:
         self._adopt_resolved(self.resolve_source())
-        return self.engine  # type: ignore[return-value]
+        engine = self.engine  # type: ignore[attr-defined]
+        self.last_time_step = None
+        if isinstance(engine, FileSetEngine):
+            axis = engine.time_axis
+            try:
+                seq = select_sequence(
+                    axis,
+                    mode=self.params["time_mode"].value,
+                    index=self.params["time_index"].effective,
+                    iso=self.params["time"].effective,
+                )
+            except ValueError as exc:
+                self._fail(str(exc))
+            engine.select(seq)
+            files = [
+                os.path.basename(engine.path_for(q, seq))
+                for q in engine.spec.quantities
+            ]
+            note = step_note(axis, files, seq)
+            self.last_time_step = note
+        return engine  # type: ignore[return-value]
+
+    def used_files(self) -> tuple[tuple[str, str], ...]:
+        """The ``(label, absolute path)`` pairs this reader's built
+        engine reads (``()`` until it exists)."""
+        return engine_files(self._engine)
 
     def _resolved_probe(self) -> Engine:
         """The single-file engine to narrow this node's own field-
@@ -567,10 +803,9 @@ class _ReaderNodeBase(_DirectoryReaderMixin):
 
     __slots__ = ()
 
-    #: A reader's params are read configuration, not drive-able knobs --
-    #: no declared param here is a portable kind today, but this pins
-    #: the intent explicitly rather than relying on that happening to
-    #: be true.
+    #: A reader's params are read configuration, not drive-able knobs;
+    #: the only drive-able rows are the two step ports, declared by hand
+    #: (:meth:`_DirectoryReaderMixin.declare_ports`).
     auto_param_ports: ClassVar[bool] = False
 
     #: The fixed PsiData model this form uses whenever it runs in mas
@@ -578,6 +813,19 @@ class _ReaderNodeBase(_DirectoryReaderMixin):
     #: raw-only forms, since :meth:`build_engine` only forwards
     #: ``model`` when :meth:`_engine_mode` says "mas").
     _MODEL: ClassVar[str] = "mas"
+
+    #: Reader parameter -> the :class:`~_pva.base.engines.reader.
+    #: ReaderMetadata` field whose resolved value it shows as its
+    #: derived default while blank.
+    _DERIVED_METADATA: ClassVar[dict[str, str]] = {
+        "variable": "name",
+        "unit": "unit",
+        "mesh": "mesh",
+    }
+
+    #: Derived defaults a form shows before (or without) a resolved
+    #: engine, keyed by parameter name.
+    _DERIVED_DEFAULTS: ClassVar[dict[str, str | None]] = {}
 
     # -- declaration ---------------------------------------------------------
 
@@ -593,7 +841,11 @@ class _ReaderNodeBase(_DirectoryReaderMixin):
             ),
             *self._extra_params(),
         ]
-        return ParameterSet(tuple(entries))
+        params = ParameterSet(tuple(entries))
+        for name, value in self._DERIVED_DEFAULTS.items():
+            if name in params:
+                params[name].set_derived(value)
+        return params
 
     def _extra_params(self) -> tuple[Parameter, ...]:
         """The parameters beyond the shared file-source + ``target``
@@ -602,20 +854,10 @@ class _ReaderNodeBase(_DirectoryReaderMixin):
 
     def visible_params(self) -> tuple[str, ...]:
         extra_names = tuple(p.name for p in self._extra_params())
-        if self._in_directory_mode():
+        if self._in_directory_mode() or self._in_psi_run_mode():
             hidden = self._hidden_shared_param_names()
             extra_names = tuple(name for name in extra_names if name not in hidden)
         return self._file_source_visible() + ("target",) + extra_names
-
-    # -- change routing --------------------------------------------------
-
-    def _on_param_change(self, param: Parameter) -> None:
-        """Every Reader parameter is read configuration: the ``file``
-        domain narrows first (file-source mixin), then the underlying
-        engine is scheduled to reinitialize (identity-dirty rebuild)."""
-        self._on_file_source_change(param)
-        self.mark_identity_dirty()
-        super()._on_param_change(param)
 
     # -- engine ------------------------------------------------------------
 
@@ -692,10 +934,14 @@ class _ReaderNodeBase(_DirectoryReaderMixin):
         domain pending — never raise."""
         if self._in_directory_mode():
             self._rescan_quantities()
+        elif self._in_psi_run_mode():
+            self._narrow_run_domains()
         try:
             self._adopt_resolved(self.resolve_source())
             names = list(self.engine.dataset_names())  # type: ignore[attr-defined]
+            self._refresh_step_domains()
         except Exception:  # noqa: BLE001 -- domains stay pending
+            self._clear_derived_metadata()
             return
         target = self.params["target"]
         target.narrow_choices(names)
@@ -703,6 +949,68 @@ class _ReaderNodeBase(_DirectoryReaderMixin):
             # Quiet reset: a domain refresh must never fire the
             # change hook.
             target.set(None, notify=False)
+        self._apply_derived_metadata(self.engine)  # type: ignore[attr-defined]
+
+    def _apply_derived_metadata(self, engine: Engine) -> None:
+        """Show what the built engine resolved as the derived default
+        of every blank mapped parameter (and, in directory mode, of
+        every quantity card field).  A typed parameter keeps the derived
+        value it already has; one with none gets the resolved value so
+        its reset affordance exists.  Any failure clears the derived
+        defaults instead."""
+        try:
+            if isinstance(engine, FileSetEngine):
+                self.params["quantities"].set_derived(self._quantity_derived(engine) or None)
+                return
+            meta = engine.resolved_metadata()  # type: ignore[attr-defined]
+            for name, field in self._DERIVED_METADATA.items():
+                if name not in self.params:
+                    continue
+                param = self.params[name]
+                if not param.is_blank and param.derived is not None:
+                    continue
+                value = getattr(meta, field)
+                if (
+                    param.kind is ParamKind.CHOICE
+                    and value is not None
+                    and value not in (param.choices or ())
+                ):
+                    value = None
+                param.set_derived(value)
+        except Exception:  # noqa: BLE001 -- derived defaults are best-effort
+            self._clear_derived_metadata()
+
+    def _quantity_derived(self, engine: FileSetEngine) -> tuple[dict[str, str], ...]:
+        """One derived entry per configured quantity card, from its
+        first sequence's resolved metadata; a quantity whose reader
+        cannot be built is skipped."""
+        fields = {f.name: f for f in self._quantity_fields()}
+        out: list[dict[str, str]] = []
+        for entry in self._quantity_entries:
+            try:
+                meta = engine.reader(entry["name"], engine.sequences[0]).resolved_metadata()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 -- skip this card
+                continue
+            derived = {"name": entry["name"]}
+            for field_name, field in fields.items():
+                kwarg = self._FIELD_KWARGS.get(field_name)
+                text = getattr(meta, kwarg, None) if kwarg else None
+                text = "" if text is None else str(text)
+                if field.kind is ParamKind.CHOICE and text not in (field.choices or ()):
+                    text = ""
+                derived[field_name] = text
+            out.append(derived)
+        return tuple(out)
+
+    def _clear_derived_metadata(self) -> None:
+        """Fall back to the class defaults for every blank mapped
+        parameter and drop the quantity card hints; typed parameters
+        keep their derived value."""
+        for name in self._DERIVED_METADATA:
+            if name in self.params and self.params[name].is_blank:
+                self.params[name].set_derived(self._DERIVED_DEFAULTS.get(name))
+        if "quantities" in self.params:
+            self.params["quantities"].set_derived(None)
 
 
 @register_node(
@@ -714,12 +1022,16 @@ class _ReaderNodeBase(_DirectoryReaderMixin):
 class MASFileNode(_ReaderNodeBase):
     """``[] -> generator(reader)`` -- the MAS-model reader: owns all
     mesh-stagger handling and the PsiData read kwargs; ``variable``
-    offers MAS's known quantities (:data:`MAS_VARIABLES`), or blank to
-    let psi_io infer it from the filename."""
+    offers MAS's known quantities (:data:`MAS_VARIABLES`).  A blank
+    ``variable`` / ``unit`` / ``mesh`` shows the value the reader
+    resolved (inferred from the filename, the model table, or the file)
+    as its derived default.  Also offers the ``psi-data-utils-run``
+    source (a psi-data-utils run's cache folder as a directory set)."""
 
     __slots__ = ()
 
     _MODEL: ClassVar[str] = "mas"
+    _PSI_RUN_SOURCE: ClassVar[bool] = True
     _DEFAULT_TIME_UNIT: ClassVar[str] = "FNORMT"
     _DT_UNIT_CHOICES: ClassVar[tuple[str, ...]] = ("FNORMT", "s", "min", "h", "d")
 
@@ -728,12 +1040,12 @@ class MASFileNode(_ReaderNodeBase):
             Parameter(
                 "variable",
                 ParamKind.CHOICE,
-                "",
-                choices=("",) + MAS_VARIABLES,
-                label="Variable (blank = from filename)",
+                None,
+                choices=MAS_VARIABLES,
+                label="Variable",
             ),
-            Parameter("unit", ParamKind.STR, None, label="Quantity Unit (blank = model default)"),
-            Parameter("mesh", ParamKind.STR, None, label="Mesh Staggering (blank = file default)"),
+            Parameter("unit", ParamKind.STR, None, label="Quantity Unit"),
+            Parameter("mesh", ParamKind.STR, None, label="Mesh Staggering"),
         )
 
     def _quantity_fields(self) -> tuple[Parameter, ...]:
@@ -743,10 +1055,10 @@ class MASFileNode(_ReaderNodeBase):
                 ParamKind.CHOICE,
                 "",
                 choices=("",) + MAS_VARIABLES,
-                label="Quantity (blank = from name)",
+                label="Quantity",
             ),
-            Parameter("unit", ParamKind.STR, "", label="Unit (blank = model default)"),
-            Parameter("mesh", ParamKind.STR, "", label="Mesh Staggering (blank = file default)"),
+            Parameter("unit", ParamKind.STR, "", label="Unit"),
+            Parameter("mesh", ParamKind.STR, "", label="Mesh Staggering"),
         )
 
     def _engine_mode(self) -> str:
@@ -771,7 +1083,8 @@ class MASFileNode(_ReaderNodeBase):
 class POT3DFileNode(_ReaderNodeBase):
     """``[] -> generator(reader)`` -- the POT3D-model reader: the same
     surface as MAS File, but fixes ``model='pot3d'`` and offers only
-    POT3D's known quantities (:data:`POT3D_VARIABLES`)."""
+    POT3D's known quantities (:data:`POT3D_VARIABLES`); blank fields
+    show the resolved value as a derived default."""
 
     __slots__ = ()
 
@@ -784,12 +1097,12 @@ class POT3DFileNode(_ReaderNodeBase):
             Parameter(
                 "variable",
                 ParamKind.CHOICE,
-                "",
-                choices=("",) + POT3D_VARIABLES,
-                label="Variable (blank = from filename)",
+                None,
+                choices=POT3D_VARIABLES,
+                label="Variable",
             ),
-            Parameter("unit", ParamKind.STR, None, label="Quantity Unit (blank = model default)"),
-            Parameter("mesh", ParamKind.STR, None, label="Mesh Staggering (blank = file default)"),
+            Parameter("unit", ParamKind.STR, None, label="Quantity Unit"),
+            Parameter("mesh", ParamKind.STR, None, label="Mesh Staggering"),
         )
 
     def _quantity_fields(self) -> tuple[Parameter, ...]:
@@ -799,10 +1112,10 @@ class POT3DFileNode(_ReaderNodeBase):
                 ParamKind.CHOICE,
                 "",
                 choices=("",) + POT3D_VARIABLES,
-                label="Quantity (blank = from name)",
+                label="Quantity",
             ),
-            Parameter("unit", ParamKind.STR, "", label="Unit (blank = model default)"),
-            Parameter("mesh", ParamKind.STR, "", label="Mesh Staggering (blank = file default)"),
+            Parameter("unit", ParamKind.STR, "", label="Unit"),
+            Parameter("mesh", ParamKind.STR, "", label="Mesh Staggering"),
         )
 
     def _engine_mode(self) -> str:
@@ -834,12 +1147,14 @@ class Custom3DFileNode(_ReaderNodeBase):
 
     __slots__ = ()
 
+    _DERIVED_DEFAULTS: ClassVar[dict[str, str | None]] = {"unit": DIMENSIONLESS_TEXT}
+
     _MODEL: ClassVar[str] = "custom"
 
     def _extra_params(self) -> tuple[Parameter, ...]:
         return (
             Parameter("variable", ParamKind.STR, None, label="Variable Name"),
-            Parameter("unit", ParamKind.STR, None, label="Quantity Unit (blank = dimensionless)"),
+            Parameter("unit", ParamKind.STR, None, label="Quantity Unit"),
             Parameter("mesh", ParamKind.STR, None, label="Mesh Staggering (e.g. hmm)"),
             Parameter("scalar", ParamKind.BOOL, True, label="Scalar Field"),
             Parameter("order", ParamKind.CHOICE, "F", choices=["F", "C"], label="Array Order"),
@@ -865,7 +1180,7 @@ class Custom3DFileNode(_ReaderNodeBase):
     def _quantity_fields(self) -> tuple[Parameter, ...]:
         return (
             Parameter("quantity", ParamKind.STR, "", label="Variable Name"),
-            Parameter("unit", ParamKind.STR, "", label="Unit (blank = dimensionless)"),
+            Parameter("unit", ParamKind.STR, "", label="Unit"),
             Parameter("mesh", ParamKind.STR, "", label="Mesh Staggering (e.g. hmm)"),
         )
 
@@ -954,10 +1269,12 @@ class MapFileNode(_ReaderNodeBase):
 
     __slots__ = ()
 
+    _DERIVED_DEFAULTS: ClassVar[dict[str, str | None]] = {"unit": DIMENSIONLESS_TEXT}
+
     _MODEL: ClassVar[str] = "custom"
 
     def _extra_params(self) -> tuple[Parameter, ...]:
-        return (Parameter("unit", ParamKind.STR, None, label="Quantity Unit (blank = dimensionless)"),)
+        return (Parameter("unit", ParamKind.STR, None, label="Quantity Unit"),)
 
     def _engine_mode(self) -> str:
         return "mas"
@@ -988,11 +1305,13 @@ class LongLatFileNode(_ReaderNodeBase):
 
     __slots__ = ()
 
+    _DERIVED_DEFAULTS: ClassVar[dict[str, str | None]] = {"unit": DIMENSIONLESS_TEXT}
+
     _MODEL: ClassVar[str] = "mas"  # unused -- LongLat always runs raw
 
     def _extra_params(self) -> tuple[Parameter, ...]:
         return (
-            Parameter("unit", ParamKind.STR, None, label="Quantity Unit (blank = dimensionless)"),
+            Parameter("unit", ParamKind.STR, None, label="Quantity Unit"),
             Parameter("order", ParamKind.CHOICE, "F", choices=["F", "C"], label="Array Order"),
             Parameter(
                 "axes",
@@ -1032,12 +1351,14 @@ class HDF1DFileNode(_ReaderNodeBase):
 
     __slots__ = ()
 
+    _DERIVED_DEFAULTS: ClassVar[dict[str, str | None]] = {"unit": DIMENSIONLESS_TEXT}
+
     _MODEL: ClassVar[str] = "mas"  # unused -- HDF 1D always runs raw
 
     def _extra_params(self) -> tuple[Parameter, ...]:
         return (
             Parameter("variable", ParamKind.STR, None, label="Variable Name"),
-            Parameter("unit", ParamKind.STR, None, label="Quantity Unit (blank = dimensionless)"),
+            Parameter("unit", ParamKind.STR, None, label="Quantity Unit"),
             Parameter("axis", ParamKind.CHOICE, "r", choices=["r", "t", "p"], label="Axis"),
             Parameter(
                 "scales",
@@ -1051,7 +1372,7 @@ class HDF1DFileNode(_ReaderNodeBase):
     def _quantity_fields(self) -> tuple[Parameter, ...]:
         return (
             Parameter("quantity", ParamKind.STR, "", label="Variable Name"),
-            Parameter("unit", ParamKind.STR, "", label="Unit (blank = dimensionless)"),
+            Parameter("unit", ParamKind.STR, "", label="Unit"),
         )
 
     def _engine_mode(self) -> str:
@@ -1128,7 +1449,13 @@ class _TableNodeBase(_DirectoryReaderMixin):
             Parameter("c1", ParamKind.CHOICE, None, choices=[""], label="r / x"),
             Parameter("c2", ParamKind.CHOICE, None, choices=[""], label="theta / y"),
             Parameter("c3", ParamKind.CHOICE, None, choices=[""], label="phi / z"),
-            Parameter("time", ParamKind.CHOICE, None, choices=[""], label="Time (optional)"),
+            Parameter(
+                "time_column",
+                ParamKind.CHOICE,
+                None,
+                choices=[""],
+                label="Time Column (optional)",
+            ),
             Parameter(
                 "time_unit",
                 ParamKind.CHOICE,
@@ -1159,20 +1486,13 @@ class _TableNodeBase(_DirectoryReaderMixin):
         names = self._file_source_visible() + ("frame",)
         if self._FORMAT != "hdf":
             names += ("table_format",)
-        names += ("c1", "c2", "c3", "time")
-        if self.params["time"].value:
+        names += ("c1", "c2", "c3", "time_column")
+        if self.params["time_column"].value:
             names += ("time_unit", "time_origin")
         names += ("values", "unit")
         if self._FORMAT != "hdf":
             names += ("header",)
         return names
-
-    # -- change routing --------------------------------------------------
-
-    def _on_param_change(self, param: Parameter) -> None:
-        self._on_file_source_change(param)
-        self.mark_identity_dirty()
-        super()._on_param_change(param)
 
     # -- engine ------------------------------------------------------------
 
@@ -1186,7 +1506,7 @@ class _TableNodeBase(_DirectoryReaderMixin):
             "frame": forwarded.get("frame", "rtp"),
             "coords": (forwarded.get("c1"), forwarded.get("c2"), forwarded.get("c3")),
             "values": values,
-            "time": forwarded.get("time"),
+            "time": forwarded.get("time_column"),
             "time_unit": forwarded.get("time_unit", "d"),
             "t0": forwarded.get("time_origin"),
             "unit": forwarded.get("unit"),
@@ -1202,7 +1522,7 @@ class _TableNodeBase(_DirectoryReaderMixin):
         return Kind("generator", "reader")
 
     def refresh_domains(self, inputs: dict[str, object]) -> None:
-        """Re-derive ``c1``/``c2``/``c3``/``time``/``values`` from the
+        """Re-derive ``c1``/``c2``/``c3``/``time_column``/``values`` from the
         resolved file's columns -- the first sequence's per-file reader
         when in directory mode (:meth:`_resolved_probe`).  Failures
         leave the domains pending — never raise."""
@@ -1211,6 +1531,7 @@ class _TableNodeBase(_DirectoryReaderMixin):
         try:
             self._adopt_resolved(self.resolve_source())
             columns = list(self._resolved_probe().columns())  # type: ignore[attr-defined]
+            self._refresh_step_domains()
         except Exception:  # noqa: BLE001 -- domains stay pending
             return
         for name in ("c1", "c2", "c3"):
@@ -1218,7 +1539,7 @@ class _TableNodeBase(_DirectoryReaderMixin):
             param.narrow_choices(columns)
             if param.value is not None and param.value not in columns:
                 param.set(None, notify=False)
-        time_param = self.params["time"]
+        time_param = self.params["time_column"]
         time_param.narrow_choices([""] + columns)
         if time_param.value and time_param.value not in columns:
             time_param.set(None, notify=False)
@@ -1378,13 +1699,6 @@ class GeometryFileNode(_DirectoryReaderMixin):
             "unit",
         )
 
-    # -- change routing --------------------------------------------------
-
-    def _on_param_change(self, param: Parameter) -> None:
-        self._on_file_source_change(param)
-        self.mark_identity_dirty()
-        super()._on_param_change(param)
-
     # -- engine ------------------------------------------------------------
 
     def _build_file_engine(self, file_ref: FileRef) -> GeometryEngine:
@@ -1417,6 +1731,7 @@ class GeometryFileNode(_DirectoryReaderMixin):
         try:
             self._adopt_resolved(self.resolve_source())
             names = list(self._resolved_probe().dataset_names())  # type: ignore[attr-defined]
+            self._refresh_step_domains()
         except Exception:  # noqa: BLE001 -- domains stay pending
             return
         geometry_param = self.params["geometry"]

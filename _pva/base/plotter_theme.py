@@ -23,7 +23,7 @@ curated key, captured once (:func:`_capture_defaults`) from
 touched it -- so a repeated edit-then-save cycle can never mistake an
 already-overridden live value for the shipped default.
 
-Persistence (``PVA_HOME/plotter.toml``, :func:`save_plotter_theme` /
+Persistence (``PVA_HOME/user-settings/plotter.toml``, :func:`save_plotter_theme` /
 :func:`load_plotter_theme``) is overrides-only: only keys whose value
 differs from :func:`plotter_default` are written, under one
 ``[theme]`` table with each dotted key quoted (a bare ``font.size``

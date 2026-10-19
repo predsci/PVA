@@ -20,6 +20,8 @@ from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_sub
 
 REPO_ROOT = os.path.dirname(os.path.abspath(SPECPATH))
 PVA_VERSION = os.environ.get("PVA_VERSION", "0.0.0")
+# Bundle's minimum macOS (LSMinimumSystemVersion); deploy.sh sets it per variant.
+PVA_MIN_MACOS = os.environ.get("PVA_MIN_MACOS", "15.0")
 
 # collect_*() resolves packages via sys.path (importlib), not via the
 # Analysis()'s pathex -- without this, collect_data_files("_pva", ...)
@@ -82,8 +84,10 @@ binaries = []
 # psutil backs the animate render's memory-aware worker-count sizing
 # (_pva.headless.frame_footprint_bytes/resolve_jobs); a real top-level
 # import already reaches PyInstaller's own import-graph walk, but it
-# is listed explicitly for safety.
-hiddenimports = ["psutil"]
+# is listed explicitly for safety. scipy.interpolate backs the smooth
+# custom opacity functions (_pva.base.opacity_functions), imported
+# inside the sampling method.
+hiddenimports = ["psutil", "scipy.interpolate"]
 
 for _pkg in _COLLECT_ALL_PACKAGES:
     _datas, _binaries, _hiddenimports = collect_all(_pkg)
@@ -237,9 +241,8 @@ coll = COLLECT(
     name="PVA",
 )
 
-# File associations (2026-09-20, "open a file at launch",
-# commit-history #97): double-clicking a .pyv opens it directly; an
-# .hdf/.h5 seeds the Data Products / First Axis Slice template
+# File associations ("open a file at launch"): double-clicking a .pyv opens it directly; an
+# .hdf/.h5 seeds the First Axis Slice template
 # pointed at that file (_pva/views/launch.py owns the runtime side of
 # this -- QFileOpenEvent handling lives in _pva/run.py's
 # PvaApplication). Launch Services caches type/handler associations
@@ -289,7 +292,7 @@ app = BUNDLE(
         "CFBundleShortVersionString": PVA_VERSION,
         "CFBundleVersion": PVA_VERSION,
         "NSHighResolutionCapable": True,
-        "LSMinimumSystemVersion": "13.0",
+        "LSMinimumSystemVersion": PVA_MIN_MACOS,
         "NSRequiresAquaSystemAppearance": False,
         "CFBundleDocumentTypes": _DOCUMENT_TYPES,
         "UTExportedTypeDeclarations": _EXPORTED_TYPES,

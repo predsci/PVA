@@ -63,6 +63,10 @@ if TYPE_CHECKING:
     from .settings import Settings
 
 __all__ = [
+    "checked_pose_entry",
+    "frames_kept",
+    "frames_directory",
+    "clear_frames",
     "DRIVER_RANGE_KINDS",
     "DRIVER_LIST_KINDS",
     "DRIVER_DELTA_KINDS",
@@ -97,6 +101,7 @@ DRIVER_RANGE_KINDS: frozenset[ParamKind] = frozenset(
         ParamKind.INT,
         ParamKind.FLOAT,
         ParamKind.VECTOR,
+        ParamKind.INTVECTOR,
         ParamKind.DATETIME,
         ParamKind.INTRANGE,
         ParamKind.RANGE,
@@ -115,6 +120,12 @@ DRIVER_LIST_KINDS: frozenset[ParamKind] = DRIVER_RANGE_KINDS | {
 #: every range-drivable kind, plus CHOICE (start choice + index delta
 #: through the choice list); BOOL/NUMCHOICE stay list-only.
 DRIVER_DELTA_KINDS: frozenset[ParamKind] = DRIVER_RANGE_KINDS | {ParamKind.CHOICE}
+
+#: The kinds whose value is a fixed-length component tuple; a driver
+#: targets one component of them.
+_VECTOR_KINDS: frozenset[ParamKind] = frozenset(
+    {ParamKind.VECTOR, ParamKind.INTVECTOR}
+)
 
 #: The window kinds -- INTRANGE and RANGE -- whose value is an
 #: inclusive ``(lo, hi)`` pair rather than a scalar: a window driver's
@@ -191,14 +202,18 @@ _ANIMATION_ENTRY_KEYS: tuple[str, ...] = (
     "extra_args",
     "output",
     "keep_frames",
+    "encode",
     "camera",
+    "camera_view",
 )
 
 #: The subset of :data:`_ANIMATION_ENTRY_KEYS` written by the saver but
 #: optional on read -- a hand-written or older entry that omits one
 #: means "constructor default" (the same rule ``session.py``'s
 #: ``_NODE_KEYS`` follows for ``params``/``cache_policy``).
-_OPTIONAL_ANIMATION_ENTRY_KEYS: frozenset[str] = frozenset({"bitrate"})
+_OPTIONAL_ANIMATION_ENTRY_KEYS: frozenset[str] = frozenset(
+    {"bitrate", "encode", "camera_view"}
+)
 
 #: The keys every driver entry carries, always (canonical order).
 _DRIVER_ENTRY_KEYS: tuple[str, ...] = (
@@ -351,12 +366,20 @@ class Animation:
         time" -- never stored resolved.
     keep_frames : bool
         Keep the rendered PNG frame sequence after assembly.
+    encode : bool
+        Assemble the frames into a movie with ffmpeg; ``False`` renders
+        the PNG sequence only, which is then always kept.
     camera : dict or None
         A captured camera pose, or ``None`` to use the scene's own
         camera at render time -- the same plain-dict shape
         ``CameraPose.pose_to_entry`` produces (``base/plot3d.py``):
         ``{"position": [x, y, z], "focal": [x, y, z], "up": [x, y, z],
         "view_angle": float, "parallel": bool}``.
+    camera_view : str or None
+        The name of the saved camera view (``base/camera_views.py``)
+        the pose in ``camera`` was taken from, or ``None`` for the live
+        viewport.  The name is never checked against the store, so a
+        session stays portable; the renderer resolves it at render time.
     """
 
     id: int
@@ -374,7 +397,9 @@ class Animation:
     extra_args: str = ""
     output: str = ""
     keep_frames: bool = False
+    encode: bool = True
     camera: dict[str, Any] | None = None
+    camera_view: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -470,19 +495,26 @@ def driver_values(driver: Driver, parameter: Parameter) -> tuple[Any, ...]:
             raise ValidationError(
                 f"animation: {kind.name} parameters do not support list drivers"
             )
-        if kind is ParamKind.VECTOR:
+        if kind in _VECTOR_KINDS:
             if driver.component is None:
-                raise ValidationError("animation: VECTOR driver requires a component")
-            out: list[float] = []
+                raise ValidationError(
+                    f"animation: {kind.name} driver requires a component"
+                )
+            integer = kind is ParamKind.INTVECTOR
+            out: list[int | float] = []
             for value in driver.values:
                 if isinstance(value, (bool, np.bool_)) or not isinstance(
-                    value, (int, float, np.integer, np.floating)
+                    value,
+                    (int, np.integer)
+                    if integer
+                    else (int, float, np.integer, np.floating),
                 ):
                     raise ValidationError(
-                        f"animation: VECTOR component value must be a real "
-                        f"number, got {value!r}"
+                        f"animation: {kind.name} component value must be "
+                        f"{'an integer' if integer else 'a real number'}, "
+                        f"got {value!r}"
                     )
-                num = float(value)
+                num = int(value) if integer else float(value)
                 parameter._check_bounds(num)
                 out.append(num)
             return tuple(out)
@@ -494,13 +526,15 @@ def driver_values(driver: Driver, parameter: Parameter) -> tuple[Any, ...]:
         raise ValidationError(
             f"animation: {kind.name} parameters do not support range drivers"
         )
-    if kind is ParamKind.VECTOR and driver.component is None:
-        raise ValidationError("animation: VECTOR driver requires a component")
+    if kind in _VECTOR_KINDS and driver.component is None:
+        raise ValidationError(f"animation: {kind.name} driver requires a component")
 
-    if kind is ParamKind.INT:
+    if kind is ParamKind.INT or kind is ParamKind.INTVECTOR:
         stride = driver.steps
         if stride is None or stride < 1:
-            raise ValidationError("animation: INT range driver stride must be >= 1")
+            raise ValidationError(
+                f"animation: {kind.name} range driver stride must be >= 1"
+            )
         parameter._check_bounds(driver.start)
         parameter._check_bounds(driver.stop)
         return tuple(range(int(driver.start), int(driver.stop) + 1, int(stride)))
@@ -597,8 +631,8 @@ def _delta_driver_values(
         raise ValidationError(
             f"animation: {kind.name} parameters do not support delta drivers"
         )
-    if kind is ParamKind.VECTOR and driver.component is None:
-        raise ValidationError("animation: VECTOR driver requires a component")
+    if kind in _VECTOR_KINDS and driver.component is None:
+        raise ValidationError(f"animation: {kind.name} driver requires a component")
     count = driver.steps
     if count is None or count < 1:
         raise ValidationError("animation: delta driver needs a count >= 1")
@@ -660,9 +694,9 @@ def _delta_driver_values(
             out_dt.append(iso)
         return tuple(out_dt)
 
-    if kind is ParamKind.INT:
+    if kind is ParamKind.INT or kind is ParamKind.INTVECTOR:
         if isinstance(delta, bool) or not isinstance(delta, int):
-            raise ValidationError("animation: INT delta must be an integer")
+            raise ValidationError(f"animation: {kind.name} delta must be an integer")
         if delta == 0:
             raise ValidationError("animation: delta driver requires a nonzero delta")
         parameter._check_bounds(driver.start)
@@ -879,13 +913,16 @@ def validate_animation(graph: Graph, anim: Animation) -> None:
         ``width``/``height`` are not even and positive; ``fps`` < 1;
         ``codec``/``pix_fmt`` are not a legal choice; ``pix_fmt`` is
         not one ``codec`` can encode (:data:`CODEC_PIX_FMTS`);
-        ``bitrate`` is out of :data:`BITRATE_RANGE`; or there are
+        ``bitrate`` is out of :data:`BITRATE_RANGE`; ``camera_view`` is a
+        blank string; or there are
         drivers and the resulting frame count is 0.  Zero drivers is
         legal (a render or preview needs at least one, but that is
         their own gate, not this one's).
     """
     if not anim.name or not anim.name.strip():
         raise ValidationError("animation: name must be non-empty")
+    if anim.camera_view is not None and not anim.camera_view.strip():
+        raise ValidationError("animation: camera_view must be a name or None")
     for other in graph.animations():
         if other.id != anim.id and other.name == anim.name:
             raise ValidationError(f"animation: name {anim.name!r} already in use")
@@ -933,9 +970,11 @@ def validate_animation(graph: Graph, anim: Animation) -> None:
         if driver.mode not in ("range", "delta", "list"):
             raise ValidationError(f"animation: unknown driver mode {driver.mode!r}")
 
-        if kind is ParamKind.VECTOR:
+        if kind in _VECTOR_KINDS:
             if driver.component is None:
-                raise ValidationError("animation: VECTOR driver requires a component")
+                raise ValidationError(
+                    f"animation: {kind.name} driver requires a component"
+                )
             assert parameter.length is not None
             if not (0 <= driver.component < parameter.length):
                 raise ValidationError(
@@ -1063,6 +1102,30 @@ def _quality_args(anim: Animation) -> list[str]:
     if anim.codec == "libvpx-vp9":
         return ["-crf", str(anim.crf), "-b:v", "0"]
     return ["-crf", str(anim.crf)]
+
+
+def frames_kept(anim: Animation) -> bool:
+    """Whether ``anim``'s rendered frame sequence is kept: when asked
+    for, and always when no movie is assembled."""
+    return anim.keep_frames or not anim.encode
+
+
+def frames_directory(out: Path) -> Path:
+    """The kept-frames sibling folder for the movie path ``out``:
+    ``<movie stem>-frames`` beside it."""
+    return out.with_name(f"{out.stem}-frames")
+
+
+def clear_frames(directory: Path) -> int:
+    """Remove every ``frame-<digits>.png`` directly inside ``directory``
+    (other files are untouched), creating the folder when missing.
+    Returns the number of frames removed."""
+    directory.mkdir(parents=True, exist_ok=True)
+    removed = 0
+    for path in directory.glob("frame-[0-9]*.png"):
+        path.unlink()
+        removed += 1
+    return removed
 
 
 def ffmpeg_command(
@@ -1220,14 +1283,18 @@ def animation_entry(anim: Animation) -> dict[str, Any]:
         "extra_args": anim.extra_args,
         "output": anim.output,
         "keep_frames": anim.keep_frames,
+        "encode": anim.encode,
         "camera": None if anim.camera is None else dict(anim.camera),
+        "camera_view": anim.camera_view,
     }
 
 
-def _checked_camera_entry(entry: Any, anim_id: Any) -> dict[str, Any]:
+def checked_pose_entry(entry: Any, where: str) -> dict[str, Any]:
+    """Validate a camera pose entry (``position``, ``focal``, ``up``,
+    ``view_angle``, ``parallel``); ``where`` prefixes every message."""
     if not isinstance(entry, dict) or set(entry) != _CAMERA_ENTRY_KEYS:
         raise SessionError(
-            f"animation {anim_id}: 'camera' must be a mapping with keys "
+            f"{where}: 'camera' must be a mapping with keys "
             f"{sorted(_CAMERA_ENTRY_KEYS)}; got {entry!r}"
         )
     for key in ("position", "focal", "up"):
@@ -1240,19 +1307,19 @@ def _checked_camera_entry(entry: Any, anim_id: Any) -> dict[str, Any]:
             )
         ):
             raise SessionError(
-                f"animation {anim_id}: camera {key!r} must be a 3-list of "
+                f"{where}: camera {key!r} must be a 3-list of "
                 f"numbers; got {value!r}"
             )
     view_angle = entry["view_angle"]
     if isinstance(view_angle, bool) or not isinstance(view_angle, (int, float)):
         raise SessionError(
-            f"animation {anim_id}: camera 'view_angle' must be a number; "
+            f"{where}: camera 'view_angle' must be a number; "
             f"got {view_angle!r}"
         )
     parallel = entry["parallel"]
     if not isinstance(parallel, bool):
         raise SessionError(
-            f"animation {anim_id}: camera 'parallel' must be a bool; got {parallel!r}"
+            f"{where}: camera 'parallel' must be a bool; got {parallel!r}"
         )
     return entry
 
@@ -1423,9 +1490,20 @@ def checked_animation_entry(entry: Any) -> dict[str, Any]:
         raise SessionError(
             f"animation {anim_id}: 'keep_frames' must be a bool; got {keep_frames!r}"
         )
+    if "encode" in entry and not isinstance(entry["encode"], bool):
+        raise SessionError(
+            f"animation {anim_id}: 'encode' must be a bool; got {entry['encode']!r}"
+        )
     camera = entry["camera"]
     if camera is not None:
-        _checked_camera_entry(camera, anim_id)
+        checked_pose_entry(camera, f"animation {anim_id}")
+    camera_view = entry.get("camera_view")
+    if "camera_view" in entry and camera_view is not None:
+        if not isinstance(camera_view, str) or not camera_view:
+            raise SessionError(
+                f"animation {anim_id}: 'camera_view' must be a non-empty "
+                f"string or null; got {camera_view!r}"
+            )
     return entry
 
 
@@ -1463,5 +1541,7 @@ def animation_from_entry(entry: dict[str, Any]) -> Animation:
         extra_args=entry["extra_args"],
         output=entry["output"],
         keep_frames=entry["keep_frames"],
+        encode=entry.get("encode", True),
         camera=None if camera is None else dict(camera),
+        camera_view=entry.get("camera_view"),
     )

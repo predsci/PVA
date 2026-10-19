@@ -125,6 +125,12 @@ class TestDiffKind:
         entry["params"] = {**entry["params"], "value": {"value": 42.0, "unit": None}}
         assert diff_kind(doc, other) == "inplace"
 
+    def test_port_sides_diff_is_inplace(self) -> None:
+        doc = self._base_doc()
+        other = copy.deepcopy(doc)
+        other["nodes"][0]["port_sides"] = {"x": "top"}
+        assert diff_kind(doc, other) == "inplace"
+
     def test_group_name_and_collapsed_diff_is_inplace(self) -> None:
         doc = self._base_doc()
         other = copy.deepcopy(doc)
@@ -153,6 +159,21 @@ class TestDiffKind:
         doc = self._base_doc()
         other = copy.deepcopy(doc)
         other["edges"] = []
+        assert diff_kind(doc, other) == "structural"
+
+    def test_route_only_diff_is_inplace(self) -> None:
+        doc = self._base_doc()
+        other = copy.deepcopy(doc)
+        other["edges"][0]["route"] = [[1.0, 2.0], [3.0, 4.0]]
+        assert diff_kind(doc, other) == "inplace"
+        other["edges"][0]["route"] = [[1.0, 2.0]]
+        assert diff_kind(doc, other) == "inplace"
+
+    def test_edge_identity_diff_with_route_is_structural(self) -> None:
+        doc = self._base_doc()
+        other = copy.deepcopy(doc)
+        other["edges"][0]["route"] = [[1.0, 2.0]]
+        other["edges"][0]["port"] = "other"
         assert diff_kind(doc, other) == "structural"
 
     def test_group_member_diff_is_structural(self) -> None:
@@ -326,6 +347,57 @@ class TestStaleComponentEdgeHistory:
         )
 
 
+class TestPortSideHistory:
+    """Port-side edits through the editing controller undo in place."""
+
+    def test_per_port_side_undo_redo(self) -> None:
+        from _pva.base.nodes.functions.conditionals import ApplyNode
+
+        rig = Rig()
+        (node_id,) = rig.add(ApplyNode())
+        before = len(rig.history._undo)
+
+        assert rig.editing.set_port_side(node_id, "operand", "top") is True
+        assert len(rig.history._undo) == before + 1
+        node = lambda: rig.current_model.base.node(node_id)  # noqa: E731
+        assert node().effective_input_side("operand") == "top"
+
+        rig.history.undo()
+        assert node().effective_input_side("operand") == "left"
+        assert node().port_sides == {}
+
+        rig.history.redo()
+        assert node().effective_input_side("operand") == "top"
+
+    def test_bulk_change_is_one_undoable_entry_and_clears_overrides(self) -> None:
+        from _pva.base.nodes.functions.conditionals import ApplyNode
+
+        rig = Rig()
+        (node_id,) = rig.add(ApplyNode())
+        rig.editing.set_port_side(node_id, "operand", "top")
+        before = len(rig.history._undo)
+
+        assert rig.editing.set_node_port_sides([node_id], "bottom", None) is True
+        assert len(rig.history._undo) == before + 1
+        node = lambda: rig.current_model.base.node(node_id)  # noqa: E731
+        assert node().input_side == "bottom"
+        assert node().port_sides == {}
+
+        rig.history.undo()
+        assert node().input_side == "left"
+        assert node().port_sides == {"operand": "top"}
+
+    def test_rejected_edit_leaves_no_history_entry(self) -> None:
+        from _pva.base.nodes.functions.conditionals import ApplyNode
+
+        rig = Rig()
+        (node_id,) = rig.add(ApplyNode())
+        before = len(rig.history._undo)
+        assert rig.editing.set_port_side(node_id, "nope", "top") is False
+        assert rig.editing.set_port_side(node_id, "operand", "diagonal") is False
+        assert len(rig.history._undo) == before
+
+
 class TestPortExposureHistory:
     """``GraphEditingController.set_port_exposed`` / ``toggle_port_
     exposed`` undo/redo (SCHEMA § parameter ports)."""
@@ -472,6 +544,25 @@ class TestParamEdit:
             model.set_unit("value", "not-a-real-unit")
         assert not rig.history.can_undo  # nothing was actually recorded
 
+    def test_undo_of_frame_change_restores_rtp_in_place(self) -> None:
+        from _pva.base.nodes.shapes import SphereNode
+
+        rig = Rig()
+        (sphere_id,) = rig.add(SphereNode())
+        graph_before = rig.current_model.base
+        node = graph_before.node(sphere_id)
+        rig.model.select(sphere_id)
+        model = rig.editing.current_params
+
+        model.set_frame("center", "xyz")
+        assert node.params["center"].frame == "xyz"
+        assert rig.history.can_undo
+
+        rig.history.undo()
+
+        assert rig.current_model.base is graph_before
+        assert graph_before.node(sphere_id).params["center"].frame == "rtp"
+
     def test_retry_after_a_rejected_edit_of_the_same_param_still_records(self) -> None:
         """``discard_last`` must also clear the open
         coalesce's "already captured" flag -- otherwise a rejected edit
@@ -479,7 +570,7 @@ class TestParamEdit:
         to close the coalesce) leaves the key open with nothing on the
         stack, and the *next*, successful edit of the same parameter is
         silently swallowed as "already recorded" (reproduced with
-        Plotter ``background``: a rejected ``set_unit`` -- STR carries
+        Plotter ``background``: a rejected ``set_unit`` -- COLOR carries
         no unit -- then a valid ``set_value``)."""
         rig = Rig()
         (plotter_id,) = rig.add(XYZPlotterNode())
@@ -488,18 +579,18 @@ class TestParamEdit:
         model = rig.editing.current_params
 
         with pytest.raises(ValidationError):
-            model.set_unit("background", "km")  # rejected: STR has no unit
+            model.set_unit("background", "km")  # rejected: COLOR has no unit
         assert not rig.history.can_undo
 
         model.set_value("background", "black")  # same param, this one is valid
-        assert node.params["background"].value == "black"
+        assert node.params["background"].value == "#000000"  # COLOR normalizes
         assert rig.history.can_undo  # must actually have been recorded
 
         rig.history.undo()
         assert node.params["background"].is_blank
 
     def test_undo_restores_a_blank_default_param_to_blank(self) -> None:
-        """``PlotterNode.background`` (STR, default
+        """``PlotterNode.background`` (COLOR, default
         ``""``) is blank at construction, so it is *absent* from
         ``ParameterSet.freeze()`` -- the pre-edit snapshot's ``params``
         dict carries no ``"background"`` key at all.  Undo must still
@@ -512,7 +603,7 @@ class TestParamEdit:
         model = rig.editing.current_params
 
         model.set_value("background", "black")
-        assert node.params["background"].value == "black"
+        assert node.params["background"].value == "#000000"
 
         rig.history.undo()
         assert rig.session.graph_model is rig.model  # still in place
@@ -968,3 +1059,114 @@ class TestClearOnSessionReplace:
         rig.editing.add_node("Number")
         rig.history.undo()
         assert rig.history.can_redo  # not cleared by the structural swap
+
+
+class TestEdgeRoutes:
+    """Cut Connections and angled-route edits through history."""
+
+    @staticmethod
+    def _wired(count: int = 1):
+        rig = Rig()
+        (array_id,) = rig.add(ManualArrayNode())
+        rig.model.base.node(array_id).params.set("values", "1,2,3")
+        cameras = rig.add(*(CameraNode() for _ in range(count)))
+        for camera_id in cameras:
+            rig.model.base.expose_port(camera_id, "pos")
+            rig.editing.request_connect(array_id, camera_id, "pos")
+        rig.history.clear()
+        return rig, array_id, cameras
+
+    def test_route_undo_is_inplace_and_restores_previous_route(self) -> None:
+        rig, array_id, (camera_id,) = self._wired()
+        (edge,) = rig.model.base.data_edges()
+        rig.editing.set_edge_route(edge, [(10.0, 20.0)])
+        assert rig.model.edge_route(edge) == ((10.0, 20.0),)
+        rig.history.end_coalesce()
+        rig.editing.set_edge_route(edge, [(30.0, 40.0), (50.0, 60.0)])
+        rig.history.end_coalesce()
+
+        seen = []
+        rig.model.edgeRouteChanged.connect(seen.append)
+        rig.history.undo()
+        assert rig.session.graph_model is rig.model  # no structural rebuild
+        assert rig.model.edge_route(edge) == ((10.0, 20.0),)
+        assert seen == [edge]
+        rig.history.undo()
+        assert rig.model.edge_route(edge) is None
+        rig.history.redo()
+        assert rig.model.edge_route(edge) == ((10.0, 20.0),)
+
+    def test_reset_route_clears_and_undoes(self) -> None:
+        rig, array_id, (camera_id,) = self._wired()
+        (edge,) = rig.model.base.data_edges()
+        rig.editing.set_edge_route(edge, [(1.0, 2.0)])
+        rig.history.end_coalesce()
+        rig.editing.reset_edge_route(edge)
+        assert rig.model.edge_route(edge) is None
+        rig.history.undo()
+        assert rig.model.edge_route(edge) == ((1.0, 2.0),)
+
+    def test_cut_three_edges_is_one_undo_entry(self) -> None:
+        rig, array_id, cameras = self._wired(3)
+        keys = [
+            (e.src, e.dst, e.port, e.component, e.src_port)
+            for e in rig.model.base.data_edges()
+        ]
+        assert len(keys) == 3
+        assert rig.editing.cut_edges(keys) == 3
+        assert rig.current_model.base.data_edges() == ()
+        rig.history.undo()
+        assert len(rig.current_model.base.data_edges()) == 3
+        assert not rig.history.can_undo
+        rig.history.redo()
+        assert rig.current_model.base.data_edges() == ()
+
+    def test_cut_nothing_leaves_no_entry(self) -> None:
+        rig, array_id, cameras = self._wired()
+        assert rig.editing.cut_edges([(99, 98, "x", None, None)]) == 0
+        assert rig.editing.cut_edges([]) == 0
+        assert not rig.history.can_undo
+
+    def test_route_drag_coalesces_into_one_entry(self) -> None:
+        rig, array_id, (camera_id,) = self._wired()
+        (edge,) = rig.model.base.data_edges()
+        rig.editing.begin_route_drag(edge)
+        rig.model.set_edge_route(edge, [(1.0, 1.0)])
+        rig.editing.record_route_drag_move()
+        rig.model.set_edge_route(edge, [(2.0, 2.0)])
+        rig.model.set_edge_route(edge, [(3.0, 3.0)])
+        rig.editing.end_route_drag()
+        rig.history.undo()
+        assert rig.model.edge_route(edge) is None
+        assert not rig.history.can_undo
+
+    def test_unchanged_route_drag_leaves_no_entry(self) -> None:
+        rig, array_id, (camera_id,) = self._wired()
+        (edge,) = rig.model.base.data_edges()
+        rig.editing.begin_route_drag(edge)
+        rig.editing.end_route_drag()
+        assert not rig.history.can_undo
+
+    def test_route_drag_back_to_start_leaves_no_entry(self) -> None:
+        rig, array_id, (camera_id,) = self._wired()
+        (edge,) = rig.model.base.data_edges()
+        rig.editing.begin_route_drag(edge)
+        rig.model.set_edge_route(edge, [(1.0, 1.0)])
+        rig.editing.record_route_drag_move()
+        rig.model.set_edge_route(edge, None)
+        rig.editing.end_route_drag()
+        assert not rig.history.can_undo
+
+    def test_optimize_layout_clears_every_route(self) -> None:
+        rig, array_id, cameras = self._wired(2)
+        for edge in rig.model.base.data_edges():
+            rig.model.set_edge_route(edge, [(5.0, 5.0)])
+        rig.editing.optimize_layout(
+            None,
+            sizes=lambda _i: (100.0, 50.0),
+            group_sizes=lambda _i: (100.0, 50.0),
+            origin_provider=lambda _g: (0.0, 0.0),
+        )
+        assert all(
+            rig.model.edge_route(e) is None for e in rig.model.base.data_edges()
+        )

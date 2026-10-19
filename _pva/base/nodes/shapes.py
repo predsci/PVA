@@ -1,13 +1,14 @@
 """Shape nodes: pyvista primitive-mesh constructors.
 
 SCHEMA (Datasets > Shapes): a menu of basic pyvista meshes -- Sphere,
-Cube, Plane, Rectangle, Line, Disc, Cylinder, Cone, Arrow -- plus a
+Cube, Plane, Rectangle, Line, Circle, Disc, Cylinder, Cone, Arrow -- plus a
 Thomson Sphere with an observer position, each carried through the
 graph as a faces-bearing ``dataset(surface)`` (`SurfaceDataset`,
 ``base/dataset.py``) and rendered with its real faces (Leaves' Plot
-``mesh`` form, ``base/nodes/leaves.py``) -- **except Line**: a
+``mesh`` form, ``base/nodes/leaves.py``) -- **except Line and Circle**: a
 pyvista polyline has ``lines`` connectivity, not ``faces``, so it is
-not a Surface; `LineNode` returns a plain ``dataset(stack)`` instead
+not a Surface; `LineNode` and `CircleNode` return a plain
+``dataset(stack)`` instead
 (a 1-D plain stack already defaults the Plot node's Stack Form to
 ``splines``, so it renders as a connected line with no manual form
 change).
@@ -19,7 +20,7 @@ change).
 ``primitive(array)``; first point of a multi-point payload) -- a Shape
 otherwise merges no upstream primitives, unlike the Grid/Stack
 constructors -- one output kind (``dataset(surface)`` for every shape
-but Line), all registered under the shared ``('Datasets', 'Shapes')``
+but Line and Circle), all registered under the shared ``('Datasets', 'Shapes')``
 menu path so they group under one submenu (the single-entry flattening
 gotcha). ``evaluate`` lazily imports
 ``pyvista`` -- this module stays importable headless, like every other
@@ -48,7 +49,11 @@ because a VECTOR row's ``component_labels`` are fixed at construction
 and the editor never re-reads them (``views/editors.py``) -- so the
 row can't be relabeled in place and two rows share the one slot
 instead, evaluated by :meth:`_ShapeNode._direction` via
-:func:`~_pva.base.geometry.spherical_basis_to_xyz`. Sizes are FLOAT
+:func:`~_pva.base.geometry.spherical_basis_to_xyz`.  Each such shape also
+declares one optional catalog port named after the Cartesian row
+(``direction`` / ``normal``) accepting a 3-element ``primitive(array)``;
+it shadows both twins (not ``direction_frame``) and its triple is read
+in the selected frame exactly as the visible row would be. Sizes are FLOAT
 seeded with ``unit="R_sun"`` but left free
 to change unit (no ``unit_choices`` constraint, matching Number's "any
 astropy unit" precedent) -- :meth:`_ShapeNode._float` converts through
@@ -79,9 +84,11 @@ from ..registries import register_node
 from ._vectors import (
     _direction_frame_param,
     _direction_param,
+    _direction_port,
     _direction_sph_param,
     _position_param,
     _position_port,
+    _triple_from_payload,
 )
 from .abc import ConstructorNode, Kind, Port
 
@@ -91,6 +98,7 @@ __all__ = [
     "PlaneNode",
     "RectangleNode",
     "LineNode",
+    "CircleNode",
     "DiscNode",
     "CylinderNode",
     "ConeNode",
@@ -159,7 +167,11 @@ class _ShapeNode(ConstructorNode):
     _DIRECTION_ANCHOR: ClassVar[str | None] = None
 
     def declare_ports(self) -> Iterable[Port]:
-        return tuple(_position_port(name) for name in self._POSITION_PORTS)
+        ports = [_position_port(name) for name in self._POSITION_PORTS]
+        ports.extend(
+            _direction_port(name, name.title()) for name in self._DIRECTION_PARAMS
+        )
+        return tuple(ports)
 
     def output_kind(self) -> Kind:
         return Kind("dataset", "surface")
@@ -220,11 +232,23 @@ class _ShapeNode(ConstructorNode):
         ``name`` parameter while ``direction_frame`` is ``'cartesian'``;
         otherwise ``name``'s local-basis ``<name>_sph`` twin, rotated to
         Cartesian at :attr:`_DIRECTION_ANCHOR`'s (θ, φ)
-        (:func:`~_pva.base.geometry.spherical_basis_to_xyz`)."""
+        (:func:`~_pva.base.geometry.spherical_basis_to_xyz`).  A wired
+        ``name`` port supplies the triple in place of the visible row;
+        the frame branch applies to it unchanged."""
+        wired = inputs.get(name)
+        if wired is not None:
+            try:
+                triple = _triple_from_payload(wired, name)
+            except EvaluationError as exc:
+                self._fail(str(exc), cause=exc)
+        else:
+            triple = None
         if self._direction_frame() == "spherical":
-            v = self._triple(f"{name}_sph")
+            v = triple if triple is not None else self._triple(f"{name}_sph")
             rtp = self._position_rtp(inputs, self._DIRECTION_ANCHOR)
             return spherical_basis_to_xyz(v, rtp[1], rtp[2])
+        if triple is not None:
+            return np.asarray(triple, dtype=np.float64)
         return np.asarray(self._triple(name), dtype=np.float64)
 
     def _float(self, name: str) -> float:
@@ -269,6 +293,20 @@ class _ShapeNode(ConstructorNode):
             u.Quantity(rtp[2], u.rad),
         )
 
+    def _stack_from_mesh(self, mesh: Any, *, closed: bool) -> StackDataset:
+        """The built mesh's points as a plain point stack; ``closed``
+        appends the first point again so a spline through the stack
+        returns to its start."""
+        r, t, p = self._points_rtp(mesh)
+        if closed:
+            r, t, p = (
+                u.Quantity(np.append(q.value, q.value[0]), q.unit) for q in (r, t, p)
+            )
+        try:
+            return StackDataset(r, t, p, {})
+        except ValidationError as exc:
+            self._fail(str(exc), cause=exc)
+
     def _run_build(self, inputs: dict[str, object]) -> Any:
         """Lazily import pyvista and build the mesh, wrapping any
         construction failure in a clear `EvaluationError`."""
@@ -310,7 +348,13 @@ class _ShapeNode(ConstructorNode):
     name="Sphere",
 )
 class SphereNode(_ShapeNode):
-    """``[center?] -> dataset(surface)`` -- a UV sphere (`pyvista.Sphere`)."""
+    """``[center?] -> dataset(surface)`` -- a UV sphere (`pyvista.Sphere`).
+
+    ``theta_resolution`` / ``phi_resolution`` follow the application's
+    physics convention (theta polar, phi azimuthal).  pyvista names
+    them the other way round (its ``theta`` is longitude, its ``phi``
+    latitude), so :meth:`_build_mesh` swaps them at the call.
+    """
 
     __slots__ = ()
     _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("center",)
@@ -326,11 +370,13 @@ class SphereNode(_ShapeNode):
         )
 
     def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        # Physics theta (polar) is pyvista's phi; physics phi
+        # (azimuthal) is pyvista's theta.
         return pv.Sphere(
             radius=self._float("radius"),
             center=self._position(inputs, "center"),
-            theta_resolution=self._int("theta_resolution"),
-            phi_resolution=self._int("phi_resolution"),
+            theta_resolution=self._int("phi_resolution"),
+            phi_resolution=self._int("theta_resolution"),
         )
 
 
@@ -492,12 +538,67 @@ class LineNode(_ShapeNode):
         EvaluationError
             On a malformed parameter or a pyvista construction failure.
         """
-        mesh = self._run_build(inputs)
-        r, t, p = self._points_rtp(mesh)
-        try:
-            return StackDataset(r, t, p, {})
-        except ValidationError as exc:
-            self._fail(str(exc), cause=exc)
+        return self._stack_from_mesh(self._run_build(inputs), closed=False)
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.circle-outline",
+    menu_path=_MENU_PATH,
+    name="Circle",
+)
+class CircleNode(_ShapeNode):
+    """``[center?] -> dataset(stack)`` -- a circle outline
+    (`pyvista.Polygon` without fill), closed by repeating its first
+    point; ``normal`` may be typed in the local spherical basis at
+    ``center`` instead of Cartesian (``direction_frame``, module
+    docstring).
+
+    Like Line, the result is a plain point stack that Plot renders as
+    splines by default; a filled circle is a Disc with ``inner`` 0.
+    """
+
+    __slots__ = ()
+    _POSITION_PORTS: ClassVar[tuple[str, ...]] = ("center",)
+    _DIRECTION_PARAMS: ClassVar[tuple[str, ...]] = ("normal",)
+    _DIRECTION_ANCHOR: ClassVar[str | None] = "center"
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("center", _ORIGIN),
+                Parameter("radius", ParamKind.FLOAT, 1.0, unit="R_sun"),
+                _direction_frame_param(),
+                _direction_param("normal", (0.0, 0.0, 1.0), port=False),
+                _direction_sph_param(
+                    "normal_sph", (1.0, 0.0, 0.0), label="Normal", port=False
+                ),
+                Parameter("resolution", ParamKind.INT, 100),
+            )
+        )
+
+    def output_kind(self) -> Kind:
+        return Kind("dataset", "stack")
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        return pv.Polygon(
+            center=self._position(inputs, "center"),
+            radius=self._float("radius"),
+            normal=self._direction(inputs, "normal"),
+            n_sides=self._int("resolution"),
+            fill=False,
+        )
+
+    def evaluate(self, inputs: dict[str, object]) -> StackDataset:
+        """Build the circle and return it as a closed point stack
+        (``resolution + 1`` points, first equal to last).
+
+        Raises
+        ------
+        EvaluationError
+            On a malformed parameter or a pyvista construction failure.
+        """
+        return self._stack_from_mesh(self._run_build(inputs), closed=True)
 
 
 @register_node(
@@ -692,6 +793,11 @@ class ThomsonSphereNode(_ShapeNode):
     The optional ``observer`` port shadows the ``observer`` parameter
     (``Port``'s generic ``shadows``): while connected, the payload's
     first point is used in place of the manual entry.
+
+    ``theta_resolution`` (polar, default 180) / ``phi_resolution``
+    (azimuthal, default 360) follow the application's physics
+    convention and are swapped at the pyvista-convention call, exactly
+    like :class:`SphereNode`.
     """
 
     __slots__ = ()
@@ -714,6 +820,6 @@ class ThomsonSphereNode(_ShapeNode):
             float(x),
             float(y),
             float(z),
-            theta_resolution=self._int("theta_resolution"),
-            phi_resolution=self._int("phi_resolution"),
+            theta_resolution=self._int("phi_resolution"),
+            phi_resolution=self._int("theta_resolution"),
         )

@@ -20,10 +20,13 @@ import pytest
 from _pva.base import datafiles
 from _pva.base.datafiles import (
     DataFilesError,
+    DownloadCanceled,
     build_catalog,
     catalog,
     data_directory,
     default_data_directory,
+    catalog_keys,
+    fetch_all_datafiles,
     fetch_datafile,
     reset_catalog,
 )
@@ -230,3 +233,236 @@ def test_fetch_datafile_unknown_key_raises_before_pooch(
 
     with pytest.raises(ValidationError):
         fetch_datafile("not/a/known/key.h5", directory=tmp_path, make_pooch=boom)
+
+
+# ---------------------------------------------------------------------------
+# catalog_keys / fetch_all_datafiles
+# ---------------------------------------------------------------------------
+
+_ALL_KEYS = (
+    "run1/cor/mhd/br002.h5",
+    "run1/cor/mhd/bp002.h5",
+    "run1/cor/pfss/br.h5",
+    "example_datafiles/chmap.h5",
+)
+
+
+def _install_keys(monkeypatch: pytest.MonkeyPatch, keys=_ALL_KEYS) -> None:
+    monkeypatch.setattr(datafiles, "registry_keys", lambda: tuple(keys))
+    reset_catalog()
+
+
+class _AllPup:
+    """A fake pooch fetching nothing; ``fail`` keys raise, ``hits`` keys
+    look cached via the registry hash check."""
+
+    def __init__(self, root: Path, fail=()) -> None:
+        self.root = root
+        self.fail = set(fail)
+
+    def fetch(self, key: str, downloader: object = None) -> str:
+        if key in self.fail:
+            raise OSError("boom")
+        return str(self.root / key)
+
+
+def test_catalog_keys_follow_dataset_then_file_order(monkeypatch):
+    _install_keys(monkeypatch)
+    assert catalog_keys() == (
+        "run1/cor/mhd/br002.h5",
+        "run1/cor/mhd/bp002.h5",
+        "run1/cor/pfss/br.h5",
+        "example_datafiles/chmap.h5",
+    )
+
+
+def test_fetch_all_fetches_every_key_and_reports_each(monkeypatch, tmp_path):
+    _install_keys(monkeypatch)
+    calls: list[tuple] = []
+    result = fetch_all_datafiles(
+        tmp_path,
+        make_pooch=lambda *a: _AllPup(tmp_path),
+        on_file=lambda i, n, key, res, err: calls.append((i, n, key, res is not None, err)),
+    )
+    assert result.downloaded == catalog_keys()
+    assert result.cached == () and result.failed == ()
+    assert result.canceled is False and result.total == 4
+    assert calls == [
+        (1, 4, "run1/cor/mhd/br002.h5", True, None),
+        (2, 4, "run1/cor/mhd/bp002.h5", True, None),
+        (3, 4, "run1/cor/pfss/br.h5", True, None),
+        (4, 4, "example_datafiles/chmap.h5", True, None),
+    ]
+
+
+def test_fetch_all_counts_cache_hits(monkeypatch, tmp_path):
+    from psi_data import _static_assets as sa
+
+    key = "example_datafiles/cached_one.h5"
+    data = b"cached sample"
+    monkeypatch.setitem(sa.FETCHER.registry, key, hashlib.sha256(data).hexdigest())
+    monkeypatch.setattr(datafiles, "registry_keys", lambda: (key, "example_datafiles/new.h5"))
+    reset_catalog()
+    (tmp_path / key).parent.mkdir(parents=True)
+    (tmp_path / key).write_bytes(data)
+    result = fetch_all_datafiles(tmp_path, make_pooch=lambda *a: _AllPup(tmp_path))
+    assert result.cached == (key,)
+    assert result.downloaded == ("example_datafiles/new.h5",)
+
+
+def test_fetch_all_records_failure_and_continues(monkeypatch, tmp_path):
+    _install_keys(monkeypatch)
+    bad = "run1/cor/mhd/bp002.h5"
+    seen: list[str | None] = []
+    result = fetch_all_datafiles(
+        tmp_path,
+        make_pooch=lambda *a: _AllPup(tmp_path, fail=[bad]),
+        on_file=lambda i, n, key, res, err: seen.append(err),
+    )
+    assert len(result.downloaded) == 3
+    assert [k for k, _m in result.failed] == [bad]
+    assert "download failed" in result.failed[0][1]
+    assert seen[1] is not None and seen[0] is None and seen[3] is None
+
+
+def test_fetch_all_cancel_before_second_file(monkeypatch, tmp_path):
+    _install_keys(monkeypatch)
+    count = {"n": 0}
+
+    def should_cancel() -> bool:
+        count["n"] += 1
+        return count["n"] > 1
+
+    result = fetch_all_datafiles(
+        tmp_path, should_cancel=should_cancel, make_pooch=lambda *a: _AllPup(tmp_path)
+    )
+    assert result.canceled is True
+    assert result.downloaded == ("run1/cor/mhd/br002.h5",)
+    assert result.total == 4
+
+
+def test_fetch_all_raises_when_catalog_unavailable(monkeypatch, tmp_path):
+    def broken():
+        raise DataFilesError("registry gone")
+
+    monkeypatch.setattr(datafiles, "registry_keys", broken)
+    reset_catalog()
+    with pytest.raises(DataFilesError, match="registry gone"):
+        fetch_all_datafiles(tmp_path)
+
+
+class _ChunkPup:
+    """A fake pup whose fetch drives the downloader's progress object
+    the way pooch's HTTPDownloader does."""
+
+    def __init__(self, root: Path, chunks: int = 5, on_chunk=None) -> None:
+        self.root = root
+        self.chunks = chunks
+        self.on_chunk = on_chunk
+
+    def fetch(self, key: str, downloader: object = None) -> str:
+        bar = downloader.progressbar
+        bar.total = self.chunks * 10
+        for i in range(self.chunks):
+            if self.on_chunk is not None:
+                self.on_chunk(i)
+            bar.update(10)
+        return str(self.root / key)
+
+
+def test_fetch_datafile_cancel_raises_once_flag_flips(monkeypatch, tmp_path):
+    key = "example_datafiles/slow.h5"
+    monkeypatch.setattr(datafiles, "registry_keys", lambda: (key,))
+    reset_catalog()
+    flag = {"stop": False}
+    pup = _ChunkPup(tmp_path, on_chunk=lambda i: flag.update(stop=(i == 2)))
+    with pytest.raises(DownloadCanceled):
+        fetch_datafile(
+            key,
+            directory=tmp_path,
+            make_pooch=lambda *a: pup,
+            should_cancel=lambda: flag["stop"],
+        )
+
+
+def test_fetch_datafile_cancel_never_flipping_completes(monkeypatch, tmp_path):
+    key = "example_datafiles/quick.h5"
+    monkeypatch.setattr(datafiles, "registry_keys", lambda: (key,))
+    reset_catalog()
+    result = fetch_datafile(
+        key,
+        directory=tmp_path,
+        make_pooch=lambda *a: _ChunkPup(tmp_path),
+        should_cancel=lambda: False,
+    )
+    assert result.downloaded is True
+
+
+def test_fetch_all_mid_file_cancel_leaves_key_in_neither_list(monkeypatch, tmp_path):
+    _install_keys(monkeypatch)
+    seen = {"files": 0}
+
+    class Pup(_ChunkPup):
+        def fetch(self, key, downloader=None):
+            seen["files"] += 1
+            if seen["files"] == 2:
+                self.on_chunk = lambda i: flag.update(stop=(i == 1))
+            return super().fetch(key, downloader)
+
+    flag = {"stop": False}
+    result = fetch_all_datafiles(
+        tmp_path,
+        should_cancel=lambda: flag["stop"],
+        make_pooch=lambda *a: Pup(tmp_path),
+    )
+    second = "run1/cor/mhd/bp002.h5"
+    assert result.canceled is True
+    assert result.downloaded == ("run1/cor/mhd/br002.h5",)
+    assert second not in result.downloaded + result.cached
+    assert second not in [k for k, _m in result.failed]
+
+
+# ---------------------------------------------------------------------------
+# run helpers
+# ---------------------------------------------------------------------------
+
+_RUN_PATTERN = "{var}{seq:03d}.h5"
+
+_RUN_KEYS = (
+    "runA/cor/mhd/rho002.h5",
+    "runA/cor/mhd/br002.h5",
+    "runA/hel/mhd/vr002.h5",
+    "runA/cor/pfss/br.h5",
+    "runA/cor/quantities_at_r0/q.h5",
+    "example_datafiles/chmap.h5",
+)
+
+
+def test_run_datasets_exclude_unsequenced_datasets():
+    cat = build_catalog(_RUN_KEYS)
+    assert cat.run_datasets(_RUN_PATTERN) == ("MAS corona", "MAS heliosphere")
+
+
+def test_run_directory_is_unique_or_raises():
+    cat = build_catalog(_RUN_KEYS)
+    assert cat.run_directory("MAS corona") == "runA/cor/mhd"
+    assert cat.run_directory("MAS heliosphere") == "runA/hel/mhd"
+    split = build_catalog(("runA/cor/mhd/br002.h5", "runB/cor/mhd/br002.h5"))
+    with pytest.raises(ValidationError, match="several directories"):
+        split.run_directory("MAS corona")
+    with pytest.raises(ValidationError, match="no such dataset"):
+        cat.run_directory("Nope")
+
+
+def test_run_variables_are_sorted_captures():
+    cat = build_catalog(_RUN_KEYS)
+    assert cat.run_variables("MAS corona", _RUN_PATTERN) == ("br", "rho")
+    assert cat.run_variables("MAS heliosphere", _RUN_PATTERN) == ("vr",)
+    assert cat.run_variables("Nope", _RUN_PATTERN) == ()
+
+
+def test_run_key_resolves_a_variable_or_raises():
+    cat = build_catalog(_RUN_KEYS)
+    assert cat.run_key("MAS corona", "rho", _RUN_PATTERN) == "runA/cor/mhd/rho002.h5"
+    with pytest.raises(ValidationError, match="no such variable"):
+        cat.run_key("MAS corona", "vr", _RUN_PATTERN)

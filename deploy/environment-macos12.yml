@@ -1,0 +1,57 @@
+# macos12 (legacy) twin of deploy/environment.yml: identical except for the
+# pyside6 pin (6.9.3 is the newest Qt whose wheels support macOS 12) and the
+# env name. test_env_recipes_differ_only_in_pyside6_pin enforces that, so
+# edit both files together.
+#
+# Lean runtime recipe for building the PVA.app bundle.
+#
+# This is deliberately a separate, smaller recipe from the repo-root
+# ``environment.yml`` (the dev env): it carries only what the frozen
+# app needs at runtime -- no sphinx/pytest/mypy/ruff/docs tooling --
+# plus pyinstaller itself. Runtime deps and pip pins are copied from
+# the root recipe; see deploy/README.md for how the two are kept in
+# sync.
+#
+# Build with: ./deploy.sh (creates/updates this env automatically), or
+# directly: conda env create -f deploy/environment-macos12.yml
+name: pyvisual-apps-deploy-macos12
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13.9
+  - numpy
+  - scipy
+  - astropy
+  - sunpy
+  - pandas
+  - h5py
+  - pyyaml
+  - psutil
+  - pyhdf             # conda-forge ships wheels for osx-arm64, osx-64 and
+                       # linux; removes the HDF4 source build pip would
+                       # otherwise attempt for psi-io[hdf4]/mapflpy[hdf4]
+  - imageio-ffmpeg    # find_ffmpeg's fallback resolver; conda-forge's build ships no binary
+  - ffmpeg=*=lgpl*    # the LGPL ffmpeg launcher + libav*/openh264/svt-av1/libvpx libraries pva.spec
+                      # collects into the bundle; never the gpl_* build (license)
+  - matplotlib-base   # required by pyvista.plotting.colors (imported unconditionally);
+                       # the full "matplotlib" metapackage is deliberately avoided here --
+                       # on conda-forge it drags in a conda-built pyside6 (currently 6.11.2)
+                       # as a default-backend dependency, which then fights the pip-pinned
+                       # pyside6 below (pip's "no RECORD file" uninstall error).
+                       # matplotlib-base alone is all pyvista.plotting.colors needs.
+  - pip
+  - pip:
+    - pyside6==6.9.3
+    - pyvistaqt==0.11.4
+    - qtawesome==1.4.2
+    - psi-io[hdf4,interp]==2.2.1
+    - mapflpy[hdf4]==1.2.1
+    - psi-data-utils==1.0.0
+    - pooch==1.9.0
+    - psi-pyvisual==1.0.3
+    - pyvista==0.48.4  # psi-pyvisual pulls pyvista; pinning it (and vtk) keeps every env and bundle
+    - vtk==9.6.2       # on the same pyvista/VTK
+    - hapiclient==0.2.6  # Spacecraft in-situ data (vendor/cohoweb.py)
+    - superqt==0.8.2  # QToggleSwitch, QCollapsible, QColormapComboBox, ...
+    - cmap==0.7.2  # superqt's colormap combo backend
+    - pyinstaller>=6.11

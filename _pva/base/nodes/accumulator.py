@@ -3,7 +3,7 @@
 SCHEMA (Datasets, Accumulator): a small stateful sink that collects up
 to ``size`` distinct payloads pushed onto its ``x`` port and outputs
 their concatenation.  Its canonical use is downstream of a Plotter's
-``pick_point`` / ``pick_mesh`` event port: each pick is a fresh
+``pick_point`` event port: each pick is a fresh
 ``dataset(stack)`` payload, and the Accumulator turns a stream of
 one-at-a-time picks into a growing launch-point set for a Tracer.
 
@@ -59,16 +59,27 @@ from .abc import Kind, Node, Port
 __all__ = ["AccumulatorNode"]
 
 
+def _arrays_equal(a: object, b: object) -> bool:
+    """``np.array_equal`` that treats NaN as equal to NaN, so a
+    NaN-padded line stack equals itself; non-numeric dtypes (where
+    ``isnan`` is undefined) fall back to the plain comparison."""
+    try:
+        return bool(np.array_equal(a, b, equal_nan=True))
+    except TypeError:
+        return bool(np.array_equal(a, b))
+
+
 def payload_equal(a: object, b: object) -> bool:
     """True iff ``a`` and ``b`` are value-equal accumulator entries.
 
-    Same type, same units, and ``np.array_equal`` on the underlying
-    arrays (points / values for a stack, faces too for a surface; the
-    bare array for an Array; the scalar for a Number; point count,
-    cell count, points, and every point array for a `MeshDataset`).
-    Used to decide
-    whether a freshly pulled payload is genuinely new (SCHEMA,
-    Accumulator: pushing dedupes against the *last* entry only).
+    Same type, same units, and NaN-equal array equality
+    (:func:`_arrays_equal`) on the underlying arrays (points / values
+    for a stack, faces too for a surface; the bare array for an Array;
+    the scalar for a Number; point count, cell count, points, and every
+    point array for a `MeshDataset`) -- NaN-equal so a NaN-padded line
+    stack equals itself. Used to decide whether a freshly pulled
+    payload is genuinely new (SCHEMA, Accumulator: pushing dedupes
+    against the *last* entry only).
     """
     if type(a) is not type(b):
         return False
@@ -77,12 +88,12 @@ def payload_equal(a: object, b: object) -> bool:
             return False
         if dict(a.units) != dict(b.units):
             return False
-        if not np.array_equal(np.asarray(a.mesh.points), np.asarray(b.mesh.points)):
+        if not _arrays_equal(np.asarray(a.mesh.points), np.asarray(b.mesh.points)):
             return False
         if set(a.mesh.point_data) != set(b.mesh.point_data):
             return False
         return all(
-            np.array_equal(
+            _arrays_equal(
                 np.asarray(a.mesh.point_data[name]),
                 np.asarray(b.mesh.point_data[name]),
             )
@@ -92,24 +103,24 @@ def payload_equal(a: object, b: object) -> bool:
         if a.r.unit != b.r.unit or a.t.unit != b.t.unit or a.p.unit != b.p.unit:
             return False
         if not (
-            np.array_equal(a.r.value, b.r.value)
-            and np.array_equal(a.t.value, b.t.value)
-            and np.array_equal(a.p.value, b.p.value)
+            _arrays_equal(a.r.value, b.r.value)
+            and _arrays_equal(a.t.value, b.t.value)
+            and _arrays_equal(a.p.value, b.p.value)
         ):
             return False
         if set(a.values) != set(b.values):
             return False
         for name, qa in a.values.items():
             qb = b.values[name]
-            if qa.unit != qb.unit or not np.array_equal(qa.value, qb.value):
+            if qa.unit != qb.unit or not _arrays_equal(qa.value, qb.value):
                 return False
         if (a.time is None) != (b.time is None):
             return False
-        if a.time is not None and not np.array_equal(a.time.value, b.time.value):
+        if a.time is not None and not _arrays_equal(a.time.value, b.time.value):
             return False
-        return not isinstance(a, SurfaceDataset) or np.array_equal(a.faces, b.faces)
+        return not isinstance(a, SurfaceDataset) or _arrays_equal(a.faces, b.faces)
     if isinstance(a, Array):
-        return a.quantity.unit == b.quantity.unit and np.array_equal(
+        return a.quantity.unit == b.quantity.unit and _arrays_equal(
             a.quantity.value, b.quantity.value
         )
     if isinstance(a, Number):

@@ -26,7 +26,7 @@ from .abc import BaseModel
 __all__ = ["SEVERITIES", "LogRecord", "TerminalModel"]
 
 #: Legal record severities.
-SEVERITIES: tuple[str, str] = ("info", "error")
+SEVERITIES: tuple[str, str, str] = ("error", "warning", "info")
 
 
 @dataclass(frozen=True)
@@ -36,7 +36,7 @@ class LogRecord:
     Parameters
     ----------
     severity : str
-        ``'info'`` or ``'error'``.
+        ``'error'``, ``'warning'``, or ``'info'``.
     node_id : int or None
         The originating node's id, or ``None`` for application-level
         messages.

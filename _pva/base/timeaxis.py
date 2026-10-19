@@ -11,18 +11,20 @@ sequence number to a point in time -- four formulas, selected by
 - ``'geometric'`` -- ``t0 + dt · (ratio**k - 1) / (ratio - 1)``
   (``ratio == 1`` degenerates to linear).
 - ``'explicit'`` -- ``t0 + sum(deltas[:k])``, one hand-entered
-  ``deltas`` entry per step past ``first_sequence``.
+  ``deltas`` entry per step past the first on-disk sequence.
 - ``'table'`` -- ``t0 + elapsed(seq) * MAS_TIME``, elapsed times read
   from a MAS dump-listing text file (:func:`parse_dump_listing`),
   keyed by *absolute* sequence number (not ``k``).
 
-In every formula, ``k = seq - first_sequence``; the result is always
+In every formula, ``k = seq - sequences[0]`` (the first on-disk
+sequence anchors the axis); the result is always
 converted to a plain MJD offset (``to_unit(..., u.day).value``) added
 to ``t0``'s own MJD.  :func:`from_spec` resolves one :class:`TimeSpec`
 against a fileset's actual on-disk ``sequences`` into a concrete
 :class:`TimeAxis` -- a strictly increasing ``(sequences, mjd)`` pair
-supporting nearest/linear neighbor lookup for Read's ``time``
-parameter and the Tracer's ``time`` (nearest only).
+supporting nearest/neighbor lookup, :meth:`TimeAxis.snap_sequence` for
+the ``time_index`` sequence number, and :func:`select_sequence`, the
+reader's one-sequence-per-evaluation rule.
 
 Pure and Qt-free; every failure raises
 `~_pva.base.errors.ValidationError` naming the offending sequence(s)
@@ -36,6 +38,7 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
 from astropy import units as u
@@ -44,11 +47,18 @@ from .errors import ValidationError
 from .primitives import TimeStamp, iso_from_mjd, mjd_from_iso
 from .quantity import MAS_TIME, to_unit
 
+if TYPE_CHECKING:
+    from .params import ParameterSet
+
 __all__ = [
     "TimeSpec",
     "TimeAxis",
+    "TimeStepNote",
     "parse_dump_listing",
     "from_spec",
+    "set_time_param_domains",
+    "step_note",
+    "select_sequence",
     "SampleSpec",
     "SnapResult",
     "snap_nearest",
@@ -143,8 +153,7 @@ class TimeSpec:
     ----------
     t0 : str
         The axis origin: a naive-UTC ISO string (``ParamKind.DATETIME``
-        normalized form) -- the timestamp of the file at
-        ``first_sequence``.
+        normalized form) -- the time of the first on-disk sequence.
     scale : {'linear', 'geometric', 'explicit', 'table'}
         Which formula maps a sequence number to elapsed time past
         ``t0`` (module docstring).
@@ -156,7 +165,7 @@ class TimeSpec:
         degenerates to linear).
     deltas : tuple of str
         explicit only: one :func:`astropy.units.Quantity`-parseable
-        string per step past ``first_sequence`` -- a bare (unit-less)
+        string per step past the first on-disk sequence -- a bare (unit-less)
         number adopts ``default_unit``.
     table_path : str
         table only: the MAS dump-listing file path (parsed by the
@@ -223,6 +232,25 @@ class TimeAxis:
         before, after = self.mjd[pos - 1], self.mjd[pos]
         return pos - 1 if (mjd - before) <= (after - mjd) else pos
 
+    def snap_sequence(self, seq: int) -> int:
+        """The on-disk sequence number nearest ``seq`` (ties -> the
+        lower one); ``seq`` itself when it is on disk.
+
+        Raises
+        ------
+        ValueError
+            If ``seq`` lies outside ``[sequences[0], sequences[-1]]``
+            (the message names the range).
+        """
+        first, last = self.sequences[0], self.sequences[-1]
+        if seq < first or seq > last:
+            raise ValueError(f"sequence {seq} outside {first}..{last}")
+        pos = bisect.bisect_left(self.sequences, seq)
+        if self.sequences[pos] == seq:
+            return seq
+        before, after = self.sequences[pos - 1], self.sequences[pos]
+        return before if (seq - before) <= (after - seq) else after
+
     def time_of(self, index: int) -> float:
         """The MJD at axis position ``index``."""
         return self.mjd[index]
@@ -260,6 +288,36 @@ class TimeAxis:
         return self.sequences[lo], self.sequences[hi], float(w)
 
 
+@dataclass(frozen=True)
+class TimeStepNote:
+    """Which on-disk file(s) a directory-set evaluation used.
+
+    Parameters
+    ----------
+    files : tuple of str
+        File basenames, one per quantity at the selected sequence.
+    sequence : int
+        The selected on-disk sequence number.
+    iso : str
+        The selected sequence's naive-UTC ISO time.
+    """
+
+    files: tuple[str, ...]
+    sequence: int
+    iso: str
+
+    def caption(self) -> str:
+        """The full one-line description, e.g.
+        ``br002045.h5, bt002045.h5 · seq 2045 · 2024-03-29T14:00``."""
+        return f"{', '.join(self.files)} · seq {self.sequence} · {self.iso}".rstrip(
+            " ·"
+        )
+
+    def short(self) -> str:
+        """The compact tag for a node-card caption: ``#2045``."""
+        return f"#{self.sequence}"
+
+
 def _parse_delta(text: str, default_unit: u.UnitBase) -> u.Quantity:
     """One ``deltas`` entry: a bare (unit-less) number adopts
     ``default_unit``; anything else parses through
@@ -281,7 +339,6 @@ def _parse_delta(text: str, default_unit: u.UnitBase) -> u.Quantity:
 def from_spec(
     spec: TimeSpec,
     sequences: Sequence[int],
-    first_sequence: int,
     *,
     table: Mapping[int, float] | None = None,
 ) -> TimeAxis:
@@ -295,12 +352,9 @@ def from_spec(
     sequences : sequence of int
         The on-disk sequence numbers found by
         :func:`~_pva.base.engines.fileset.scan_directory`, strictly
-        increasing.
-    first_sequence : int
-        The sequence number ``spec.t0`` anchors to (``k = seq -
-        first_sequence`` in the linear/geometric/explicit formulas);
-        ignored in table mode (a listing carries absolute timestamps,
-        not an offset from a chosen origin).
+        increasing; ``sequences[0]`` anchors ``spec.t0`` (``k = seq -
+        sequences[0]`` in the linear/geometric/explicit formulas; table
+        mode keys on the absolute sequence number instead).
     table : mapping of int to float, optional
         table scale only: ``{sequence: elapsed FNORMT}``, pre-parsed
         via :func:`parse_dump_listing`.
@@ -313,11 +367,12 @@ def from_spec(
         (table, naming up to 5 missing sequences).
     """
     t0_mjd = mjd_from_iso(spec.t0)
+    first = sequences[0] if sequences else 0
     scale = spec.scale
     if scale == "linear":
         dt = spec.dt if spec.dt is not None else u.Quantity(0.0, spec.default_unit)
         mjd = tuple(
-            t0_mjd + to_unit((seq - first_sequence) * dt, u.day).value
+            t0_mjd + to_unit((seq - first) * dt, u.day).value
             for seq in sequences
         )
     elif scale == "geometric":
@@ -325,24 +380,17 @@ def from_spec(
         ratio = spec.ratio
         values = []
         for seq in sequences:
-            k = seq - first_sequence
+            k = seq - first
             elapsed = dt * k if ratio == 1.0 else dt * (ratio**k - 1) / (ratio - 1)
             values.append(t0_mjd + to_unit(elapsed, u.day).value)
         mjd = tuple(values)
     elif scale == "explicit":
         parsed = [_parse_delta(text, spec.default_unit) for text in spec.deltas]
-        min_k = min((seq - first_sequence for seq in sequences), default=0)
-        if min_k < 0:
-            raise ValidationError(
-                f"explicit sequence_scale: sequence {min_k + first_sequence} is "
-                f"below first_sequence ({first_sequence}); every sequence must "
-                "be at or after it"
-            )
-        max_k = max((seq - first_sequence for seq in sequences), default=0)
+        max_k = max((seq - first for seq in sequences), default=0)
         if max_k > len(parsed):
             raise ValidationError(
                 f"explicit sequence_scale requires {max_k} deltas past "
-                f"first_sequence; got {len(parsed)}"
+                f"the first sequence; got {len(parsed)}"
             )
         cumulative = [u.Quantity(0.0, spec.default_unit)]
         running = u.Quantity(0.0, spec.default_unit)
@@ -350,7 +398,7 @@ def from_spec(
             running = running + delta
             cumulative.append(running)
         mjd = tuple(
-            t0_mjd + to_unit(cumulative[seq - first_sequence], u.day).value
+            t0_mjd + to_unit(cumulative[seq - first], u.day).value
             for seq in sequences
         )
     elif scale == "table":
@@ -369,6 +417,63 @@ def from_spec(
     else:
         raise ValidationError(f"unknown sequence_scale {scale!r}")
     return TimeAxis(tuple(sequences), mjd)
+
+
+def set_time_param_domains(params: ParameterSet, axis: TimeAxis) -> None:
+    """Derive a node's ``time_index`` and ``time`` rows from a shared
+    time axis: ``time_index`` is bounded to the first..last on-disk
+    sequence (derived: the first), ``time`` to the first/last ISO
+    timestamp (derived: the first).  ``params`` is the node's
+    parameter set."""
+    index_param = params["time_index"]
+    index_param.set_bounds(axis.sequences[0], axis.sequences[-1])
+    index_param.set_derived(axis.sequences[0])
+    first_iso = iso_from_mjd(axis.mjd[0])
+    last_iso = iso_from_mjd(axis.mjd[-1])
+    time_param = params["time"]
+    time_param.set_bounds(first_iso, last_iso)
+    time_param.set_derived(first_iso)
+
+
+def step_note(axis: TimeAxis, files: Sequence[str], sequence: int) -> TimeStepNote:
+    """The :class:`TimeStepNote` for ``sequence`` (an on-disk number on
+    ``axis``) read from ``files``."""
+    return TimeStepNote(
+        files=tuple(files),
+        sequence=sequence,
+        iso=iso_from_mjd(axis.mjd[axis.sequences.index(sequence)]),
+    )
+
+
+def select_sequence(
+    axis: TimeAxis, *, mode: str, index: int | None, iso: str | None
+) -> int:
+    """The one on-disk sequence a directory-set reader selects.
+
+    ``mode='index'``: a blank ``index`` selects the first on-disk
+    sequence; otherwise ``index`` snaps to the nearest on-disk sequence
+    (ties to the lower one).  ``mode='value'``: the on-disk sequence
+    nearest the ISO time ``iso``.
+
+    Raises
+    ------
+    ValueError
+        ``index`` outside the first..last on-disk sequence, or a blank
+        ``iso`` in value mode.
+    """
+    if mode == "value":
+        if not iso:
+            raise ValueError("time is blank and no derived default is available")
+        return axis.nearest(mjd_from_iso(iso)).index
+    if index is None:
+        return axis.sequences[0]
+    try:
+        return axis.snap_sequence(int(index))
+    except ValueError:
+        raise ValueError(
+            f"time_index {int(index)} outside "
+            f"{axis.sequences[0]}..{axis.sequences[-1]}"
+        ) from None
 
 
 # ---------------------------------------------------------------------------

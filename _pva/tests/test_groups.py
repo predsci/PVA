@@ -181,6 +181,57 @@ class TestBoundaryInputs:
         assert (dst.id, "n") in result.inputs
 
 
+class QuietIn(FunctionNode):
+    """A required port plus a quiet optional one."""
+
+    __slots__ = ()
+
+    def declare_ports(self):
+        number = (Kind("primitive", "number"),)
+        return (Port("x", number), Port("q", number, optional=True))
+
+    def output_kind(self) -> Kind:
+        return Kind("primitive", "number")
+
+    def evaluate(self, inputs):
+        return inputs.get("x", 0.0)
+
+
+class TestQuietBoundary:
+    def test_hidden_quiet_port_is_skipped(self):
+        graph = Graph()
+        node = QuietIn()
+        graph.add_node(node)
+        group = _group(graph, node.id)
+        assert boundary_ports(graph, group).inputs == ((node.id, "x"),)
+
+    def test_externally_connected_quiet_port_is_included(self):
+        graph = Graph()
+        src, dst = Src(), QuietIn()
+        graph.add_node(src)
+        graph.add_node(dst)
+        graph.connect(src.id, dst.id, "q")
+        group = _group(graph, dst.id)
+        assert boundary_ports(graph, group).inputs == ((dst.id, "x"), (dst.id, "q"))
+
+    def test_internally_connected_quiet_port_is_not_a_boundary_dot(self):
+        graph = Graph()
+        src, dst = Src(), QuietIn()
+        graph.add_node(src)
+        graph.add_node(dst)
+        graph.connect(src.id, dst.id, "q")
+        group = _group(graph, src.id, dst.id)
+        assert boundary_ports(graph, group).inputs == ((dst.id, "x"),)
+
+    def test_pinned_quiet_port_is_included(self):
+        graph = Graph()
+        node = QuietIn()
+        graph.add_node(node)
+        graph.expose_port(node.id, "q")
+        group = _group(graph, node.id)
+        assert boundary_ports(graph, group).inputs == ((node.id, "x"), (node.id, "q"))
+
+
 class TestBoundaryOutputs:
     def test_leaf_member_included(self):
         graph = Graph()

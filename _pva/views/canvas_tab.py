@@ -20,8 +20,16 @@ Deep Copy / Delete / Group / Ungroup / Save Group…, SCHEMA "Copying" +
 "Groups" + "Auto execution") is
 the vocabulary :mod:`~_pva.views.menus` shares with the canvas node
 context menu -- moved here from the (now action-free)
-:class:`~_pva.views.panes.ParameterPane` header.  The Run button and
-Auto switch sit alongside it in the top button row (below).
+:class:`~_pva.views.panes.ParameterPane` header; with a favorites store it
+ends in an Add to / Remove from Favorites entry while one node is
+selected (:meth:`CanvasTab.set_favorites`).  The Run button sits
+alongside it in the flat top toolbar; the Auto Evaluate switch is the
+last boxed row of the card stack.
+
+The Grid card (Show grid / Snap nodes / Snap links) is the sole runtime
+editor of the ``show_grid`` / ``snap_nodes`` / ``snap_links`` style
+tokens; each flip rewrites style.toml (:meth:`CanvasTab.refresh_style`
+re-syncs the switches after any other edit of those tokens).
 
 Selection rules (per-node port sides):
 
@@ -58,10 +66,10 @@ selection).
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -73,18 +81,24 @@ from PySide6.QtWidgets import (
 )
 from superqt import QToggleSwitch
 
+from ..base.favorites import Favorites
 from ..models.graph import GraphModel
 from ..models.node import NodeModel
 from .canvas.edge_item import EDGE_STYLE_CHOICES
-from .cards import ParamCard, card_row, card_stack
 from .canvas.scene import GraphScene, GraphView
+from .cards import ParamCard, card_row, card_stack
+from .favorites_ui import node_favorite_option
 from .menus import action_enablement, build_actions_menu
 from .spinboxes import CompactDoubleSpinBox, CompactSpinBox
 from .style import (
     APP,
+    METRICS,
     apply_pane_margins,
     compact_combo,
     pack_row,
+    qta_icon,
+    save_stylesheet,
+    set_style_value,
 )
 
 if TYPE_CHECKING:
@@ -120,10 +134,12 @@ def _muted_label(text: str, parent: QWidget) -> QLabel:
 
 
 class CanvasTab(QWidget):
-    """The Canvas tab: a top button row (the Actions dropdown, Reset
-    view, Fit all, Focus, Run, Auto), then node position/port-side
-    controls, zoom, and link style -- each a boxed card
-    (:mod:`~_pva.views.cards`, the Parameter pane's row style).
+    """The Canvas tab: a flat top toolbar (the Actions dropdown, Reset
+    view, Fit all, Focus, Run; Reload and Settings at the right end),
+    then node position/port-side controls, zoom, link style and the
+    Grid switches and the Auto Evaluate switch -- each a boxed card
+    (:mod:`~_pva.views.cards`, the Parameter pane's row style).  The
+    Grid card writes the grid style tokens and style.toml on each flip.
 
     Signals
     -------
@@ -156,8 +172,19 @@ class CanvasTab(QWidget):
         The usual Qt ownership parent.
     """
 
+    #: The grid switches and the style tokens they edit, in card order.
+    _GRID_KEYS = (
+        ("grid_switch", "show_grid"),
+        ("snap_nodes_switch", "snap_nodes"),
+        ("snap_links_switch", "snap_links"),
+    )
+
     graphActionRequested = Signal(str)
     autoExecuteToggled = Signal(bool)
+    #: The Reload button: re-read the current session file.
+    reloadRequested = Signal()
+    #: The cog button: open the Settings window.
+    settingsRequested = Signal()
 
     def __init__(
         self,
@@ -172,6 +199,9 @@ class CanvasTab(QWidget):
         self._view = view
         self._editing = editing
         self._selected_models: tuple[NodeModel, ...] = ()
+        #: The canvas's selected port ``(node id, role, name)`` the Port
+        #: card edits, or ``None`` (``GraphScene.portSelectionChanged``).
+        self._selected_port: tuple[int, str, str] | None = None
         self._current_model: NodeModel | None = None
         #: The parameter pane's rendering decision for the current
         #: selection (``set_selection_display``), and the live
@@ -188,15 +218,19 @@ class CanvasTab(QWidget):
         #: The scene the Links combo drives, or ``None`` under a plain
         #: ``QGraphicsScene`` (tests) -- the combo is disabled then.
         self._scene: GraphScene | None = None
+        #: The favorites store behind the Actions dropdown's favorites
+        #: entry, or ``None`` (no entry).
+        self._favorites: Favorites | None = None
 
         content = QWidget(self)
         stack = card_stack(content)
         #: The boxed rows by key (``position`` / ``ports`` / ``zoom`` /
-        #: ``links``), in stack order below the button row.
+        #: ``links`` / ``grid``), in stack order below the button row.
         self.cards: dict[str, ParamCard] = {}
 
-        #: The top button row (Actions, Reset view, Fit all, Focus) --
-        #: a bare packed row above the cards.
+        #: The flat top toolbar (Actions, Reset view, Fit all, Focus, Run;
+        #: Reload and Settings at the right end) -- a bare packed row
+        #: above the cards.
         self.buttons_row = buttons_row = QHBoxLayout()
         self.actions_button = QToolButton(content)
         self.actions_button.setText("Actions")
@@ -217,8 +251,9 @@ class CanvasTab(QWidget):
         self.run_button = QToolButton(content)
         self.run_button.setText("Run")
         self.run_button.setToolTip("Run Graph (evaluate everything stale now)")
-        #: The Auto execution switch (transient, on at every launch).
-        self.auto_switch = QToggleSwitch("Auto", content)
+        #: The Auto execution switch (transient, on at every launch),
+        #: boxed as the last card (``cards["auto"]``).
+        self.auto_switch = QToggleSwitch(content)
         self.auto_switch.setToolTip(
             "Auto Execution: evaluate automatically when the graph changes"
         )
@@ -227,8 +262,43 @@ class CanvasTab(QWidget):
         buttons_row.addWidget(self.fit_button)
         buttons_row.addWidget(self.fit_selection_button)
         buttons_row.addWidget(self.run_button)
-        buttons_row.addWidget(self.auto_switch)
+        for button, icon_key in (
+            (self.reset_button, "mdi.backup-restore"),
+            (self.fit_button, "mdi.fit-to-page-outline"),
+            (self.fit_selection_button, "mdi.image-filter-center-focus"),
+            (self.run_button, "mdi.play"),
+        ):
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            button.setIcon(qta_icon(icon_key))
         pack_row(buttons_row)
+        # After the packed row's trailing stretch: right-aligned.
+        self.reload_button = QToolButton(content)
+        self.reload_button.setText("Reload")
+        self.reload_button.setToolTip("Reload Session from file")
+        self.reload_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.reload_button.setIcon(qta_icon("mdi.refresh"))
+        self.reload_button.setEnabled(False)
+        self.settings_button = QToolButton(content)
+        self.settings_button.setText("Settings")
+        self.settings_button.setToolTip("Settings…")
+        self.settings_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.settings_button.setIcon(qta_icon("mdi.cog"))
+        buttons_row.addWidget(self.reload_button)
+        buttons_row.addWidget(self.settings_button)
+        icon_px = int(METRICS["icon_size"])
+        for button in (
+            self.actions_button,
+            self.reset_button,
+            self.fit_button,
+            self.fit_selection_button,
+            self.run_button,
+            self.reload_button,
+            self.settings_button,
+        ):
+            button.setAutoRaise(True)
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            if button is not self.actions_button:
+                button.setIconSize(QSize(icon_px, icon_px))
         stack.addLayout(buttons_row)
 
         position_row = QHBoxLayout()
@@ -261,6 +331,25 @@ class CanvasTab(QWidget):
         self.cards["ports"] = card_row("Ports", ports_row, content)
         stack.addWidget(self.cards["ports"])
 
+        port_body = QWidget(content)
+        port_col = QVBoxLayout(port_body)
+        port_col.setContentsMargins(0, 0, 0, 0)
+        self.port_label = _muted_label("", content)
+        self.port_label.setWordWrap(True)
+        port_side_row = QHBoxLayout()
+        self.port_combo = QComboBox(content)
+        for side, text in _SIDE_ITEMS:
+            self.port_combo.addItem(text, side)
+        compact_combo(self.port_combo)
+        port_side_row.addWidget(_muted_label("Side", content))
+        port_side_row.addWidget(self.port_combo)
+        pack_row(port_side_row)
+        port_col.addWidget(self.port_label)
+        port_col.addLayout(port_side_row)
+        self.cards["port"] = card_row("Port", port_body, content)
+        self.cards["port"].setVisible(False)
+        stack.addWidget(self.cards["port"])
+
         self.zoom_spin = CompactSpinBox(content)
         self.zoom_spin.setSuffix(" %")
         self.zoom_spin.setRange(int(APP["zoom_min_pct"]), int(APP["zoom_max_pct"]))
@@ -274,6 +363,30 @@ class CanvasTab(QWidget):
         compact_combo(self.links_combo)
         self.cards["links"] = card_row("Links", self.links_combo, content)
         stack.addWidget(self.cards["links"])
+
+        grid_row = QHBoxLayout()
+        self.grid_switch = QToggleSwitch("Show grid", content)
+        self.grid_switch.setToolTip("Show the dot grid behind the canvas")
+        self.snap_nodes_switch = QToggleSwitch("Snap nodes", content)
+        self.snap_nodes_switch.setToolTip(
+            "Snap dragged nodes and groups, placed nodes and nudges to the grid"
+        )
+        self.snap_links_switch = QToggleSwitch("Snap links", content)
+        self.snap_links_switch.setToolTip(
+            "Snap angled-link segment shifts and break points to the grid"
+        )
+        for switch in (
+            self.grid_switch,
+            self.snap_nodes_switch,
+            self.snap_links_switch,
+        ):
+            grid_row.addWidget(switch)
+        pack_row(grid_row)
+        self.cards["grid"] = card_row("Grid", grid_row, content)
+        stack.addWidget(self.cards["grid"])
+
+        self.cards["auto"] = card_row("Auto Evaluate", self.auto_switch, content)
+        stack.addWidget(self.cards["auto"])
         stack.addStretch(1)
 
         scroll = QScrollArea(self)
@@ -290,6 +403,7 @@ class CanvasTab(QWidget):
         self.y_spin.valueChanged.connect(self._on_y_changed)
         self.input_combo.currentIndexChanged.connect(self._on_input_side_changed)
         self.output_combo.currentIndexChanged.connect(self._on_output_side_changed)
+        self.port_combo.currentIndexChanged.connect(self._on_port_side_changed)
         view.zoomChanged.connect(self._on_zoom_changed)
         self.zoom_spin.valueChanged.connect(self._on_zoom_spin_changed)
         self.reset_button.clicked.connect(view.reset_view)
@@ -297,6 +411,14 @@ class CanvasTab(QWidget):
         self.fit_selection_button.clicked.connect(view.fit_selection)
         self.run_button.clicked.connect(lambda: self.graphActionRequested.emit("run"))
         self.auto_switch.toggled.connect(self.autoExecuteToggled)
+        self.reload_button.clicked.connect(lambda: self.reloadRequested.emit())
+        self.settings_button.clicked.connect(lambda: self.settingsRequested.emit())
+
+        self.refresh_style()
+        for attr, key in self._GRID_KEYS:
+            getattr(self, attr).toggled.connect(
+                lambda checked, key=key: self._on_grid_toggled(key, checked)
+            )
 
         self._bind_scene()
 
@@ -335,6 +457,10 @@ class CanvasTab(QWidget):
         self._bind_scene()
         self._refresh()
 
+    def set_reload_enabled(self, flag: bool) -> None:
+        """Enable :attr:`reload_button` (the session has a file)."""
+        self.reload_button.setEnabled(bool(flag))
+
     # -- Auto execution --------------------------------------------------
 
     def set_auto_execute(self, flag: bool) -> None:
@@ -355,14 +481,46 @@ class CanvasTab(QWidget):
         self._actions_enablement = enablement
         self._rebuild_actions_menu()
 
+    def set_favorites(self, favorites: Favorites) -> None:
+        """Give the Actions dropdown a favorites entry for a single
+        selected node, rebuilt whenever the store changes."""
+        self._favorites = favorites
+        favorites.subscribe(self._rebuild_actions_menu)
+        self._rebuild_actions_menu()
+
+    def _favorite_option(self) -> tuple[str, Callable[[], None]] | None:
+        """The favorites entry for the current selection -- a single
+        node still in the graph -- or None (groups and multi-selections
+        use the canvas right-click menu instead)."""
+        display = self._display
+        if (
+            self._favorites is None
+            or display is None
+            or display.kind != "single"
+            or display.node_id is None
+            or display.node_id not in self._graph_model.base
+        ):
+            return None
+        type_name = type(self._graph_model.node_model(display.node_id).base).type_name
+        return node_favorite_option(self._favorites, type_name)
+
     def _rebuild_actions_menu(self) -> None:
         """Rebuild the Actions dropdown's menu from the current
         enablement -- :func:`~_pva.views.menus.build_actions_menu` is a
         thin, stateless Qt walk, so a fresh menu is simplest for a
         rare, selection-driven change."""
         old = self.actions_button.menu()
+        option = self._favorite_option()
+        favorite_kwargs = (
+            {"favorite_label": option[0], "on_favorite": option[1]}
+            if option is not None
+            else {}
+        )
         menu = build_actions_menu(
-            self._actions_enablement, self._on_action_triggered, self
+            self._actions_enablement,
+            self._on_action_triggered,
+            self,
+            **favorite_kwargs,
         )
         self.actions_button.setMenu(menu)
         if old is not None:
@@ -513,8 +671,44 @@ class CanvasTab(QWidget):
             else:
                 self._set_combo_side(self.input_combo, None)
                 self._set_combo_side(self.output_combo, None)
+            self._refresh_port_card()
         finally:
             self._updating = False
+
+    def set_selected_port(self, selection: tuple[int, str, str] | None) -> None:
+        """Show the Port card for ``selection`` (``(node id, role,
+        name)``) while it names a port of the single selected node;
+        ``None`` hides it."""
+        self._selected_port = selection
+        self._updating = True
+        try:
+            self._refresh_port_card()
+        finally:
+            self._updating = False
+
+    def _refresh_port_card(self) -> None:
+        """Show or hide the Port card and seed its label and combo from
+        the selected port's effective side."""
+        selection = self._selected_port
+        model = self._current_model
+        if (
+            selection is None
+            or self._group_model is not None
+            or model is None
+            or model.node_id != selection[0]
+            or not model.supports_port_sides
+        ):
+            self.cards["port"].setVisible(False)
+            return
+        _node_id, role, name = selection
+        if role == "input":
+            self.port_label.setText(f"{model.title} \u00b7 input {name}")
+            side = model.effective_input_side(name)
+        else:
+            self.port_label.setText(f"{model.title} \u00b7 output")
+            side = model.output_side
+        self._set_combo_side(self.port_combo, side)
+        self.cards["port"].setVisible(True)
 
     @staticmethod
     def _set_combo_side(combo: QComboBox, side: str | None) -> None:
@@ -582,9 +776,7 @@ class CanvasTab(QWidget):
                     group_id, side, self._group_model.output_side
                 )
             return
-        for model in self._selected_models:
-            if model.supports_port_sides:
-                model.set_port_sides(side, model.output_side)
+        self._set_node_sides(side, None)
 
     def _on_output_side_changed(self, index: int) -> None:
         if self._updating or index < 0:
@@ -597,9 +789,52 @@ class CanvasTab(QWidget):
                     group_id, self._group_model.input_side, side
                 )
             return
-        for model in self._selected_models:
-            if model.supports_port_sides:
-                model.set_port_sides(model.input_side, side)
+        self._set_node_sides(None, side)
+
+    def _set_node_sides(
+        self,
+        input_side: str | None,
+        output_side: str | None,
+        *,
+        keep_overrides: bool = False,
+    ) -> None:
+        """Apply the Ports combos' choice (``None`` keeps a role's
+        current side) to every selected node that supports it, through
+        the editing controller when there is one."""
+        models = [m for m in self._selected_models if m.supports_port_sides]
+        if not models:
+            return
+        if self._editing is not None:
+            self._editing.set_node_port_sides(
+                [m.node_id for m in models],
+                input_side,
+                output_side,
+                keep_overrides=keep_overrides,
+            )
+            return
+        for model in models:
+            overrides = model.port_sides if keep_overrides else {}
+            model.set_port_sides(
+                model.input_side if input_side is None else input_side,
+                model.output_side if output_side is None else output_side,
+            )
+            for name, port_side in overrides.items():
+                model.set_port_side(name, port_side)
+
+    def _on_port_side_changed(self, index: int) -> None:
+        """The Port card's Side combo: move the selected port."""
+        selection = self._selected_port
+        model = self._current_model
+        if self._updating or index < 0 or selection is None or model is None:
+            return
+        node_id, role, name = selection
+        side = self.port_combo.itemData(index)
+        if self._editing is not None:
+            self._editing.place_port(node_id, role, name, side)
+        elif role == "input":
+            model.set_port_side(name, side)
+        else:
+            self._set_node_sides(None, side, keep_overrides=True)
 
     # -- zoom --------------------------------------------------------------
 
@@ -654,6 +889,8 @@ class CanvasTab(QWidget):
             with contextlib.suppress(RuntimeError, TypeError):
                 self._scene.groupFrameMoved.disconnect(self._on_group_frame_moved)
             with contextlib.suppress(RuntimeError, TypeError):
+                self._scene.portSelectionChanged.disconnect(self.set_selected_port)
+            with contextlib.suppress(RuntimeError, TypeError):
                 self.links_combo.currentIndexChanged.disconnect(self._on_links_changed)
             self._scene = None
 
@@ -670,6 +907,8 @@ class CanvasTab(QWidget):
         self.links_combo.currentIndexChanged.connect(self._on_links_changed)
         scene.edgeStyleChanged.connect(self._on_edge_style_changed)
         scene.groupFrameMoved.connect(self._on_group_frame_moved)
+        scene.portSelectionChanged.connect(self.set_selected_port)
+        self.set_selected_port(scene.selected_port)
         self.links_combo.setEnabled(True)
 
     def _on_group_frame_moved(self, group_id: int) -> None:
@@ -677,6 +916,30 @@ class CanvasTab(QWidget):
         refresh iff it is the group currently driving group mode."""
         if self._group_id() == group_id:
             self._refresh()
+
+    def refresh_style(self) -> None:
+        """Re-sync the Grid switches and the snap switches' enablement
+        from the live style tokens, without writing anything."""
+        self._updating = True
+        try:
+            for attr, key in self._GRID_KEYS:
+                getattr(self, attr).setChecked(bool(APP[key]))
+        finally:
+            self._updating = False
+        self._sync_snap_enabled()
+
+    def _sync_snap_enabled(self) -> None:
+        shown = bool(APP["show_grid"])
+        self.snap_nodes_switch.setEnabled(shown)
+        self.snap_links_switch.setEnabled(shown)
+
+    def _on_grid_toggled(self, key: str, checked: bool) -> None:
+        if self._updating:
+            return
+        set_style_value("app", key, bool(checked))
+        save_stylesheet()
+        self._sync_snap_enabled()
+        self._view.viewport().update()
 
     def _set_links_index(self, style: str) -> None:
         self._updating = True

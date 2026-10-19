@@ -159,6 +159,7 @@ class UnaryFunctionNode(FunctionNode):
                 "x",
                 (Kind("primitive", "array"), Kind("dataset")),
                 doc="The array or dataset the function is applied to",
+                resolves_component=True,
             ),
         )
 

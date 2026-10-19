@@ -1,9 +1,9 @@
-version: 0.1.0
+version: 1.0.0
 name: Current Sheet
 nodes:
 - type: MAS File
   title: MAS Reader (br)
-  position: [212.0, 0.0]
+  position: [0, 0]
   params:
     source: psi-data-utils
     dataset: MAS corona
@@ -11,22 +11,22 @@ nodes:
     variable: br
 - type: Read
   title: Read All
-  position: [424.0, 0.0]
+  position: [300, 0]
   params:
     scales: true
 - type: To Mesh
   title: To Mesh
-  position: [636.0, 0.0]
+  position: [600, 0]
 - type: Contour
   title: Br = 0
-  position: [848.0, 0.0]
+  position: [900, 0]
   params:
     isosurfaces: 1
     range: [0.0, 0.0]
     method: contour
 - type: Plot
   title: Plot
-  position: [1060.0, 0.0]
+  position: [1200, 0]
   params:
     show: true
     color_by: solid

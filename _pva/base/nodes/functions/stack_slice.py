@@ -29,7 +29,7 @@ This is the exact replacement for the former ``Slice point: [0, 0]``
 idiom a spacecraft ephemeris template used to pick "the point nearest
 now" -- one point, hand-picked at session-build time; Stack Slice
 (value, instant) picks it live, driven by one shared DateTime
-controller (SCHEMA, "Ephemeris Camera").
+controller (SCHEMA, "Ephemeris Camera" -- the library example).
 """
 
 from __future__ import annotations

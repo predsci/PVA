@@ -13,7 +13,15 @@ from _pva.base import GridDataset, StackDataset, SurfaceDataset, FieldLines
 from _pva.base import ValidationError
 from _pva.base.dataset import VECTOR_COMPONENTS
 from _pva.base import stacktime
-from _pva.base.mesh import MeshDataset, from_mesh, to_cartesian, to_mesh, to_spherical
+from _pva.base.mesh import (
+    MeshDataset,
+    expand_array_name,
+    from_mesh,
+    to_cartesian,
+    to_mesh,
+    to_spherical,
+    vector_groups,
+)
 from _pva.base.nodes.abc import Kind, kind_of
 from _pva.base.nodes.accumulator import payload_equal
 from _pva.base.nodes.snapshot import load_payload, save_payload
@@ -484,3 +492,23 @@ class TestSeams:
         for item in out:
             assert isinstance(item, MeshDataset)
             assert item.n_points == ds.n_points
+
+
+class TestVectorGroups:
+    def test_round_trip_with_expand_array_name(self):
+        names = (
+            *expand_array_name("spine", 3),
+            "type",
+            *expand_array_name("fan_normal", 3),
+        )
+        assert vector_groups(names) == ("spine", "fan_normal")
+
+    def test_partial_triples_excluded(self):
+        assert vector_groups(("b_r", "b_t", "c_r", "c_p", "d_t", "d_p")) == ()
+
+    def test_first_appearance_order_and_scalars_ignored(self):
+        names = ("q_p", "scalar", "z_r", "q_r", "z_t", "q_t", "z_p")
+        assert vector_groups(names) == ("q", "z")
+
+    def test_other_component_counts_are_not_groups(self):
+        assert vector_groups(expand_array_name("w", 4)) == ()

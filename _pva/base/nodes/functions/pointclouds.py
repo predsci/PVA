@@ -17,12 +17,13 @@ trace node's ``lps`` port, Interpolate, Extract, Plot.
   deterministic sibling of mapflpy's default launch lattice, scaled and
   recentered).
 - **Cartesian Grid** — an ``nx × ny × nz`` meshgrid of Cartesian
-  offsets spanning ``extent`` (full edge length) centered on each
-  input point; generated in xyz space, returned in rtp.  A
-  ``spherical`` BOOL (default off) masks the cube down to its
-  inscribed ball: offsets farther than ``extent / 2`` from the center
-  are dropped.
-- **Spherical Grid** — an ``nr × nt × np`` meshgrid of spherical
+  offsets spanning ``dx`` / ``dy`` / ``dz`` (full widths per axis)
+  centered on each input point; generated in xyz space, returned in
+  rtp.  A ``spherical`` BOOL (default off) masks the lattice down to
+  its inscribed ellipsoid: offsets outside the ellipsoid with
+  semi-axes ``dx / 2``, ``dy / 2``, ``dz / 2`` are dropped (an axis
+  with a single point or zero width contributes nothing).
+- **Spherical Wedge** — an ``nr × nt × np`` meshgrid of spherical
   offsets spanning ``dr`` / ``dt`` / ``dp`` (full widths) centered on
   each input point's own (r, t, p).
 
@@ -37,9 +38,9 @@ input r converts to R_sun and t / p to radians where units are
 carried (dimensionless arrays are taken as native); non-finite input
 points (NaN trace padding) are dropped before generation.  The
 generated points are normalized through an xyz round-trip -- an offset
-past a pole reflects to the antipodal longitude, and (Spherical Grid)
+past a pole reflects to the antipodal longitude, and (Spherical Wedge)
 an offset past the origin reflects through it -- so the output is
-always a valid spherical point set; Spherical Grid rejects a ``dr``
+always a valid spherical point set; Spherical Wedge rejects a ``dr``
 wide enough to drive a point's radius negative (``dr > 2 * min(r)``)
 rather than let it fold back on itself silently.
 """
@@ -66,7 +67,7 @@ from ._scaffold import get_input, guard, require
 __all__ = [
     "CartesianGridNode",
     "FibonacciSphereNode",
-    "SphericalGridNode",
+    "SphericalWedgeNode",
     "seed_points",
 ]
 
@@ -265,9 +266,9 @@ class FibonacciSphereNode(_PointGeneratorBase):
 )
 class CartesianGridNode(_PointGeneratorBase):
     """``[x: dataset] -> dataset(stack)`` — an nx × ny × nz Cartesian
-    meshgrid spanning ``extent`` centered on each input point; a
-    ``spherical`` mask drops the corners so the cube reads as its
-    inscribed ball."""
+    meshgrid spanning ``dx`` / ``dy`` / ``dz`` (full widths per axis)
+    centered on each input point; a ``spherical`` mask keeps the
+    inscribed ellipsoid."""
 
     __slots__ = ()
 
@@ -283,33 +284,43 @@ class CartesianGridNode(_PointGeneratorBase):
             )
             for name in ("nx", "ny", "nz")
         )
-        return counts + (
+        widths = tuple(
             Parameter(
-                "extent",
+                name,
                 ParamKind.FLOAT,
                 0.1,
                 minimum=0.0,
                 unit="R_sun",
-                label="Edge Length",
-            ),
+                label=f"{axis} Width",
+            )
+            for name, axis in (("dx", "x"), ("dy", "y"), ("dz", "z"))
+        )
+        return counts + widths + (
             Parameter("spherical", ParamKind.BOOL, False, label="Spherical Mask"),
         )
 
     def _generate(self, seeds: np.ndarray, forwarded: dict[str, Any]) -> np.ndarray:
         counts = tuple(int(forwarded[name]) for name in ("nx", "ny", "nz"))
-        extent = forwarded["extent"]
-        if isinstance(extent, u.Quantity):
-            extent = float(extent.to(u.R_sun).value)
+        widths = []
+        for name in ("dx", "dy", "dz"):
+            value = forwarded[name]
+            if isinstance(value, u.Quantity):
+                value = float(value.to(u.R_sun).value)
+            widths.append(float(value))
         axes = [
-            np.linspace(-extent / 2.0, extent / 2.0, n) if n > 1 else np.zeros(1)
-            for n in counts
+            np.linspace(-w / 2.0, w / 2.0, n) if n > 1 else np.zeros(1)
+            for n, w in zip(counts, widths)
         ]
         ox, oy, oz = np.meshgrid(*axes, indexing="ij")
         offsets = np.stack(
             (ox.reshape(-1), oy.reshape(-1), oz.reshape(-1)), axis=0
         )  # (3, m)
         if bool(forwarded["spherical"]):
-            keep = np.linalg.norm(offsets, axis=0) <= extent / 2.0 * (1.0 + 1e-9)
+            quad = np.zeros(offsets.shape[1])
+            for i, (n, w) in enumerate(zip(counts, widths)):
+                if n > 1 and w > 0.0:
+                    quad += (offsets[i] / (w / 2.0)) ** 2
+            keep = quad <= 1.0 + 1e-9
             require(
                 self,
                 bool(np.any(keep)),
@@ -326,9 +337,9 @@ class CartesianGridNode(_PointGeneratorBase):
     family="datasets",
     icon="mdi6.globe-model",
     menu_path=_MENU_PATH,
-    name="Spherical Grid",
+    name="Spherical Wedge",
 )
-class SphericalGridNode(_PointGeneratorBase):
+class SphericalWedgeNode(_PointGeneratorBase):
     """``[x: dataset] -> dataset(stack)`` — an nr × nt × np spherical
     meshgrid spanning ``dr`` / ``dt`` / ``dp`` centered on each input
     point's own (r, t, p)."""
@@ -399,7 +410,7 @@ class SphericalGridNode(_PointGeneratorBase):
         require(
             self,
             widths[0] <= 2.0 * min_r,
-            f"Spherical Grid: dr={widths[0]:g} R_sun exceeds 2x the "
+            f"Spherical Wedge: dr={widths[0]:g} R_sun exceeds 2x the "
             f"smallest input r ({min_r:g} R_sun); it would drive a "
             "generated point's radius negative -- lower dr or increase r",
         )

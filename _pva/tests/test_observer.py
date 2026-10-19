@@ -16,6 +16,8 @@ import pytest
 from _pva.base.observer import (
     FOCUS_MODE_LABELS,
     FOCUS_MODES,
+    VIEW_MODE_ORDER,
+    WHEEL_MODES,
     check_pose,
     fov_to_los,
     los_aspect,
@@ -23,7 +25,10 @@ from _pva.base.observer import (
     los_view_angle,
     read_los_view,
     read_orientation,
+    rmin_to_view_angle,
+    scale_los_to_view_angle,
     set_orientation,
+    view_angle_to_rmin,
 )
 
 
@@ -34,6 +39,17 @@ class TestFocusModes:
         for mode in FOCUS_MODES:
             assert isinstance(FOCUS_MODE_LABELS[mode], str)
             assert FOCUS_MODE_LABELS[mode] != ""
+
+    def test_labels_are_the_view_dropdown_text(self):
+        assert FOCUS_MODE_LABELS == {
+            "fov": "Field of View",
+            "los": "Line of Sight",
+            "explicit": "Explicit Focus",
+        }
+
+    def test_view_mode_order_is_a_permutation_of_focus_modes(self):
+        assert VIEW_MODE_ORDER == ("fov", "los", "explicit")
+        assert sorted(VIEW_MODE_ORDER) == sorted(FOCUS_MODES)
 
 
 class TestFovToLos:
@@ -250,3 +266,45 @@ class TestOrientationGuards:
             warnings.simplefilter("error", RuntimeWarning)
             result = read_los_view(stub)
         assert all(math.isnan(c) for c in result)
+
+
+class TestViewAngleRmin:
+    def test_view_angle_to_rmin_matches_los_to_rmin_on_a_square_los(self):
+        assert view_angle_to_rmin(4.0, 10.0) == pytest.approx(
+            los_to_rmin((-2.0, 2.0, -2.0, 2.0), 10.0)
+        )
+
+    def test_rmin_to_view_angle_is_two_asin(self):
+        assert rmin_to_view_angle(2.0, 10.0) == pytest.approx(2 * math.degrees(math.asin(0.2)))
+
+    def test_round_trip(self):
+        assert rmin_to_view_angle(view_angle_to_rmin(37.5, 10.0), 10.0) == pytest.approx(37.5)
+
+    def test_rmin_at_or_beyond_d_obs_raises(self):
+        with pytest.raises(ValueError, match="observer distance"):
+            rmin_to_view_angle(10.0, 10.0)
+
+
+class TestScaleLosToViewAngle:
+    def test_rescales_symmetrically_keeping_aspect(self):
+        assert scale_los_to_view_angle((-2.0, 2.0, -1.0, 1.0), 4.0) == pytest.approx(
+            (-4.0, 4.0, -2.0, 2.0)
+        )
+
+    def test_off_center_view_keeps_its_center(self):
+        assert scale_los_to_view_angle((1.0, 3.0, 4.0, 6.0), 1.0) == pytest.approx(
+            (1.5, 2.5, 4.5, 5.5)
+        )
+
+    def test_degenerate_height_uses_aspect_one(self):
+        assert scale_los_to_view_angle((0.0, 0.0, 1.0, 1.0), 2.0) == pytest.approx(
+            (-1.0, 1.0, 0.0, 2.0)
+        )
+
+    def test_inverted_extents_keep_their_sign(self):
+        assert scale_los_to_view_angle((2.0, -2.0, 1.0, -1.0), 4.0) == pytest.approx(
+            (4.0, -4.0, 2.0, -2.0)
+        )
+
+    def test_wheel_modes(self):
+        assert WHEEL_MODES == ("dolly", "view_angle")

@@ -24,8 +24,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -39,12 +38,21 @@ from pyvisual.core.mixins import (
 )
 from pyvisual.core.parsers import (
     apply_mesh_transform,
+    parse_data,
+    parse_stack_mesh,
     spherical_to_cartesian,
     validate_mesh_type,
 )
 from pyvisual.utils.geometry import cartesian_to_spherical, clip_angle, thompson_sphere
 
 from .dataset import GridDataset, StackDataset, VolumeDataset
+from .camera_pose import (  # noqa: F401
+    CameraPose,
+    apply_pose,
+    pose_from_entry,
+    pose_to_entry,
+    read_pose,
+)
 from .mesh import MeshDataset
 from .nodes.plotter import PlotterNode
 from .observer import fov_to_los, los_aspect, set_orientation
@@ -531,8 +539,29 @@ class PvaPlotMixin:
         mesh = validate_mesh_type(mesh)
         if isinstance(mesh, (pv.MultiBlock, pv.PartitionedDataSet)):
             return super().add_mesh(mesh, *args, **kwargs)
-        mesh = apply_mesh_transform(mesh, frame, self.PLOTTER_FRAME)
+        mesh = self._restamp_frame(mesh, apply_mesh_transform(mesh, frame, self.PLOTTER_FRAME))
         return super().add_mesh(mesh, *args, **kwargs)
+
+    def _restamp_frame(self, source: Any, converted: Any) -> Any:
+        """Stamp ``converted``'s ``MESH_FRAME`` with the plotter frame
+        when ``apply_mesh_transform`` produced a converted copy (its
+        points now live in ``PLOTTER_FRAME``, but the copy inherits the
+        source's stale stamp).  Anything that later re-adds the
+        rendered dataset through :meth:`add_mesh` -- pyvista's own
+        picked-mesh highlight does exactly this -- would otherwise
+        convert the already-converted points a second time.  The
+        caller's own mesh is never touched: ``converted is source``
+        means no transform happened and nothing is stamped."""
+        if converted is source:
+            return converted
+        if isinstance(converted, pv.MultiBlock):
+            for i, block in enumerate(converted):
+                if block is not None:
+                    block.user_dict.update(MESH_FRAME=self.PLOTTER_FRAME)
+                    converted[i] = block
+            return converted
+        converted.user_dict.update(MESH_FRAME=self.PLOTTER_FRAME)
+        return converted
 
     def add_composite(
         self, dataset: Any, *args: Any, frame: str | None = None, **kwargs: Any
@@ -542,7 +571,7 @@ class PvaPlotMixin:
         mesh = validate_mesh_type(dataset)
         if not isinstance(mesh, (pv.MultiBlock, pv.PartitionedDataSet)):
             return super().add_mesh(mesh, *args, **kwargs)
-        mesh = apply_mesh_transform(mesh, frame, self.PLOTTER_FRAME)
+        mesh = self._restamp_frame(mesh, apply_mesh_transform(mesh, frame, self.PLOTTER_FRAME))
         return super().add_composite(mesh, *args, **kwargs)
 
     def add_surface_mesh(
@@ -570,6 +599,55 @@ class PvaPlotMixin:
         poly = surface_polydata(r, t, p, faces, data, dataid, frame=self.PLOTTER_FRAME)
         scalars = kwargs.pop("scalars", dataid if data is not None else None)
         return self.add_mesh(poly, scalars=scalars, **kwargs)
+
+    def add_surface(
+        self,
+        r: np.ndarray,
+        t: np.ndarray,
+        p: np.ndarray,
+        data: np.ndarray | None = None,
+        /,
+        axis: int = 0,
+        dataid: str = "Data",
+        method: str = "delaunay_2d",
+        **kwargs: Any,
+    ) -> pv.Actor:
+        """Reconstruct a surface through a point stack, dropping every
+        non-finite point first.
+
+        pyvisual's ``add_surface`` hands the whole stack to the chosen
+        reconstruction. A NaN-padded stack (traced field lines are padded
+        to the longest trace) then sends NaN coordinates into VTK's
+        Delaunay triangulation, which never returns on them and freezes
+        the application. Only points with all three coordinates finite
+        reach the reconstruction, as a flat point cloud with their
+        ``data`` samples aligned by the same mask after pyvisual's own
+        ``axis`` reordering -- the reconstruction treats the stack as a
+        point cloud anyway, so the stacking structure carries nothing.
+
+        Raises
+        ------
+        ValueError
+            When fewer than three finite points remain.
+        """
+        r, t, p = parse_stack_mesh(np.asarray(r), np.asarray(t), np.asarray(p))
+        flat = tuple(
+            np.moveaxis(np.asarray(a, dtype=np.float64), axis, 0).ravel()
+            for a in (r, t, p)
+        )
+        finite = np.isfinite(flat[0]) & np.isfinite(flat[1]) & np.isfinite(flat[2])
+        kept = int(finite.sum())
+        if kept < 3:
+            raise ValueError(
+                "surface reconstruction needs at least three finite points; "
+                f"got {kept} of {finite.size}"
+            )
+        if data is not None:
+            data = parse_data(np.asarray(data), r.shape, axis)[finite]
+        r1, t1, p1 = (a[finite] for a in flat)
+        return super().add_surface(
+            r1, t1, p1, data, axis=0, dataid=dataid, method=method, **kwargs
+        )
 
     def add_mesh_dataset(
         self,
@@ -614,8 +692,8 @@ class PvaPlotMixin:
         directly, and the minimum maps to the transparent end of the
         ``linear``/``sigmoid`` opacity transfer functions.
         ``pickable`` defaults to False (point/cell pickers do not hit
-        volumes anyway; this keeps Pick Mesh from ever returning the
-        whole cube).
+        volumes anyway; this keeps Pick Mesh from ever firing a
+        volume's source dataset).
 
         Raises
         ------
@@ -694,8 +772,7 @@ def apply_camera_spec(
     ``CameraObserver.apply_state``):
 
     1. ``position`` -> ``camera.position``.
-    2. ``up`` -> ``camera.up`` -- independent of ``focus_mode``.
-    3. Focus:
+    2. Focus:
 
        - ``"explicit"``: ``focal`` -> ``camera.focal_point``, then
          ``p_angle`` (whenever not ``None``) via
@@ -719,14 +796,14 @@ def apply_camera_spec(
          :func:`~_pva.base.observer.los_aspect` of the applied ``los``
          (always 1.0 for ``"fov"``, since
          :func:`~_pva.base.observer.fov_to_los` is always square).
-    4. ``plotter.render()``.
+    3. ``plotter.render()``.
 
     The node never touches projection mode or zoom: the plotter
     keeps whatever the user set interactively, and in
     ``"explicit"`` mode ``camera.view_angle`` is left untouched.
 
     On a ``"spherical"`` viewport (``frame``): ``position`` /
-    ``up`` / ``focal`` apply raw -- no :func:`~pyvisual.core.parsers.
+    ``focal`` apply raw -- no :func:`~pyvisual.core.parsers.
     spherical_to_cartesian` -- and ``focus_mode``/``p_angle`` are
     ignored outright (LOS/FOV and p-angle-relative-to-solar-north both
     need real solar-frame Cartesian geometry the raw viewport does not
@@ -753,9 +830,6 @@ def apply_camera_spec(
     if spec.position is not None:
         pos = spec.position if raw else spherical_to_cartesian(*spec.position)
         camera.position = tuple(float(c) for c in pos)
-    if spec.up is not None:
-        up = spec.up if raw else spherical_to_cartesian(*spec.up)
-        camera.up = tuple(float(c) for c in up)
     los: tuple[float, float, float, float] | None = None
     if raw:
         if spec.focal is not None:
@@ -816,75 +890,6 @@ def apply_plotter_params(viewport: Any, node: PlotterNode) -> None:
         bool(params["depth_peeling"].value),
         int(params["peels"].value or 0),
         float(params["occlusion_ratio"].value or 0.0),
-    )
-
-
-# ---------------------------------------------------------------------------
-# Camera pose (raw plotter-space snapshot, for animation/session storage)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class CameraPose:
-    """A plotter's raw camera state -- Cartesian on an XYZ Plotter, raw
-    rtp on an RTP one, whichever the plotter itself is currently
-    reporting (no conversion either way): this just mirrors
-    ``plotter.camera`` verbatim, for later replay (:func:`apply_pose`)
-    by an animation render or a saved session."""
-
-    position: tuple[float, float, float]
-    focal: tuple[float, float, float]
-    up: tuple[float, float, float]
-    view_angle: float
-    parallel: bool
-
-
-def read_pose(plotter: Any) -> CameraPose:
-    """Snapshot ``plotter.camera``'s current state as a
-    :class:`CameraPose`."""
-    camera = plotter.camera
-    return CameraPose(
-        position=tuple(float(c) for c in camera.position),
-        focal=tuple(float(c) for c in camera.focal_point),
-        up=tuple(float(c) for c in camera.up),
-        view_angle=float(camera.view_angle),
-        parallel=bool(camera.parallel_projection),
-    )
-
-
-def apply_pose(plotter: Any, pose: CameraPose) -> None:
-    """Apply a previously read :class:`CameraPose` back onto
-    ``plotter.camera`` verbatim (no ``render()`` call -- callers render
-    once after any other per-frame state is applied too)."""
-    camera = plotter.camera
-    camera.position = pose.position
-    camera.focal_point = pose.focal
-    camera.up = pose.up
-    camera.view_angle = pose.view_angle
-    camera.parallel_projection = pose.parallel
-
-
-def pose_to_entry(pose: CameraPose) -> dict[str, Any]:
-    """``pose`` as a plain dict of lists (JSON/YAML-safe) -- the
-    session/animation storage shape; see :func:`pose_from_entry` for
-    the inverse."""
-    return {
-        "position": list(pose.position),
-        "focal": list(pose.focal),
-        "up": list(pose.up),
-        "view_angle": pose.view_angle,
-        "parallel": pose.parallel,
-    }
-
-
-def pose_from_entry(entry: Mapping[str, Any]) -> CameraPose:
-    """The inverse of :func:`pose_to_entry`."""
-    return CameraPose(
-        position=tuple(float(c) for c in entry["position"]),
-        focal=tuple(float(c) for c in entry["focal"]),
-        up=tuple(float(c) for c in entry["up"]),
-        view_angle=float(entry["view_angle"]),
-        parallel=bool(entry["parallel"]),
     )
 
 

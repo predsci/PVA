@@ -52,12 +52,29 @@ from ...registries import register_node
 from .._vectors import _position_param, _position_port
 from ..abc import FunctionNode, Kind, Port
 from ._scaffold import evaluation_error, get_input, guard, require
+from ...align import cell_size
+from .registry_entries import live_rtol
 
 __all__ = ["VolumePatchNode"]
 
 #: Two-pi, spelled out once (phi-period arithmetic, :func:`_wrap_phi`).
 _TWO_PI = 2.0 * np.pi
 
+
+
+def _snap_to_ends(query: np.ndarray, axis: np.ndarray) -> np.ndarray:
+    """Queries within the alignment tolerance (``align.rtol`` times one
+    grid spacing) outside either end of ``axis`` are moved onto that
+    end, so a point meant to sit on the boundary is interpolated rather
+    than filled with NaN."""
+    tol = live_rtol() * cell_size(axis)
+    if tol <= 0.0:
+        return query
+    lo, hi = float(axis[0]), float(axis[-1])
+    out = np.array(query, dtype=np.float64, copy=True)
+    out[(out < lo) & (out >= lo - tol)] = lo
+    out[(out > hi) & (out <= hi + tol)] = hi
+    return out
 
 def _wrap_phi(
     p: np.ndarray, arrays: dict[str, np.ndarray], p_q: np.ndarray
@@ -221,6 +238,11 @@ class VolumePatchNode(FunctionNode):
             r_q, t_q, p_q = xyz_to_rtp(points_xyz)
 
             r_ax, t_ax, p_ax, values_native = self._native_scales(grid)
+            # A query on the polar axis or the inner boundary lands a
+            # round-off outside a remeshed scale: snap it onto the end
+            # within the alignment tolerance of one grid spacing.
+            r_q = _snap_to_ends(r_q, r_ax)
+            t_q = _snap_to_ends(t_q, t_ax)
             p_ax, values_native, p_q = _wrap_phi(p_ax, values_native, p_q)
 
             from scipy.interpolate import RegularGridInterpolator

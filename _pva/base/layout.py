@@ -1,6 +1,6 @@
 """Pane-dock layout persistence: the dockable bottom panes' sidecar.
 
-``<PVA_HOME>/layout.yaml`` holds the main window's Qt-serialized
+``<PVA_HOME>/user-settings/layout.yaml`` holds the main window's Qt-serialized
 geometry and dock state (``QMainWindow.saveGeometry`` /
 ``saveState``), base64-encoded -- mirrors ``base/recents.py``'s shape
 (pure, Qt-free, tolerant loader) so :mod:`~_pva.views.pane_docks` can
@@ -57,7 +57,7 @@ class LayoutState:
 
 
 def layout_path() -> Path:
-    """Where the layout sidecar lives -- ``<PVA_HOME>/layout.yaml``,
+    """Where the layout sidecar lives -- ``<PVA_HOME>/user-settings/layout.yaml``,
     resolved fresh on every call (like every other PVA-home path, so a
     test's ``PVA_HOME`` override always takes effect)."""
     return config_dir() / LAYOUT_FILENAME

@@ -347,8 +347,18 @@ class FilterNode(ConditionalNode):
 
     def declare_ports(self) -> Iterable[Port]:
         return (
-            Port("x", (Kind("primitive", "array"),), doc="The array to filter"),
-            Port("operand", BINARY_PORT_KINDS, optional=True, doc=_OPERAND_DOC),
+            Port(
+                "x",
+                (Kind("primitive", "array"),),
+                doc="The array to filter",
+            ),
+            Port(
+                "operand",
+                BINARY_PORT_KINDS,
+                optional=True,
+                doc=_OPERAND_DOC,
+                resolves_component=True,
+            ),
         )
 
     def output_kind(self) -> Kind:
@@ -390,8 +400,15 @@ class FilterPointsNode(ConditionalNode):
                 "x",
                 (Kind("dataset", "grid"),),
                 doc="The grid whose points are filtered",
+                resolves_component=True,
             ),
-            Port("operand", BINARY_PORT_KINDS, optional=True, doc=_OPERAND_DOC),
+            Port(
+                "operand",
+                BINARY_PORT_KINDS,
+                optional=True,
+                doc=_OPERAND_DOC,
+                resolves_component=True,
+            ),
         )
 
     def output_kind(self) -> Kind:
@@ -451,8 +468,15 @@ class ReplaceNode(ConditionalNode):
                 "x",
                 (Kind("primitive", "array"), Kind("dataset")),
                 doc="The array or dataset to modify",
+                resolves_component=True,
             ),
-            Port("operand", BINARY_PORT_KINDS, optional=True, doc=_OPERAND_DOC),
+            Port(
+                "operand",
+                BINARY_PORT_KINDS,
+                optional=True,
+                doc=_OPERAND_DOC,
+                resolves_component=True,
+            ),
         )
 
     def declare_params(self) -> ParameterSet:
@@ -521,13 +545,21 @@ class ReplaceWhereNode(ConditionalNode):
                 "x",
                 (Kind("primitive", "array"), Kind("dataset")),
                 doc="The array or dataset to modify",
+                resolves_component=True,
             ),
             Port(
                 "replacement",
                 BINARY_PORT_KINDS,
                 doc="Values written where the condition holds",
+                resolves_component=True,
             ),
-            Port("operand", BINARY_PORT_KINDS, optional=True, doc=_OPERAND_DOC),
+            Port(
+                "operand",
+                BINARY_PORT_KINDS,
+                optional=True,
+                doc=_OPERAND_DOC,
+                resolves_component=True,
+            ),
         )
 
     def output_kind(self) -> Kind:
@@ -612,8 +644,15 @@ class ApplyNode(ConditionalNode):
                 "x",
                 (Kind("primitive", "array"), Kind("dataset")),
                 doc="The array or dataset to modify",
+                resolves_component=True,
             ),
-            Port("operand", BINARY_PORT_KINDS, optional=True, doc=_OPERAND_DOC),
+            Port(
+                "operand",
+                BINARY_PORT_KINDS,
+                optional=True,
+                doc=_OPERAND_DOC,
+                resolves_component=True,
+            ),
         )
 
     def declare_params(self) -> ParameterSet:

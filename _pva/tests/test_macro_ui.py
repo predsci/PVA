@@ -151,6 +151,12 @@ class TestMacrosMenu:
 
 
 class TestMacroEditorBuilder:
+    def test_window_is_not_a_tool_window(self, offscreen_qapp):
+        from PySide6.QtCore import Qt
+
+        editor, _graph, _model, _node = self._editor(offscreen_qapp)
+        assert (editor.windowFlags() & Qt.WindowType.WindowType_Mask) == Qt.WindowType.Window
+
     def _editor(self, offscreen_qapp):
         graph, model = _graph_model()
         node = Widget()

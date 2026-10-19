@@ -1,9 +1,9 @@
-version: 0.1.0
+version: 1.0.0
 name: Coronal Hole Map
 nodes:
 - type: Map File
   title: Map File
-  position: [0, 120]
+  position: [0, 0]
   ports: {inputs: top, outputs: bottom}
   params:
     source: psi-data-utils
@@ -11,20 +11,20 @@ nodes:
     file: ch_pm
 - type: Read
   title: Read All
-  position: [0, 240]
+  position: [0, 120]
   ports: {inputs: top, outputs: right}
   params:
     scales: true
 - type: Set Scale
   title: Radius
-  position: [300, 240]
+  position: [300, 120]
   ports: {inputs: left, outputs: top}
   params:
     axis: r
     value: 1.0
 - type: Plot
   title: Plot
-  position: [300, 120]
+  position: [300, 0]
   ports: {inputs: bottom, outputs: right}
   params:
     show: true

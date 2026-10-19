@@ -99,6 +99,11 @@ def _make_window(component: str = "v0", ds=None):
 
 
 class TestDatasetTableWindow:
+    def test_window_is_not_a_tool_window(self, offscreen_qapp, applied_chrome):
+        window, _ds, _summary = _make_window()
+        kind = window.windowFlags() & Qt.WindowType.WindowType_Mask
+        assert kind == Qt.WindowType.Window
+
     def test_title_and_info_rows(self, offscreen_qapp, applied_chrome):
         window, _ds, _summary = _make_window()
         assert window.windowTitle() == "My Node · v0"

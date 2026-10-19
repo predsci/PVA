@@ -1,4 +1,4 @@
-"""Tests for _pva/base/capture.py: the pure, Qt-free Capture-menu
+"""Tests for _pva/base/capture.py: the pure, Qt-free File ▸ Export
 helpers (SCHEMA, "Capture")."""
 
 from __future__ import annotations

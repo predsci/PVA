@@ -21,7 +21,7 @@ from mapflpy.utils import fetch_default_launch_points
 
 from _pva.base import FieldLines, Graph
 from _pva.base.engines import tracer as tracer_mod
-from _pva.base.engines.reader import ReaderEngine
+from _pva.base.engines.reader import AxisDomain, ReaderEngine
 from _pva.base.engines.tracer import (
     MAPFL_DEFAULTS,
     ROUTINES,
@@ -45,7 +45,9 @@ from _pva.base.nodes.readers import MASFileNode
 from _pva.base import Array
 from _pva.base import NODE_REGISTRY
 from _pva.base import get_settings
-from _pva.tests.helpers import N_POINTS
+from _pva.base.units import is_length_unit
+from _pva.base.primitives import FileRef
+from _pva.tests.helpers import N_POINTS, TRIPLET_R, half_mesh, write_mas_triplet
 
 
 class _ArraySource(PrimitiveNode):
@@ -604,11 +606,10 @@ class TestTracerNode:
 
     def test_ports(self):
         node = TracerNode()
-        # br/bt/bp are the only fixed ports; the time_index/time
-        # auto-generated drive ports are catalog-eligible now
-        # (SCHEMA § parameter ports), opt-in via expose_port.
+        # br/bt/bp are the only ports; a Tracer has no time rows and
+        # so no drive-port catalog.
         assert list(node.inputs) == ["br", "bt", "bp"]
-        assert set(node.port_catalog()) == {"time_index", "time"}
+        assert dict(node.port_catalog()) == {}
         for name in ("br", "bt", "bp"):
             port = node.inputs[name]
             assert port.accepts(Kind("generator", "reader"))
@@ -616,21 +617,13 @@ class TestTracerNode:
 
     def test_params_are_the_mapfl_dict(self):
         node = TracerNode()
-        # The parameter section is the mapfl passthrough layer plus
-        # the declared time-selection surface (time_mode/time_index/
-        # time -- stripped before ``set_base_params``, class
-        # docstring): all 84 mapfl defaults, none changed (sparse).
-        assert [p.name for p in node.params.declared] == [
-            "time_mode",
-            "time_index",
-            "time",
-        ]
+        # The parameter section is exactly the mapfl passthrough layer:
+        # all 84 mapfl defaults, none changed (sparse).
+        assert [p.name for p in node.params.declared] == []
         assert len(node.params.passthrough) == len(MAPFL_DEFAULTS)
         assert "cubic_" in node.params
-        # time_mode's own non-blank default is forwarded like any
-        # other declared CHOICE; Tracer's evaluate strips it before
-        # reaching mapfl (_TRACER_TIME_PARAM_NAMES).
-        assert node.params.forwarded() == {"time_mode": "index"}
+        assert node.params.forwarded() == {}
+        assert node.visible_params() == ()
 
     def test_mapfl_edit_fires_on_changed(self):
         node = TracerNode()
@@ -772,6 +765,11 @@ class TestTraceMaterializers:
         assert node.params["n"].value == settings.get("tracer.n")
         assert node.params["r"].value == settings.get("tracer.r")
         assert node.params["r"].unit == "R_sun"
+        # The polarity boundaries are in the field file's own radial
+        # coordinate (mapfl's), never display-converted.
+        for name in ("r0", "r1", "atol"):
+            assert node.params[name].unit == "PSI_rsun"
+            assert not is_length_unit(node.params[name].unit)
         assert node.params["buffer_size"].value == settings.get("tracer.buffer_size")
         assert node.output_kind() == Kind("dataset", "stack")
 
@@ -988,27 +986,131 @@ class TestTraceLineValues:
             assert "r1" in visible
             assert "atol" in visible
 
+    def test_boundary_radii_without_mesh_is_domain_radii(self, fake_tracer, paths):
+        engine = _tracer_engine(paths)
+        assert engine.mesh_radii() is None
+        assert engine.boundary_radii() == pytest.approx((1.0, 300.0))
+
+    def test_boundary_radii_clamps_to_mesh(self, fake_tracer, paths):
+        engine = _tracer_engine(paths)
+        engine.set_mesh_radii(1.0, 30.0)
+        assert engine.boundary_radii() == pytest.approx((1.0, 30.0))
+        engine.set_mesh_radii(0.9, 400.0)
+        assert engine.boundary_radii() == pytest.approx((1.0, 300.0))
+        engine.set_mesh_radii(1.5, 30.0)
+        assert engine.boundary_radii() == pytest.approx((1.5, 30.0))
+        engine.set_mesh_radii(None)
+        assert engine.boundary_radii() == pytest.approx((1.0, 300.0))
+        # mapfl's own domain is untouched by the mesh extent
+        engine.set_mesh_radii(1.5, 30.0)
+        assert engine.domain_radii() == pytest.approx((1.0, 300.0))
+
     def test_refresh_domains_derives_boundary_radii(self, fake_tracer, paths):
         engine = _tracer_engine(paths)
         node = TraceForwardNode()
         node.refresh_domains({"tracer": engine})
         assert node.params["r0"].derived == pytest.approx(1.0)
         assert node.params["r1"].derived == pytest.approx(300.0)
-        engine.set_base_params({"domain_r_max_": 30})
+        engine.set_mesh_radii(1.2, 30.0)
         node.refresh_domains({"tracer": engine})
+        assert node.params["r0"].derived == pytest.approx(1.2)
         assert node.params["r1"].derived == pytest.approx(30.0)
+        engine.set_base_params({"domain_r_max_": 20})
+        node.refresh_domains({"tracer": engine})
+        assert node.params["r1"].derived == pytest.approx(20.0)
 
     def test_multi_domain_refresh_domains_inner_outer_split(self, fake_tracer, paths):
         cor_node = TracerNode()
         cor_node.params.set("domain_r_min_", 2)
         cor_engine = cor_node.evaluate(_inputs(paths))
+        cor_engine.set_mesh_radii(2.5, 30.0)
         hel_node = TracerNode()
         hel_node.params.set("domain_r_max_", 250)
         hel_engine = hel_node.evaluate(_inputs(paths))
+        hel_engine.set_mesh_radii(25.0, 200.0)
         node = TraceMultiDomainNode()
         node.refresh_domains({"cor": cor_engine, "hel": hel_engine})
-        assert node.params["r0"].derived == pytest.approx(2.0)
-        assert node.params["r1"].derived == pytest.approx(250.0)
+        assert node.params["r0"].derived == pytest.approx(2.5)
+        assert node.params["r1"].derived == pytest.approx(200.0)
+
+    def test_tracer_node_pushes_mesh_radii_from_br_reader(self, fake_tracer, paths):
+        class _Reader(ReaderEngine):
+            def __init__(self, path, domains=None):
+                super().__init__(path, mode="mas")
+                self._fake_domains = domains
+
+            def axis_domains(self, target=None, *, remesh=False):
+                assert remesh is True
+                if self._fake_domains is None:
+                    raise RuntimeError("probe failed")
+                return self._fake_domains
+
+        domains = (
+            AxisDomain("r", 10, 1.0, 30.0, u.Unit("PSI_rsun")),
+            AxisDomain("t", 10, 0.0, np.pi, u.rad),
+            AxisDomain("p", 10, 0.0, 2 * np.pi, u.rad),
+        )
+        node = TracerNode()
+        inputs = _inputs(paths)
+        inputs["br"] = _Reader(paths["br"], domains)
+        engine = node.evaluate(inputs)
+        # Exact: a MAS mesh's 1.0 / 30.0 PSI_rsun must not become
+        # 1.0004 / 30.0129 through astropy's (smaller) R_sun.
+        assert engine.mesh_radii() == (1.0, 30.0)
+        # No unit conversion at all -- the raw scale endpoints are the
+        # boundaries whatever unit the domain declares (mapfl traces in
+        # the file's own coordinates).
+        inputs["br"] = _Reader(
+            paths["br"], (AxisDomain("r", 10, 2.0, 40.0, u.km),) + domains[1:]
+        )
+        engine = node.evaluate(inputs)
+        assert engine.mesh_radii() == (2.0, 40.0)
+        inputs["br"] = _Reader(
+            paths["br"], (AxisDomain("r", 10, 1.5, 25.0, None),) + domains[1:]
+        )
+        engine = node.evaluate(inputs)
+        assert engine.mesh_radii() == (1.5, 25.0)
+        # a failing probe falls back
+        inputs["br"] = _Reader(paths["br"], None)
+        engine = node.evaluate(inputs)
+        assert engine.mesh_radii() is None
+
+    def test_tracer_node_prefers_the_actual_main_r_mesh(self, fake_tracer, tmp_path):
+        # A staggered MAS triplet: br is half in r (its remeshed r is an
+        # averaged, shifted scale); bt/bp carry the actual main r mesh.
+        # The polarity boundary radii must be the real main-mesh
+        # extent, not br's averaged one.
+        triplet = write_mas_triplet(tmp_path, shift_ends=True)
+        inputs = {
+            name: ReaderEngine(FileRef(triplet[name]), mode="mas", model="mas", name=name)
+            for name in ("br", "bt", "bp")
+        }
+        engine = TracerNode().evaluate(inputs)
+        lo, hi = engine.mesh_radii()
+        assert inputs["bt"].axis_domains()[0].unit == u.Unit("PSI_rsun")
+        # The raw main-mesh endpoints, unconverted (PSI_rsun).
+        assert (lo, hi) == pytest.approx(
+            (float(TRIPLET_R[0]), float(TRIPLET_R[-1])), rel=0, abs=1e-12
+        )
+        averaged = half_mesh(TRIPLET_R, shift_ends=True)
+        averaged = (averaged[:-1] + averaged[1:]) / 2
+        assert lo != pytest.approx(float(averaged[0]), abs=1e-9)
+
+    def test_tracer_node_falls_back_to_br_remesh_when_no_main_r(self, fake_tracer, tmp_path):
+        # Only br wired as a real file (half in r) and bt/bp unreadable
+        # -> no member reports a main r mesh -> br's remeshed extent.
+        triplet = write_mas_triplet(tmp_path, shift_ends=True)
+        br = ReaderEngine(FileRef(triplet["br"]), mode="mas", model="mas", name="br")
+        empty = {}
+        for name in ("bt", "bp"):
+            path = tmp_path / "empty" / f"{name}002001.h5"
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"")
+            empty[name] = ReaderEngine(path, mode="mas")
+        engine = TracerNode().evaluate({"br": br, **empty})
+        r_dom = br.axis_domains(remesh=True)[0]
+        expect = (float(r_dom.lo), float(r_dom.hi))
+        assert engine.mesh_radii() == pytest.approx(expect, rel=0, abs=1e-12)
 
     def test_values_length_single_domain(self, fake_tracer, paths):
         engine = _tracer_engine(paths)

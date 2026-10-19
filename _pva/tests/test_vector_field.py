@@ -11,7 +11,7 @@ from astropy import units as u
 from _pva.base.dataset import VECTOR_COMPONENTS, GridDataset
 from _pva.base.engines.abc import Engine
 from _pva.base.engines.fileset import DirectorySpec, FileSetEngine
-from _pva.base.engines.reader import AxisDomain, ReaderEngine
+from _pva.base.engines.reader import AxisDomain, ReaderEngine, ReaderMetadata
 from _pva.base.engines.table import TableEngine
 from _pva.base.engines.vector_field import Member, VectorFieldEngine
 from _pva.base.errors import EngineError
@@ -19,7 +19,14 @@ from _pva.base.nodes.abc import Kind, kind_of
 from _pva.base.primitives import Array, FileRef
 from _pva.base.registries import ENGINE_REGISTRY
 from _pva.base.timeaxis import TimeSpec
-from _pva.tests.helpers import write_mas_file
+from _pva.tests.helpers import (
+    TRIPLET_P,
+    TRIPLET_R,
+    TRIPLET_T,
+    half_mesh,
+    write_mas_file,
+    write_mas_triplet,
+)
 
 R = np.linspace(1.0, 2.0, 3)
 T = np.linspace(0.1, 3.0, 2)
@@ -51,9 +58,13 @@ class FakeReader(Engine):
         t=T,
         p=P,
         call_r=None,
+        mesh: str | None = None,
     ) -> None:
         super().__init__()
         self._name = name
+        #: The staggering ``resolved_metadata()`` reports (``"HMM"``),
+        #: or None for "unknown" (the default: no main-mesh source).
+        self._mesh = mesh
         self._value = value
         self._unit = unit
         self._mode = mode
@@ -91,6 +102,9 @@ class FakeReader(Engine):
     @property
     def value_names(self) -> tuple[str, ...]:
         return (self._name,)
+
+    def resolved_metadata(self) -> ReaderMetadata:
+        return ReaderMetadata(self._name, str(self._unit), self._mesh)
 
     def axis_domains(self, target=None, *, remesh: bool = False) -> tuple[AxisDomain, ...]:
         return (
@@ -213,7 +227,6 @@ class TestVectorFieldBuild:
             directory=str(tmp_path),
             pattern="{var}{seq:06d}.csv",
             quantities=("pos",),
-            first_sequence=1,
             time=_time_spec(),
         )
         fs = FileSetEngine(
@@ -242,6 +255,32 @@ class TestVectorFieldBuild:
             Member(m_r, None), Member(m_t, None), _member("p", 3.0)
         )
         with pytest.raises(EngineError, match=r"port 't'.*axis r"):
+            engine.build()
+
+    def test_domain_endpoint_round_off_next_to_zero_is_close(self):
+        # A remeshed half-mesh axis can start a round-off away from the
+        # main mesh's exact zero; that is closeness relative to one grid
+        # spacing, not a mismatch against zero -- build and merge pass.
+        p_round_off = P.copy()
+        p_round_off[0] = 1e-9
+        m_r = FakeReader("r", 1.0)
+        m_t = FakeReader("t", 2.0)
+        m_p = FakeReader("p", 3.0, p=p_round_off)
+        engine = VectorFieldEngine(Member(m_r, None), Member(m_t, None), Member(m_p, None))
+        engine.build()
+        engine.call("readall")
+
+    def test_domain_offset_relative_to_span_names_the_ranges(self):
+        # Same point count, but an endpoint shifted by a third of a
+        # cell is a genuine mismatch, reported as ranges rather than as
+        # a point-count difference.
+        p_shifted = P.copy()
+        p_shifted[0] = 0.5  # cell = 5/3; shift = 0.3 cell >> rtol * cell
+        m_r = FakeReader("r", 1.0)
+        m_t = FakeReader("t", 2.0)
+        m_p = FakeReader("p", 3.0, p=p_shifted)
+        engine = VectorFieldEngine(Member(m_r, None), Member(m_t, None), Member(m_p, None))
+        with pytest.raises(EngineError, match=r"port 'p'.*axis p spans \[0\.5, 5\].*port 'r'.*spans \[0, 5\]"):
             engine.build()
 
     def test_scale_cross_check_uses_rtol(self):
@@ -330,6 +369,112 @@ class TestVectorFieldCall:
 
 
 # ---------------------------------------------------------------------------
+# Main-mesh scales (module docstring, "Scales")
+# ---------------------------------------------------------------------------
+
+
+def _averaged(main: np.ndarray) -> np.ndarray:
+    """What psi_io's remesh makes of :func:`half_mesh`(main): adjacent
+    averages -- the same size as ``main`` but shifted by the jitter."""
+    h = half_mesh(main)
+    return (h[:-1] + h[1:]) / 2
+
+
+def _staggered_fakes() -> tuple[FakeReader, FakeReader, FakeReader]:
+    """Three fakes mimicking a remeshed MAS B triplet: each member's
+    *half* axis comes back averaged (shifted), its main axes exact."""
+    r_avg, t_avg, p_avg = _averaged(TRIPLET_R), _averaged(TRIPLET_T), _averaged(TRIPLET_P)
+    br = FakeReader("br", 1.0, r=r_avg, t=TRIPLET_T, p=TRIPLET_P, mesh="HMM")
+    bt = FakeReader("bt", 2.0, r=TRIPLET_R, t=t_avg, p=TRIPLET_P, mesh="MHM")
+    bp = FakeReader("bp", 3.0, r=TRIPLET_R, t=TRIPLET_T, p=p_avg, mesh="MMH")
+    return br, bt, bp
+
+
+class TestMainMeshScales:
+    def test_scale_sources_follow_the_staggering(self):
+        br, bt, bp = _staggered_fakes()
+        engine = VectorFieldEngine(Member(br, None), Member(bt, None), Member(bp, None))
+        engine.build()
+        # r: first main-r member is bt (index 1); t and p: br (index 0).
+        assert engine.scale_sources == (1, 0, 0)
+
+    def test_merge_adopts_each_axis_actual_main_mesh(self):
+        br, bt, bp = _staggered_fakes()
+        engine = VectorFieldEngine(Member(br, None), Member(bt, None), Member(bp, None))
+        grid = engine.call("readall")
+        np.testing.assert_array_equal(grid.scales[0].value, TRIPLET_R)
+        np.testing.assert_array_equal(grid.scales[1].value, TRIPLET_T)
+        np.testing.assert_array_equal(grid.scales[2].value, TRIPLET_P)
+        # and not the r member's averaged r (which the old merge adopted)
+        assert not np.array_equal(grid.scales[0].value, _averaged(TRIPLET_R))
+        # values are still every member's own (remeshed) arrays
+        assert float(grid.values["values_r"][0, 0, 0].value) == 1.0
+        assert float(grid.values["values_theta"][0, 0, 0].value) == 2.0
+
+    def test_axis_domains_report_the_main_mesh_member(self):
+        # Give the main-r member (bt) a visibly different r extent
+        # (still within rtol) so the composed domain is attributable.
+        br, bt, bp = _staggered_fakes()
+        bt._r = TRIPLET_R + 1e-3
+        engine = VectorFieldEngine(Member(br, None), Member(bt, None), Member(bp, None))
+        r_dom, t_dom, p_dom = engine.axis_domains()
+        assert (r_dom.lo, r_dom.hi) == (TRIPLET_R[0] + 1e-3, TRIPLET_R[-1] + 1e-3)
+        assert (t_dom.lo, t_dom.hi) == (TRIPLET_T[0], TRIPLET_T[-1])
+        assert (p_dom.lo, p_dom.hi) == (TRIPLET_P[0], TRIPLET_P[-1])
+
+    def test_component_subset_still_lands_on_the_main_mesh(self):
+        # Selecting only values_r must not change the grid: the main-r
+        # member (bt) is read for its scale even though unselected.
+        br, bt, bp = _staggered_fakes()
+        engine = VectorFieldEngine(Member(br, None), Member(bt, None), Member(bp, None))
+        grid = engine.call("readall", members=("values_r",))
+        assert set(grid.values) == {"values_r"}
+        np.testing.assert_array_equal(grid.scales[0].value, TRIPLET_R)
+        assert bt.last is not None  # read for its scales
+        assert bp.last is None  # neither selected nor a scale source
+
+    def test_unknown_staggering_falls_back_to_the_first_member(self):
+        r_avg = _averaged(TRIPLET_R)
+        br = FakeReader("br", 1.0, r=r_avg, t=TRIPLET_T, p=TRIPLET_P)  # mesh None
+        bt = FakeReader("bt", 2.0, r=TRIPLET_R, t=TRIPLET_T, p=TRIPLET_P)
+        bp = FakeReader("bp", 3.0, r=TRIPLET_R, t=TRIPLET_T, p=TRIPLET_P)
+        engine = VectorFieldEngine(Member(br, None), Member(bt, None), Member(bp, None))
+        assert engine.scale_sources == (None, None, None)
+        grid = engine.call("readall")
+        np.testing.assert_array_equal(grid.scales[0].value, r_avg)
+
+    def test_half_everywhere_axis_falls_back_to_averaging(self):
+        # No member is main in r (a MAS velocity-like "HMM"/"HHM"/"HMH"
+        # set): r averages, t/p still come from a main member.
+        r_avg = _averaged(TRIPLET_R)
+        a = FakeReader("a", 1.0, r=r_avg, t=TRIPLET_T, p=TRIPLET_P, mesh="HMM")
+        b = FakeReader("b", 2.0, r=r_avg, t=_averaged(TRIPLET_T), p=TRIPLET_P, mesh="HHM")
+        c = FakeReader("c", 3.0, r=r_avg, t=TRIPLET_T, p=_averaged(TRIPLET_P), mesh="HMH")
+        engine = VectorFieldEngine(Member(a, None), Member(b, None), Member(c, None))
+        assert engine.scale_sources == (None, 0, 0)
+        grid = engine.call("readall")
+        np.testing.assert_array_equal(grid.scales[0].value, r_avg)
+        np.testing.assert_array_equal(grid.scales[1].value, TRIPLET_T)
+
+    def test_synthetic_mas_triplet_through_psi_io(self, tmp_path: Path):
+        # End to end over real ReaderEngines: psi_io infers HMM/MHM/MMH
+        # from the file names and remeshes each; the merge must still
+        # land on the files' actual main meshes.
+        paths = write_mas_triplet(tmp_path)
+        members = tuple(
+            Member(ReaderEngine(FileRef(paths[n]), mode="mas", model="mas", name=n), None)
+            for n in ("br", "bt", "bp")
+        )
+        engine = VectorFieldEngine(*members)
+        assert engine.scale_sources == (1, 0, 0)
+        grid = engine.call("readall")
+        np.testing.assert_allclose(grid.scales[0].value, TRIPLET_R, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(grid.scales[1].value, TRIPLET_T, rtol=0, atol=1e-12)
+        np.testing.assert_allclose(grid.scales[2].value, TRIPLET_P, rtol=0, atol=1e-12)
+        assert grid.values["values_r"].shape == (5, 4, 5)
+
+
+# ---------------------------------------------------------------------------
 # FileSetEngine members (time axis handling)
 # ---------------------------------------------------------------------------
 
@@ -367,7 +512,6 @@ def _fileset(
         directory=str(directory),
         pattern="{var}{seq:06d}.h5",
         quantities=quantities,
-        first_sequence=1,
         time=_time_spec(t0),
     )
     return FileSetEngine(spec, reader_factory=_mas_scalar_reader_factory)
@@ -404,15 +548,22 @@ class TestVectorFieldFileSet:
         with pytest.raises(EngineError, match="time axis"):
             engine.build()
 
-    def test_missing_sequence_raises(self, tmp_path: Path):
-        for q in ("rho", "p", "t"):
-            write_mas_file(tmp_path / f"{q}000001.h5", scale=1.0)
+    def test_call_defaults_to_the_filesets_selected_sequence(self, tmp_path: Path):
+        for seq, scale in ((1, 1.0), (2, 2.0)):
+            for q in ("rho", "p", "t"):
+                write_mas_file(tmp_path / f"{q}{seq:06d}.h5", scale=scale)
         fs = _fileset(tmp_path, ("rho", "p", "t"))
         engine = VectorFieldEngine(Member(fs, "rho"), Member(fs, "p"), Member(fs, "t"))
         engine.build()
-        with pytest.raises(EngineError, match="time step"):
-            engine.call("readall")
-
+        assert engine.sequence == 1
+        first = engine.call("readall")
+        fs.select(2)
+        assert engine.sequence == 2
+        second = engine.call("readall")
+        key = next(iter(first.values))
+        assert second.values[key].value[0, 0, 0] == pytest.approx(
+            2.0 * first.values[key].value[0, 0, 0]
+        )
 
 # ---------------------------------------------------------------------------
 # Real data (marker: realdata) -- the psi-pinned acceptance case

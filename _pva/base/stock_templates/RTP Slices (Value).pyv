@@ -1,0 +1,119 @@
+version: 1.0.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [940, 240]
+- id: 1
+  type: MAS File
+  title: MAS File
+  position: [40, 60]
+  ports: {inputs: top, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 2
+  type: Read
+  title: Radial Slice
+  position: [360, 60]
+  params:
+    method: value
+    r: {value: [1.5, 1.5], unit: R_sun}
+  locks:
+  - r
+- id: 3
+  type: Plot
+  title: Plot
+  position: [660, 60]
+  params:
+    axis: 0
+    slice_type: slices
+    cmap: bwr
+    show_scalar_bar: false
+- id: 4
+  type: Read
+  title: Theta Slice
+  position: [360, 300]
+  params:
+    method: value
+    t: {value: [90.0, 90.0], unit: deg}
+  locks:
+  - t
+- id: 5
+  type: Plot
+  title: Plot
+  position: [660, 300]
+  params:
+    axis: 1
+    slice_type: slices
+    cmap: bwr
+    show_scalar_bar: false
+- id: 6
+  type: Read
+  title: Phi Slice
+  position: [360, 540]
+  params:
+    method: value
+    p: {value: [0.0, 0.0], unit: deg}
+  locks:
+  - p
+- id: 7
+  type: Plot
+  title: Plot
+  position: [660, 540]
+  params:
+    axis: 2
+    slice_type: slices
+    cmap: bwr
+    show_scalar_bar: false
+edges:
+- {src: 1, dst: 2, port: reader}
+- {src: 2, dst: 3, port: in}
+- {src: 1, dst: 4, port: reader}
+- {src: 4, dst: 5, port: in}
+- {src: 1, dst: 6, port: reader}
+- {src: 6, dst: 7, port: in}
+- {src: 3, dst: 0, port: scene}
+- {src: 5, dst: 0, port: scene}
+- {src: 7, dst: 0, port: scene}
+groups:
+- {id: 0, name: MAS Reader, members: [1], collapsed: true, parent: null}
+- {id: 1, name: Radial Slice (Value), members: [2, 3], collapsed: false, parent: null}
+- {id: 2, name: Theta Slice (Value), members: [4, 5], collapsed: false, parent: null}
+- {id: 3, name: Phi Slice (Value), members: [6, 7], collapsed: false, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    RTP Slices (Value) is the same three-cut idea as RTP Slices (Index), but each Read (method = value) window is a physical value -- R_sun for r, degrees for theta and phi -- instead of a raw array index.
+
+    A value window is resolved against the file's own scale at load time, so it stays meaningful if you point the MAS File node at a different resolution run; an index window would silently land on a different physical location.
+
+    Change the r/t/p value on each Read node (locked to a zero-width window) to move the cut.
+
+    Built from: Groups ▸ Stock ▸ Readers ▸ MAS Reader; Groups ▸ Stock ▸ Slices ▸ Radial Slice (Value); the theta and phi cuts follow the same recipe on their own axes.
+- id: 1
+  title: MAS Reader
+  body: One MAS corona file, read in full and shared by all three orthogonal slices.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Radial Slice (Value)
+  body: A single radial value (R_sun), locked to a zero-width window.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Theta Slice (Value)
+  body: A single theta value (degrees), locked to a zero-width window.
+  collapsed: true
+  group: 2
+- id: 4
+  title: Phi Slice (Value)
+  body: A single phi value (degrees), locked to a zero-width window.
+  collapsed: true
+  group: 3
+camera: null
+plotter: 0

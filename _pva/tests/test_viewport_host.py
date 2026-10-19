@@ -14,10 +14,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import shiboken6
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QDockWidget, QMainWindow, QTabWidget, QWidget
 
+from _pva.views import dock_polish
 from _pva.views.viewport_host import ViewportHost
 
 
@@ -423,6 +425,10 @@ class TestTabDragOut:
         assert host.main_dock in host.tabifiedDockWidgets(extra)
         _close(host, parent, offscreen_qapp)
 
+    @pytest.mark.skipif(
+        not dock_polish._QT_ARMS_DRAG_STATE,
+        reason="the drag-state reset is gated off below Qt 6.10; the remaining dock keeps its mid-drag size there",
+    )
     def test_main_tab_dragged_out_and_closed_redocks_in_place(
         self, offscreen_qapp
     ) -> None:
@@ -475,6 +481,8 @@ class TestRelayoutAfterDrag:
         dock = host.add_extra(1, QWidget(), "Extra")
         dock.setFloating(True)
         calls: list[object] = []
+        # The reset is version-gated; restoreState is stubbed here.
+        monkeypatch.setattr(dock_polish, "_QT_ARMS_DRAG_STATE", True)
         monkeypatch.setattr(host, "restoreState", lambda *a: calls.append(a))
         assert relayout_after_drag(host, host._all_docks()) is True
         assert len(calls) == 1
@@ -527,6 +535,8 @@ class TestRelayoutAfterDrag:
         anim.start()
         assert drag_animation_running(host._all_docks()) is True
         calls: list[object] = []
+        # The reset is version-gated; restoreState is stubbed here.
+        monkeypatch.setattr(dock_polish, "_QT_ARMS_DRAG_STATE", True)
         monkeypatch.setattr(host, "restoreState", lambda *a: calls.append(a))
         host._drag_watch.settle()
         assert calls == []
@@ -534,6 +544,32 @@ class TestRelayoutAfterDrag:
         assert drag_animation_running(host._all_docks()) is False
         host._drag_watch.settle()
         assert len(calls) == 1
+        _close(host, parent, offscreen_qapp)
+
+    def test_settle_ignores_animations_inside_the_dock_widgets(
+        self, offscreen_qapp, monkeypatch
+    ) -> None:
+        from PySide6.QtCore import QPropertyAnimation
+
+        from _pva.views.dock_polish import drag_animation_running
+
+        host, _main, parent = _build(offscreen_qapp)
+        body = QWidget()
+        child = QWidget(body)
+        dock = host.add_extra(1, body, "Extra")
+        dock.setFloating(True)
+        anim = QPropertyAnimation(child, b"geometry", child)
+        anim.setDuration(10_000)
+        anim.setEndValue(child.geometry().adjusted(0, 0, 50, 50))
+        anim.start()
+        assert anim.state() == QPropertyAnimation.State.Running
+        assert drag_animation_running(host._all_docks()) is False
+        calls: list[object] = []
+        monkeypatch.setattr(dock_polish, "_QT_ARMS_DRAG_STATE", True)
+        monkeypatch.setattr(host, "restoreState", lambda *a: calls.append(a))
+        host._drag_watch.settle()
+        assert len(calls) == 1
+        anim.stop()
         _close(host, parent, offscreen_qapp)
 
 
@@ -772,10 +808,17 @@ class TestPolish:
     def test_lone_docked_extra_gets_its_header(self, offscreen_qapp) -> None:
         host, _main, parent = _build(offscreen_qapp)
         dock = host.add_extra(1, QWidget(), "Extra")
-        # Split it away from the main dock's tab group so it stands alone,
-        # docked but untabbed -- the third of the three title-bar states.
-        host.splitDockWidget(host.main_dock, dock, Qt.Orientation.Vertical)
-        host._polish_tab_bars()
+        # A window that reports no tabified siblings stands in for a dock
+        # that is docked but untabbed -- the third of the three title-bar
+        # states (a real split reports its tab state a turn late on some Qt
+        # versions).
+        class _NoTabsWindow:
+            def tabifiedDockWidgets(self, _dock):  # noqa: N802 (Qt API)
+                return []
+
+        dock.setTitleBarWidget(dock.blank_title)
+        assert dock.titleBarWidget() is dock.blank_title
+        dock_polish.sync_title_bars(_NoTabsWindow(), host._all_docks())
         assert dock.titleBarWidget() is dock.header
         _close(host, parent, offscreen_qapp)
 
@@ -796,4 +839,36 @@ class TestPolish:
         dock.setFloating(True)
         host._polish_tab_bars()
         assert dock.titleBarWidget() is None
+        _close(host, parent, offscreen_qapp)
+
+
+class TestIndependentFloating:
+    def test_floating_viewport_dock_is_not_a_tool_window(self, offscreen_qapp) -> None:
+        host, _main, parent = _build(offscreen_qapp)
+        dock = host.add_extra(1, QWidget(), "Extra")
+        dock.setFloating(True)
+        host._polish_tab_bars()
+        kind = dock.windowFlags() & Qt.WindowType.WindowType_Mask
+        assert kind != Qt.WindowType.Tool
+        assert dock.isFloating()
+        _close(host, parent, offscreen_qapp)
+
+    def test_content_is_parked_around_the_flag_change(self, offscreen_qapp) -> None:
+        from _pva.views.dock_polish import free_floating_docks
+
+        host, _main, parent = _build(offscreen_qapp)
+        widget = QWidget()
+        dock = host.add_extra(1, widget, "Extra")
+        dock.setFloating(True)
+        # Qt created the dock as a Tool window; put it back so the
+        # change runs again with a recording hook around it.
+        dock.setWindowFlags(Qt.WindowType.Tool)
+        dock.show()
+        events: list[str] = []
+        real_detach, real_reattach = dock.detach_widget, dock.reattach_widget
+        dock.detach_widget = lambda: (events.append("detach"), real_detach())[1]
+        dock.reattach_widget = lambda: (events.append("reattach"), real_reattach())[1]
+        free_floating_docks(host._all_docks())
+        assert events == ["detach", "reattach"]
+        assert dock.widget() is widget
         _close(host, parent, offscreen_qapp)

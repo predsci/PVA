@@ -15,7 +15,6 @@ from _pva.base import (
     Graph,
     StackDataset,
     SurfaceDataset,
-    TopologyError,
 )
 from _pva.base.dataset import VECTOR_COMPONENTS
 from _pva.base.errors import EvaluationError
@@ -567,6 +566,60 @@ class TestClipSlicePlaneSphericalFrame:
         )
 
 
+class TestPlaneNormalPort:
+    @pytest.mark.parametrize("cls", [ClipPlaneNode, SlicePlaneNode])
+    def test_normal_port_declared(self, cls):
+        port = cls().port_catalog()["normal"]
+        assert port.optional and port.drives is None
+        assert port.shadows == ("normal", "normal_sph")
+        assert port.accepted == (Kind("primitive", "array"),)
+        assert port.doc
+
+    @staticmethod
+    def _build(cls, grid, *, space, frame=None, **params):
+        node = cls()
+        node.refresh_domains({"x": grid})
+        node.params.set("space", space)
+        node.params.set("origin", (1.5, 1.0, 2.0))
+        if frame is not None:
+            node.params.set("direction_frame", frame)
+        if cls is ClipPlaneNode:
+            node.params.set("invert", False)
+        for name, value in params.items():
+            node.params.set(name, value)
+        return node
+
+    @pytest.mark.parametrize("cls", [ClipPlaneNode, SlicePlaneNode])
+    @pytest.mark.parametrize(
+        "space, frame, typed",
+        [
+            ("cartesian", "cartesian", "normal"),
+            ("cartesian", "spherical", "normal_sph"),
+            ("spherical", None, "normal"),
+        ],
+    )
+    def test_wired_normal_matches_typed_equivalent(self, cls, space, frame, typed):
+        grid = scalar_grid()
+        triple = (0.3, 0.8, 0.5)
+        wired = self._build(cls, grid, space=space, frame=frame)
+        out_wired = wired.evaluate({"x": grid, "normal": Array(np.array(triple))})
+        reference = self._build(cls, grid, space=space, frame=frame, **{typed: triple})
+        out_typed = reference.evaluate({"x": grid})
+        assert out_wired.mesh.n_points == out_typed.mesh.n_points
+        np.testing.assert_allclose(
+            np.asarray(out_wired.mesh.points),
+            np.asarray(out_typed.mesh.points),
+            atol=1e-8,
+        )
+
+    @pytest.mark.parametrize("cls", [ClipPlaneNode, SlicePlaneNode])
+    def test_wrong_size_normal_fails(self, cls):
+        grid = scalar_grid()
+        node = self._build(cls, grid, space="cartesian", frame="cartesian")
+        with pytest.raises(EvaluationError, match="normal"):
+            node.evaluate({"x": grid, "normal": Array(np.array([1.0, 0.0]))})
+
+
 class TestNonPolyDataInputs:
     @pytest.mark.parametrize("cls", [DecimateNode, SmoothSurfaceNode])
     def test_extract_surface_runs_first_no_exception(self, cls):
@@ -804,15 +857,14 @@ class TestImplicitDemotion:
         graph.add_node(sin)
         graph.connect(src.id, sin.id, "x")  # must not raise
 
-    def test_connect_refuses_mesh_to_read_lps(self):
+    def test_connect_admits_mesh_to_read_lps_by_adaptation(self):
         read_cls = NODE_REGISTRY.get("Read").cls
         graph = Graph()
         src = MeshSource()
         read = read_cls()
         graph.add_node(src)
         graph.add_node(read)
-        with pytest.raises(TopologyError):
-            graph.connect(src.id, read.id, "lps")
+        graph.connect(src.id, read.id, "lps")  # adapts: the mesh's points
 
 
 # ---------------------------------------------------------------------------

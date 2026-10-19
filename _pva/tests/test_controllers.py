@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from astropy import units as u
 
 from _pva.base.engines.abc import Engine
 from _pva.base import FieldLines
@@ -44,7 +45,8 @@ from _pva.base.nodes.holders import (
 )
 from _pva.base.nodes.plotter import PlotterNode, RTPPlotterNode, XYZPlotterNode
 from _pva.base.nodes.generators import SpacecraftNode, TracerNode, VectorFieldNode
-from _pva.base.picking import PickHits
+from _pva.base.dataset import StackDataset
+from _pva.base.picking import MeshPick, PickHits
 from _pva.base.nodes.readers import MASFileNode
 from _pva.base.nodes.leaves import (
     CameraNode,
@@ -173,6 +175,13 @@ class TapNode(FunctionNode):
         return inputs["x"]
 
 
+class NumberOnlyNode(TapNode):
+    """A tap whose single port takes only ``primitive(number)``."""
+
+    def declare_ports(self):
+        return (Port("x", (Kind("primitive", "number"),)),)
+
+
 class MultiFn(FunctionNode):
     """``[xs: primitive*] -> primitive(number)``: unlimited fan-in
     (the Plotter's ``scene`` port shape) -- test fodder for
@@ -224,6 +233,13 @@ class StubPlot(_BaseStubPlot):
 
     def evaluate(self, inputs: dict[str, object]) -> dict:
         return {"node": self.id, "payload": inputs.get("in")}
+
+
+class SpecPlot(_BaseStubPlot):
+    """A PlotNode that evaluates to a real RenderSpec."""
+
+    def evaluate(self, inputs: dict[str, object]) -> RenderSpec:
+        return RenderSpec(node_id=self.id, call="add_2d_slice", data=None)
 
 
 class InterruptibleEngine(StubEngine):
@@ -388,6 +404,15 @@ class TestGuard:
         with pytest.raises(RuntimeError):
             controller.guard(lambda: (_ for _ in ()).throw(RuntimeError("bug")))
 
+    def test_log_warning_appends_a_warning_record(self, rig: Rig) -> None:
+        (src,) = rig.add(ArraySource())
+        controller = Controller(rig.model, rig.terminal)
+        controller.log("warning", "heads up", node_id=src)
+        (record,) = rig.terminal.records()
+        assert record.severity == "warning"
+        assert record.node_id == src
+        assert record.message == "heads up"
+
     def test_no_terminal_is_silent(self) -> None:
         controller = Controller()
 
@@ -436,7 +461,7 @@ class TestDemandRoots:
     def test_evaluate_now_one_shot_consumed(self, rig: Rig) -> None:
         src, _, plot = plot_chain(rig)
         seen: list[list[int]] = []
-        rig.scheduler._evaluate_override = lambda roots, cancel=None, on_payload=None: (
+        rig.scheduler._evaluate_override = lambda roots, cancel=None, on_payload=None, on_node_start=None: (
             seen.append(list(roots)),
             PassResult(),
         )[1]
@@ -610,7 +635,7 @@ class TestSchedulerPasses:
 
         # Pass 1: canceled before the root ever reaches root_payloads
         # (the double already accepts on_payload=None).
-        rig.scheduler._evaluate_override = lambda roots, cancel=None, on_payload=None: (
+        rig.scheduler._evaluate_override = lambda roots, cancel=None, on_payload=None, on_node_start=None: (
             PassResult(canceled=True)
         )
         rig.scheduler.request_pass()
@@ -635,7 +660,7 @@ class TestSchedulerPasses:
         # Same precondition as the stuck-pending test: clean, uncached.
         rig.scheduler.request_pass()
         assert not plot.dirty and not plot.has_cache
-        rig.scheduler._evaluate_override = lambda roots, cancel=None, on_payload=None: (
+        rig.scheduler._evaluate_override = lambda roots, cancel=None, on_payload=None, on_node_start=None: (
             PassResult(canceled=True)
         )
         rig.scheduler.request_pass()
@@ -839,75 +864,46 @@ class FakeScene:
 
 
 class TestFeedbackRelay:
-    def test_pass_completed_fails_nodes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_pass_completed_fails_nodes(self) -> None:
         feedback = FakeFeedback()
         scene = FakeScene(in_graph_ids=())
         relay = FeedbackRelay(scene, feedback)
-        monkeypatch.setattr(
-            "_pva.controllers.feedback.QTimer.singleShot", lambda ms, cb: cb()
-        )
         result = PassResult(failed={7: "boom", 8: "bang"})
         relay.pass_completed(result, (7, 8))
         assert feedback.failed == [7, 8]
 
-    def test_evaluated_nodes_flash_capped_at_flash_cap(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_pass_completed_does_not_replay_evaluated_nodes(self) -> None:
         feedback = FakeFeedback()
-        scene = FakeScene(in_graph_ids=())
-        relay = FeedbackRelay(scene, feedback, flash_cap=2)
-        fired: list[object] = []
-        monkeypatch.setattr(
-            "_pva.controllers.feedback.QTimer.singleShot",
-            lambda ms, cb: fired.append(cb),
-        )
-        result = PassResult(evaluated=[1, 2, 3])
-        relay.pass_completed(result, (1, 2, 3))
-        assert len(fired) == 2  # capped, not one per evaluated node
-        for cb in fired:
-            cb()
-        assert feedback.began == [1, 2]
-        assert feedback.completed == [1, 2]
-
-    def test_flash_skips_a_node_no_longer_on_the_canvas(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        feedback = FakeFeedback()
-        scene = FakeScene(in_graph_ids=())
-        scene.missing_item_ids = {1}
-        relay = FeedbackRelay(scene, feedback)
-        fired: list[object] = []
-        monkeypatch.setattr(
-            "_pva.controllers.feedback.QTimer.singleShot",
-            lambda ms, cb: fired.append(cb),
-        )
-        relay.pass_completed(PassResult(evaluated=[1]), (1,))
-        fired[0]()
-        assert feedback.began == []  # node_item(1) is None: skipped
+        relay = FeedbackRelay(FakeScene(in_graph_ids=()), feedback)
+        relay.pass_completed(PassResult(evaluated=[1, 2, 3]), (1, 2, 3))
+        assert feedback.began == []  # the per-node "started" feed owns this
         assert feedback.completed == []
 
-    def test_no_evaluated_nodes_completes_the_active_dash(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_pass_completed_completes_the_active_node(self) -> None:
         feedback = FakeFeedback()
         feedback.state.active = 42
-        scene = FakeScene(in_graph_ids=())
-        relay = FeedbackRelay(scene, feedback)
-        monkeypatch.setattr(
-            "_pva.controllers.feedback.QTimer.singleShot", lambda ms, cb: cb()
-        )
-        relay.pass_completed(PassResult(), ())
+        relay = FeedbackRelay(FakeScene(in_graph_ids=()), feedback)
+        relay.pass_completed(PassResult(evaluated=[41, 42]), ())
         assert feedback.completed == [42]
 
-    def test_node_state_pending_begins_the_dash_only_when_idle(self) -> None:
+    def test_pass_completed_without_an_active_node_completes_nothing(self) -> None:
+        feedback = FakeFeedback()
+        relay = FeedbackRelay(FakeScene(in_graph_ids=()), feedback)
+        relay.pass_completed(PassResult(), ())
+        assert feedback.completed == []
+
+    def test_node_state_started_begins_each_node(self) -> None:
+        feedback = FakeFeedback()
+        relay = FeedbackRelay(FakeScene(in_graph_ids=()), feedback)
+        relay.node_state(5, "started")
+        relay.node_state(6, "started")  # per-node hand-off: no idle gate
+        assert feedback.began == [5, 6]
+
+    def test_node_state_ignores_pending_and_other_actions(self) -> None:
         feedback = FakeFeedback()
         relay = FeedbackRelay(FakeScene(in_graph_ids=()), feedback)
         relay.node_state(5, "pending")
-        assert feedback.began == [5]
-        feedback.began.clear()
-        relay.node_state(6, "pending")  # a dash is already active: no-op
-        assert feedback.began == []
-        relay.node_state(5, "clear")  # non-"pending" actions never begin
+        relay.node_state(5, "clear")
         assert feedback.began == []
 
     def test_node_dirtied_forwards_to_feedback(self) -> None:
@@ -916,15 +912,10 @@ class TestFeedbackRelay:
         relay.node_dirtied(3)
         assert feedback.dirtied == [3]
 
-    def test_payload_boxes_fed_for_in_graph_ids_only(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_payload_boxes_fed_for_in_graph_ids_only(self) -> None:
         feedback = FakeFeedback()
         scene = FakeScene(in_graph_ids=(1,))  # 2 is evaluated but gone
         relay = FeedbackRelay(scene, feedback)
-        monkeypatch.setattr(
-            "_pva.controllers.feedback.QTimer.singleShot", lambda ms, cb: cb()
-        )
         result = PassResult(
             evaluated=[1, 2], summaries={1: "summary-1", 2: "summary-2"}
         )
@@ -1006,9 +997,10 @@ class TestRebindThroughDispatch:
 
 
 # ---------------------------------------------------------------------------
-# Slow-node terminal warning (PassDispatch._arm_slow_timer): a
-# 'pending' node state arms a single-shot timer, read live from
-# evaluation.slow_warning; 'clear' / 'refresh' cancel it.
+# Slow-computation terminal warning (PassDispatch._arm_slow_timer): a
+# 'started' node state arms a single-shot timer for that node, read
+# live from evaluation.slow_warning; 'clear' / 'refresh' for it and
+# pass completion cancel it.
 # ---------------------------------------------------------------------------
 
 
@@ -1048,14 +1040,11 @@ class FakeTimer:
             self._slot()
 
 
-class TestSlowPassWarning:
-    """A pass's dirty demanded closure is marked ``'pending'`` all at
-    once at pass start and cleared only as the result is applied
-    (worker.py's module docstring, "Node runtime states"): the timer
-    is per-*pass*, not per-node -- one node's ``'pending'`` arms it,
-    every further ``'pending'`` before it fires just joins the same
-    pass's still-pending set, and it is dropped (fired or not) the
-    moment the pass completes."""
+class TestSlowNodeWarning:
+    """The worker reports ``'started'`` when a node begins computing;
+    the dispatch arms one per-node single-shot timer (a later node's
+    start replaces it) and, if it fires, logs one ``warning`` naming
+    that node."""
 
     def _rig_with_settings(self, **overrides) -> tuple[Rig, list[FakeTimer]]:
         timers: list[FakeTimer] = []
@@ -1072,91 +1061,174 @@ class TestSlowPassWarning:
         self._settings = settings
         return rig, timers
 
-    def test_slow_pass_warning_logged_once_after_threshold(
+    def _patched(self, monkeypatch, **overrides):
+        rig, timers = self._rig_with_settings(**overrides)
+        monkeypatch.setattr(dispatch_mod, "get_settings", lambda: self._settings)
+        return rig, timers
+
+    def test_started_arms_a_timer_at_the_threshold(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        rig, timers = self._rig_with_settings(**{"evaluation.slow_warning": 12.0})
-        monkeypatch.setattr(dispatch_mod, "get_settings", lambda: self._settings)
-        ids = rig.add(ArraySource(), ArraySource(), ArraySource())
-        titles = ["Source A", "Source B", "Source C"]
-        for nid, title in zip(ids, titles, strict=True):
-            rig.model.node_model(nid).title = title
-
-        for nid in ids:
-            rig.dispatch._relay_state(nid, "pending")
-        assert len(timers) == 1  # one timer for the whole pass
-        assert timers[0].interval == 12000
-
-        timers[0].fire()
-        records = rig.terminal.records()
-        assert len(records) == 1  # exactly one warning for the pass
-        record = records[0]
-        assert record.node_id is None  # a pass-level message
-        assert "3 node(s) still pending" in record.message
-        for title in titles:
-            assert title in record.message
-        assert "12 s" in record.message
-        assert "tracer times out" not in record.message
-
-    def test_slow_pass_timer_cancelled_when_pass_completes(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        rig, timers = self._rig_with_settings(**{"evaluation.slow_warning": 5.0})
-        monkeypatch.setattr(dispatch_mod, "get_settings", lambda: self._settings)
-        ids = rig.add(ArraySource(), ArraySource())
-
-        for nid in ids:
-            rig.dispatch._relay_state(nid, "pending")
+        rig, timers = self._patched(monkeypatch, **{"evaluation.slow_warning": 3.0})
+        (nid,) = rig.add(ArraySource())
+        rig.dispatch._relay_state(nid, "started")
+        assert len(timers) == 1
+        assert timers[0].interval == 3000
         assert timers[0].running is True
 
+    def test_started_sets_the_evaluating_runtime_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig, _timers = self._patched(monkeypatch, **{"evaluation.slow_warning": 3.0})
+        (nid,) = rig.add(ArraySource())
+        rig.dispatch._relay_state(nid, "started")
+        assert rig.model.node_model(nid).runtime_state == "evaluating"
+        rig.dispatch._relay_state(nid, "clear")
+        assert rig.model.node_model(nid).runtime_state is None
+
+    def test_a_second_started_replaces_the_first_timer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig, timers = self._patched(monkeypatch, **{"evaluation.slow_warning": 3.0})
+        first, second = rig.add(ArraySource(), ArraySource())
+        rig.dispatch._relay_state(first, "started")
+        rig.dispatch._relay_state(second, "started")
+        assert len(timers) == 2
+        assert timers[0].running is False
+        assert timers[1].running is True
+
+    def test_firing_logs_one_warning_naming_the_node(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig, timers = self._patched(monkeypatch, **{"evaluation.slow_warning": 3.0})
+        _a, b = rig.add(ArraySource(), ArraySource())
+        rig.model.node_model(b).title = "Slow Reader"
+        rig.dispatch._relay_state(b, "started")
+        timers[0].fire()
+        (record,) = rig.terminal.records()
+        assert record.severity == "warning"
+        assert record.node_id == b
+        assert record.title == "Slow Reader"
+        assert "Slow Reader" in record.message
+        assert "still computing after 3 s" in record.message
+        assert "may take a moment" in record.message
+        assert "tracer times out" not in record.message
+
+    def test_a_fired_timer_does_not_refire(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig, timers = self._patched(monkeypatch, **{"evaluation.slow_warning": 3.0})
+        (nid,) = rig.add(ArraySource())
+        rig.dispatch._relay_state(nid, "started")
+        timers[0].fire()
+        timers[0].fire()
+        assert len(rig.terminal.records()) == 1
+        assert len(timers) == 1
+
+    def test_trace_node_message_carries_the_tracer_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig, timers = self._patched(
+            monkeypatch, **{"evaluation.slow_warning": 3.0, "tracer.timeout": 45.0}
+        )
+        (nid,) = rig.add(TracerNode())
+        rig.dispatch._relay_state(nid, "started")
+        timers[0].fire()
+        assert "the tracer times out after 45 s" in rig.terminal.records()[0].message
+
+    @pytest.mark.parametrize("action", ["clear", "refresh"])
+    def test_clear_or_refresh_of_the_armed_node_cancels_the_timer(
+        self, monkeypatch: pytest.MonkeyPatch, action: str
+    ) -> None:
+        rig, timers = self._patched(monkeypatch, **{"evaluation.slow_warning": 3.0})
+        a, b = rig.add(ArraySource(), ArraySource())
+        rig.dispatch._relay_state(b, "started")
+        rig.dispatch._relay_state(a, action)  # another node: timer stays
+        assert timers[0].running is True
+        rig.dispatch._relay_state(b, action)
+        assert timers[0].running is False
+        timers[0].fire()
+        assert rig.terminal.records() == ()
+
+    def test_pass_completion_cancels_the_timer(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rig, timers = self._patched(monkeypatch, **{"evaluation.slow_warning": 3.0})
+        (nid,) = rig.add(ArraySource())
+        rig.dispatch._relay_state(nid, "started")
         rig.dispatch._relay_pass(PassResult(), ())
         assert timers[0].running is False
-
-        timers[0].fire()  # a no-op: fire() only runs while .running
-        assert rig.terminal.records() == ()
-
-    def test_slow_pass_timer_cancelled_when_all_nodes_clear(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        rig, timers = self._rig_with_settings(**{"evaluation.slow_warning": 5.0})
-        monkeypatch.setattr(dispatch_mod, "get_settings", lambda: self._settings)
-        ids = rig.add(ArraySource(), ArraySource())
-
-        for nid in ids:
-            rig.dispatch._relay_state(nid, "pending")
-        rig.dispatch._relay_state(ids[0], "clear")
-        assert timers[0].running is True  # one node is still pending
-
-        rig.dispatch._relay_state(ids[1], "refresh")
-        assert timers[0].running is False  # the set emptied: cancelled early
-
         timers[0].fire()
         assert rig.terminal.records() == ()
 
-    def test_slow_pass_warning_disabled_at_zero(
+    def test_threshold_zero_arms_nothing(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        rig, timers = self._rig_with_settings(**{"evaluation.slow_warning": 0.0})
-        monkeypatch.setattr(dispatch_mod, "get_settings", lambda: self._settings)
+        rig, timers = self._patched(monkeypatch, **{"evaluation.slow_warning": 0.0})
         (nid,) = rig.add(ArraySource())
-
-        rig.dispatch._relay_state(nid, "pending")
+        rig.dispatch._relay_state(nid, "started")
         assert timers == []
+        assert rig.model.node_model(nid).runtime_state == "evaluating"
 
-    def test_slow_pass_warning_mentions_tracer_timeout_when_a_trace_node_is_pending(
-        self, monkeypatch: pytest.MonkeyPatch
+    def test_scheduler_reports_started_for_every_computing_node(
+        self, rig: Rig
     ) -> None:
-        rig, timers = self._rig_with_settings(
-            **{"evaluation.slow_warning": 10.0, "tracer.timeout": 45.0}
-        )
-        monkeypatch.setattr(dispatch_mod, "get_settings", lambda: self._settings)
-        ids = rig.add(ArraySource(), TracerNode())
+        src, tap, plot = plot_chain(rig)
+        states: list[tuple[int, str]] = []
+        previous = rig.scheduler.on_node_state
 
-        for nid in ids:
-            rig.dispatch._relay_state(nid, "pending")
-        timers[0].fire()
-        record = rig.terminal.records()[0]
-        assert "tracer times out after 45 s" in record.message
+        def record(nid: int, action: str) -> None:
+            previous(nid, action)
+            states.append((nid, action))
+
+        rig.scheduler.on_node_state = record
+        rig.scheduler.request_pass()
+        started = [nid for nid, action in states if action == "started"]
+        assert started == [src.id, tap.id, plot.id]
+        first_started = states.index((src.id, "started"))
+        assert all(
+            states.index((nid, "pending")) < first_started
+            for nid in (src.id, tap.id, plot.id)
+        )
+
+
+class TestQuietPortWiring:
+    def test_edge_hooks_refresh_the_visible_ports(self, rig: Rig) -> None:
+        from _pva.base.nodes.leaves import PlotNode
+        from _pva.base.nodes.primitives import ManualArrayNode
+
+        editing = GraphEditingController(rig.model, rig.terminal)
+        editing.attach()
+        plot_id = rig.model.add_node(PlotNode())
+        src_id = rig.model.add_node(ManualArrayNode())
+        node_model = rig.model.node_model(plot_id)
+        fired: list[int] = []
+        node_model.portsChanged.connect(lambda: fired.append(1))
+        assert node_model.visible_inputs() == ("in",)
+        rig.graph.connect(src_id, plot_id, "colors")
+        editing._on_edge_added(rig.graph.producers(plot_id)[0])
+        assert node_model.visible_inputs() == ("in", "colors")
+        assert len(fired) == 1
+        edge = rig.graph.disconnect(plot_id, "colors")
+        editing._on_edge_removed(edge)
+        assert node_model.visible_inputs() == ("in",)
+        assert len(fired) == 2
+
+    def test_unpinning_a_connected_quiet_port_disconnects_first(
+        self, rig: Rig
+    ) -> None:
+        from _pva.base.nodes.leaves import PlotNode
+        from _pva.base.nodes.primitives import ManualArrayNode
+
+        editing = GraphEditingController(rig.model, rig.terminal)
+        editing.attach()
+        plot_id = rig.model.add_node(PlotNode())
+        src_id = rig.model.add_node(ManualArrayNode())
+        assert editing.set_port_exposed(plot_id, "colors", True) is True
+        rig.graph.connect(src_id, plot_id, "colors")
+        assert editing.set_port_exposed(plot_id, "colors", False) is True
+        assert rig.graph.producers(plot_id) == []
+        assert not rig.graph.node(plot_id).is_exposed("colors")
 
 
 class TestDeepCopyBusyGuard:
@@ -1283,8 +1355,98 @@ class TestFetchWarnings:
         rig.add(src, warn)
         rig.model.connect(src.id, warn.id, "x")
         rig.scheduler.evaluate_now(warn.id)
-        infos = [r for r in rig.terminal.records() if r.severity == "info"]
-        assert any("clamped t0" in r.message and r.node_id == warn.id for r in infos)
+        warnings = [r for r in rig.terminal.records() if r.severity == "warning"]
+        assert any("clamped t0" in r.message and r.node_id == warn.id for r in warnings)
+
+
+class NoteNode(FunctionNode):
+    """Stand-in for a directory-set reader: reports the file it "read"
+    through ``last_time_step`` (read duck-typed by the
+    scheduler)."""
+
+    def __init__(self, title: str | None = None) -> None:
+        from _pva.base.timeaxis import TimeStepNote
+
+        self.sequence = 2045
+        self.last_time_step = None
+        self._note_type = TimeStepNote
+        super().__init__(title)
+
+    def declare_ports(self):
+        return (Port("x", (Kind("primitive"), Kind("dataset"))),)
+
+    def output_kind(self) -> Kind:
+        return Kind("primitive", "array")
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        note = self._note_type(
+            files=(f"br{self.sequence:06d}.h5",),
+            sequence=self.sequence,
+            iso="2024-03-29T14:00:00",
+        )
+        self.last_time_step = note
+        return inputs["x"]
+
+
+class FilesNode(FunctionNode):
+    """Stand-in for a file-reading node: reports its files through the
+    duck-typed ``used_files`` (read by the scheduler)."""
+
+    def __init__(self, title: str | None = None, *, fail: bool = False) -> None:
+        self._fail_files = fail
+        super().__init__(title)
+
+    def declare_ports(self):
+        return (Port("x", (Kind("primitive"), Kind("dataset"))),)
+
+    def output_kind(self) -> Kind:
+        return Kind("primitive", "array")
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return inputs["x"]
+
+    def used_files(self):
+        if self._fail_files:
+            raise RuntimeError("boom")
+        return [("file", "/data/br000001.h5")]
+
+
+class TestFilesInUse:
+    def test_files_ride_the_pass_result_into_the_metrics_snapshot(
+        self, rig: Rig
+    ) -> None:
+        src, node = ArraySource(), FilesNode()
+        rig.add(src, node)
+        rig.model.connect(src.id, node.id, "x")
+        rig.scheduler.evaluate_now(node.id)
+        result, _ = rig.results[-1]
+        assert result.files[node.id] == (("file", "/data/br000001.h5"),)
+        assert src.id not in result.files  # no used_files hook
+        rig.metrics.set_selection(node.id)
+        assert rig.metrics.snapshot()["selected_files"] == (
+            ("file", "/data/br000001.h5"),
+        )
+
+    def test_a_raising_hook_logs_an_error_and_is_omitted(self, rig: Rig) -> None:
+        src, node = ArraySource(), FilesNode(fail=True)
+        rig.add(src, node)
+        rig.model.connect(src.id, node.id, "x")
+        rig.scheduler.evaluate_now(node.id)
+        result, _ = rig.results[-1]
+        assert node.id not in result.files
+        assert node.id in result.summaries  # the summary is unaffected
+        assert any("files in use failed" in r.message for r in rig.errors())
+
+
+class TestTimeStepFeedback:
+    def test_collect_appends_time_step_to_caption(self, rig: Rig) -> None:
+        src, node = ArraySource(), NoteNode()
+        rig.add(src, node)
+        rig.model.connect(src.id, node.id, "x")
+        rig.scheduler.evaluate_now(node.id)
+        result, _ = rig.results[-1]
+        summary = result.summaries[node.id]
+        assert summary.caption.endswith(" \u00b7 #2045")
 
 
 # ---------------------------------------------------------------------------
@@ -1579,7 +1741,6 @@ class TestEditingAddNode:
     ) -> None:
         seed = {
             "position": (5.0, 0.5, 1.0),
-            "up": (1.0, 0.0, 0.0),
             "p_angle": 12.5,
             "focus_mode": "los",
             "focal": (3.0, 0.1, 0.2),
@@ -1670,11 +1831,11 @@ class TestEditingAddNode:
     def test_add_node_seeding_converts_a_non_blank_default_value(
         self, rig: Rig, editing: GraphEditingController, settings
     ) -> None:
-        """Spherical Grid's ``dt``/``dp`` default to 5 degrees -- under
+        """Spherical Wedge's ``dt``/``dp`` default to 5 degrees -- under
         ``units.angle="rad"`` the seeded unit switch must carry the
         value along (~0.08727 rad), not just relabel 5.0 as radians."""
         settings.set("units.angle", "rad")
-        node_id = editing.add_node("Spherical Grid")
+        node_id = editing.add_node("Spherical Wedge")
         node = rig.graph.node(node_id)
         assert node.params["dt"].unit == "rad"
         assert node.params["dt"].value == pytest.approx(0.08727, rel=1e-3)
@@ -2063,10 +2224,17 @@ class TestValidateConnect:
         rig.add(src, tap)
         assert editing.validate_connect(src.id, tap.id, "x") == (True, "")
 
+    def test_array_onto_number_only_port_is_legal(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        src, tap = ArraySource(), NumberOnlyNode()
+        rig.add(src, tap)
+        assert editing.validate_connect(src.id, tap.id, "x") == (True, "")
+
     def test_kind_mismatch(self, rig: Rig, editing: GraphEditingController) -> None:
-        num, tap = ValueNode(), TapNode()
-        rig.add(num, tap)
-        ok, reason = editing.validate_connect(num.id, tap.id, "x")
+        fsrc, tap = FileSource(), TapNode()
+        rig.add(fsrc, tap)
+        ok, reason = editing.validate_connect(fsrc.id, tap.id, "x")
         assert not ok and "kind mismatch" in reason
 
     def test_file_rule(self, rig: Rig, editing: GraphEditingController) -> None:
@@ -2601,9 +2769,7 @@ class TestEditingCopy:
         tracer.params.set("cubic_", True)  # a sparse mapfl override
         copy_id = editing.duplicate_shallow(tracer.id)
         copy = rig.graph.node(copy_id)
-        # "time_mode"'s own non-blank default ("index") is a declared
-        # forwarded entry alongside the changed passthrough override.
-        assert copy.params.forwarded() == {"cubic_": True, "time_mode": "index"}
+        assert copy.params.forwarded() == {"cubic_": True}
         assert copy.params.forwarded() == tracer.params.forwarded()
 
     def test_deep_copy_of_cached_node_snapshots_the_payload(
@@ -3072,6 +3238,140 @@ class TestEditingGroups:
         assert editing.move_group(gid, 0.0, 0.0) is True
         assert moved == []
         assert rig.model.node_model(sid).position == (3.0, 4.0)
+
+    def _nudge_rig(self, rig: Rig, editing: GraphEditingController, count: int = 3):
+        from _pva.base.nodes.primitives import NumberNode
+        from _pva.controllers.history import HistoryController
+
+        nodes = [NumberNode() for _ in range(count)]
+        rig.add(*nodes)
+        for i, node in enumerate(nodes):
+            rig.model.node_model(node.id).set_position(10.0 * i, 20.0 * i)
+        session = SessionController(rig.model, rig.terminal)
+        history = HistoryController(rig.model, session, rig.terminal)
+        editing.history = history
+        return nodes, history
+
+    def test_place_port_input_changes_side_with_an_undo_entry(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        _nodes, history = self._nudge_rig(rig, editing, 0)
+        (apply_id,) = rig.add(ApplyNode())
+        model = rig.model.node_model(apply_id)
+        before = model.effective_input_side("x")
+        side = "top" if before != "top" else "bottom"
+        assert editing.place_port(apply_id, "input", "x", side) is True
+        assert model.effective_input_side("x") == side
+        assert model.effective_input_side("operand") == before
+        history.undo()
+        assert model.effective_input_side("x") == before
+
+    def test_place_port_output_keeps_overrides(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        self._nudge_rig(rig, editing, 0)
+        (apply_id,) = rig.add(ApplyNode())
+        model = rig.model.node_model(apply_id)
+        editing.place_port(apply_id, "input", "x", "top")
+        assert editing.place_port(apply_id, "output", "out", "bottom") is True
+        assert model.output_side == "bottom"
+        assert model.port_sides == {"x": "top"}
+
+    def test_place_port_bad_role_is_guarded(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        (apply_id,) = rig.add(ApplyNode())
+        assert editing.place_port(apply_id, "component", "x", "top") is False
+        assert rig.errors()
+
+    def test_move_selection_shifts_selected_only(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        (a, b, other), _history = self._nudge_rig(rig, editing)
+        rig.model.select_many([a.id, b.id])
+        assert editing.move_selection(1.0, -2.0) is True
+        assert rig.model.node_model(a.id).position == (1.0, -2.0)
+        assert rig.model.node_model(b.id).position == (11.0, 18.0)
+        assert rig.model.node_model(other.id).position == (20.0, 40.0)
+
+    def test_move_selection_empty_records_nothing(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        (a, _b, _c), history = self._nudge_rig(rig, editing)
+        rig.model.select_many([])
+        assert editing.move_selection(1.0, 0.0) is True
+        assert rig.model.node_model(a.id).position == (0.0, 0.0)
+        assert not history.can_undo
+
+    def test_move_selection_zero_delta_records_nothing(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        (a, _b, _c), history = self._nudge_rig(rig, editing)
+        rig.model.select_many([a.id])
+        assert editing.move_selection(0.0, 0.0) is True
+        assert rig.model.node_model(a.id).position == (0.0, 0.0)
+        assert not history.can_undo
+
+    def test_move_selection_whole_group_moves_every_member(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        (a, b, other), _history = self._nudge_rig(rig, editing)
+        inner = rig.model.add_group("Inner", [b.id])
+        rig.model.add_group("Outer", [a.id], children=[inner])
+        rig.model.select_many([a.id, b.id])
+        assert editing.move_selection(5.0, 5.0) is True
+        assert rig.model.node_model(a.id).position == (5.0, 5.0)
+        assert rig.model.node_model(b.id).position == (15.0, 25.0)
+        assert rig.model.node_model(other.id).position == (20.0, 40.0)
+
+    def test_move_selection_never_dirties(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        (a, _b, _c), _history = self._nudge_rig(rig, editing)
+        rig.graph.node(a.id).mark_clean()
+        rig.model.select_many([a.id])
+        dirtied: list[int] = []
+        rig.model.nodeDirtied.connect(dirtied.append)
+        assert editing.move_selection(1.0, 1.0) is True
+        assert dirtied == []
+        assert rig.graph.node(a.id).dirty is False
+
+    def test_move_selection_burst_coalesces_into_one_entry(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        (a, b, _c), history = self._nudge_rig(rig, editing)
+        rig.model.select_many([a.id])
+        for _ in range(3):
+            assert editing.move_selection(1.0, 0.0) is True
+        assert rig.model.node_model(a.id).position == (3.0, 0.0)
+        assert history.undo_label == "Move"
+        history.undo()
+        assert not history.can_undo  # exactly one entry
+        assert rig.model.node_model(a.id).position == (0.0, 0.0)
+
+    def test_move_selection_new_selection_or_interleaved_edit_starts_new_entry(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        (a, b, _c), history = self._nudge_rig(rig, editing)
+        rig.model.select_many([a.id])
+        editing.move_selection(1.0, 0.0)
+        rig.model.select_many([b.id])
+        editing.move_selection(1.0, 0.0)
+        history.undo()
+        assert history.can_undo  # the first selection's entry remains
+        history.undo()
+        assert not history.can_undo
+
+        history.clear()
+        rig.model.select_many([a.id])
+        editing.move_selection(1.0, 0.0)
+        editing._record("Other")  # an unrelated recorded edit
+        editing.move_selection(1.0, 0.0)
+        labels = []
+        while history.can_undo:
+            labels.append(history.undo_label)
+            history.undo()
+        assert labels.count("Move") == 2
 
     def test_set_group_port_sides_valid_illegal_unknown(
         self, rig: Rig, editing: GraphEditingController
@@ -3636,6 +3936,28 @@ class TestOnPassCompleted:
 
         assert tap.id in result.evaluated
         assert seen == []  # note unchanged (still None) -- no re-render
+
+    def test_new_time_step_does_not_rerender_pane(
+        self, rig: Rig, editing: GraphEditingController
+    ) -> None:
+        """A pass landing on a different file leaves the form alone --
+        the resolved file reaches the Terminal and the node card, never
+        a rebuild of the editors (a stepped time field keeps focus)."""
+        src, node = ArraySource(), NoteNode()
+        rig.add(src, node)
+        rig.model.connect(src.id, node.id, "x")
+        rig.graph.evaluate([node.id])
+        rig.model.select(node.id)
+        model_before = editing.current_params
+        seen: list[object] = []
+        editing.on_current_params = seen.append
+
+        node.sequence = 2046
+        rig.graph.mark_dirty(node.id)
+        result = rig.graph.evaluate([node.id])
+        editing.on_pass_completed(result, (node.id,))
+        assert seen == []
+        assert editing.current_params is model_before
 
 
 class TestStaleComponentEdges:
@@ -4540,6 +4862,18 @@ class TestViewportControllerModeHint:
         assert vc.owns_widget(dock)
         assert not vc.owns_widget(object())
 
+    def test_plotter_for_widget_maps_main_and_docked(self, rig: Rig) -> None:
+        (main_id,) = rig.add(XYZPlotterNode())
+        rig.graph.main_plotter_id = main_id
+        vc = ViewportController(rig.model, rig.terminal)
+        main = RecordingViewport()
+        dock = RecordingViewport()
+        vc.viewport = main
+        vc.viewports[7] = dock
+        assert vc.plotter_for_widget(main) == main_id
+        assert vc.plotter_for_widget(dock) == 7
+        assert vc.plotter_for_widget(object()) is None
+
     def test_owns_widget_false_when_nothing_registered(self, rig: Rig) -> None:
         vc = ViewportController(rig.model, rig.terminal)
         assert not vc.owns_widget(object())
@@ -4849,7 +5183,31 @@ class TestViewportControllerEvents:
         stack = result.root_payloads[holder_id]
         np.testing.assert_array_equal(stack.values["hit"].value, [0])
 
-    def test_pick_mesh_firing_carries_hit_per_point(self, rig: Rig) -> None:
+    @pytest.mark.parametrize("plotter_cls", [XYZPlotterNode, RTPPlotterNode])
+    def test_pick_mesh_firing_carries_the_source_dataset_itself(
+        self, rig: Rig, plotter_cls: type
+    ) -> None:
+        (plotter_id,) = rig.add(plotter_cls())
+        (holder_id,) = rig.add(PickMeshHolder())
+        rig.model.connect(plotter_id, holder_id, "event", src_port="pick_mesh")
+        rig.graph.node(holder_id).params.set("active", True)
+        node = rig.graph.node(plotter_id)
+        viewport = RecordingViewport()
+        vc = ViewportController(rig.model, rig.terminal, request_pass=lambda: None)
+        vc.apply_plotter_settings(node, viewport)
+        _mode, callback, _options, _target = viewport.pick_chords["none"]
+        source = StackDataset(
+            u.Quantity([1.0, 2.0], u.R_sun),
+            u.Quantity([0.5, 0.6], u.rad),
+            u.Quantity([0.1, 0.2], u.rad),
+        )
+        callback(MeshPick(7, source))
+        result = rig.graph.evaluate([holder_id])
+        assert result.root_payloads[holder_id] is source
+
+    def test_pick_mesh_ignores_a_non_mesh_pick_payload_with_a_warning(
+        self, rig: Rig
+    ) -> None:
         (plotter_id,) = rig.add(XYZPlotterNode())
         (holder_id,) = rig.add(PickMeshHolder())
         rig.model.connect(plotter_id, holder_id, "event", src_port="pick_mesh")
@@ -4859,13 +5217,13 @@ class TestViewportControllerEvents:
         vc = ViewportController(rig.model, rig.terminal, request_pass=lambda: None)
         vc.apply_plotter_settings(node, viewport)
         _mode, callback, _options, _target = viewport.pick_chords["none"]
-        hits = PickHits.concatenate(
-            [[[1.0, 0.0, 0.0], [1.1, 0.0, 0.0]], [[2.0, 0.0, 0.0]]]
-        )
-        callback(hits)
-        result = rig.graph.evaluate([holder_id])
-        stack = result.root_payloads[holder_id]
-        np.testing.assert_array_equal(stack.values["hit"].value, [0, 0, 1])
+        before = len(rig.terminal.records())
+        callback(np.zeros((3, 3)))
+        records = rig.terminal.records()[before:]
+        (record,) = records
+        assert record.severity == "warning"
+        assert "ndarray" in record.message
+        assert not rig.graph.node(holder_id).has_cache
 
     def test_log_pick_reports_the_nearest_hit_and_the_extra_count(
         self, rig: Rig
@@ -5051,6 +5409,80 @@ class TestAutoExecutionSwitch:
         assert now_calls == [plot_id]
         assert not plot.has_cache
         assert viewport.pending == []
+
+    def _scene_rig(self, rig: Rig):
+        """A dataset -> Plot chain, an unwired Plotter, and a controller
+        whose pass request runs the scheduler and routes its commits."""
+        (plotter_id,) = rig.add(XYZPlotterNode())
+        rig.graph.main_plotter_id = plotter_id
+        (src_id,) = rig.add(ArraySource())
+        plot = SpecPlot()
+        (plot_id,) = rig.add(plot)
+        rig.model.connect(src_id, plot_id, "in")
+        viewport = RecordingViewport()
+        passes: list[str] = []
+        vc_holder: list[ViewportController] = []
+
+        def run_pass() -> None:
+            passes.append("pass")
+            rig.scheduler.request_pass()
+            for root_id, payload in rig.commits:
+                vc_holder[0].on_commit(root_id, payload)
+            rig.commits.clear()
+
+        vc = ViewportController(
+            rig.model, rig.terminal, request_pass=run_pass
+        )
+        vc_holder.append(vc)
+        vc.viewport = viewport
+        rig.model.edgeAdded.connect(vc.on_edge_added)
+        return plotter_id, plot, vc, viewport, passes
+
+    def test_wiring_a_dirty_plot_into_a_plotter_renders_when_auto_on(
+        self, rig: Rig
+    ) -> None:
+        plotter_id, plot, vc, viewport, passes = self._scene_rig(rig)
+        vc.auto_evaluate = True
+        passes.clear()
+        rig.model.connect(plot.id, plotter_id, "scene")
+        assert passes == ["pass"]
+        assert [spec.node_id for spec in viewport.executed] == [plot.id]
+
+    def test_wiring_a_dirty_plot_into_a_plotter_is_held_when_auto_off(
+        self, rig: Rig
+    ) -> None:
+        plotter_id, plot, _vc, viewport, passes = self._scene_rig(rig)
+        rig.model.connect(plot.id, plotter_id, "scene")
+        assert passes == []
+        assert viewport.executed == []
+        assert (plot.id, True) in viewport.pending
+
+    def test_wiring_a_clean_cached_plot_into_a_second_plotter_commits_it(
+        self, rig: Rig
+    ) -> None:
+        plotter_id, plot, vc, viewport, _passes = self._scene_rig(rig)
+        (second_id,) = rig.add(XYZPlotterNode())
+        second_vp = RecordingViewport()
+        vc.viewports[second_id] = second_vp
+        rig.model.connect(plot.id, plotter_id, "scene")
+        vc.auto_evaluate = True
+        assert [s.node_id for s in viewport.executed] == [plot.id]
+        plot.store_cache({"spec": 1})
+        plot.mark_clean()
+        viewport.executed.clear()
+        evaluated: list[int] = []
+
+        def evaluate_now(node_id: int) -> None:
+            evaluated.append(node_id)
+            rig.scheduler.request_pass()
+            for root_id, payload in rig.commits:
+                vc.on_commit(root_id, payload)
+            rig.commits.clear()
+
+        vc.evaluate_now = evaluate_now
+        rig.model.connect(plot.id, second_id, "scene")
+        assert evaluated == [plot.id]
+        assert [s.node_id for s in second_vp.executed] == [plot.id]
 
     def test_rerender_all_held_when_auto_off(self, rig: Rig) -> None:
         _plotter_id, plot_id, plot = self._wired_plot(rig)
@@ -5415,7 +5847,6 @@ class TestSceneFanOut:
             node_id=camera.id,
             position=(10.0, 0.0, 0.0),
             focal=None,
-            up=None,
             active=True,
             focus_mode="explicit",
             los_view=None,
@@ -5503,7 +5934,6 @@ class TestOnCommitLetterboxSmoke:
             node_id=camera_id,
             position=(10.0, 0.0, 0.0),
             focal=None,
-            up=None,
             active=True,
             focus_mode="los",
             los_view=los,
@@ -5530,7 +5960,6 @@ class TestNotifyIgnoredCameraFocus:
             "node_id": camera_id,
             "position": (10.0, 0.0, 0.0),
             "focal": None,
-            "up": None,
             "active": True,
             "focus_mode": "explicit",
             "los_view": None,
@@ -5718,6 +6147,65 @@ class TestAddEventHolder:
         _plotter, editing = self._plotter(rig)
         assert editing.add_event_holder(999, "Pick Point") is None
         assert rig.errors()
+
+
+class TestAddCameraNode:
+    def _plotter(self, rig: Rig):
+        from _pva.controllers.history import HistoryController
+
+        (plotter_id,) = rig.add(XYZPlotterNode())
+        editing = GraphEditingController(
+            rig.model, rig.terminal, rig.metrics, cascade_step=32.0
+        )
+        editing.attach()
+        session = SessionController(rig.model, rig.terminal)
+        editing.history = HistoryController(rig.model, session, rig.terminal)
+        return rig.graph.node(plotter_id), editing
+
+    def test_adds_left_of_plotter_wires_activates_selects(self, rig: Rig) -> None:
+        plotter, editing = self._plotter(rig)
+        plotter.position = (300.0, 20.0)
+        node_id = editing.add_camera_node(plotter.id)
+        assert node_id is not None
+        node = rig.graph.node(node_id)
+        assert isinstance(node, CameraNode)
+        assert node.position == pytest.approx((300.0 - 128.0, 20.0))
+        (edge,) = rig.graph.producers(plotter.id)
+        assert (edge.src, edge.dst, edge.port) == (node_id, plotter.id, "scene")
+        assert node.params["active"].value is True
+        assert rig.model.selection == (node_id,)
+        assert editing.history.undo_label == "Add Camera Node"
+
+    def test_deactivates_other_active_cameras_on_that_plotter(self, rig: Rig) -> None:
+        plotter, editing = self._plotter(rig)
+        first = editing.add_camera_node(plotter.id)
+        assert rig.graph.node(first).params["active"].value is True
+        second = editing.add_camera_node(plotter.id)
+        assert rig.graph.node(first).params["active"].value is False
+        assert rig.graph.node(second).params["active"].value is True
+
+    def test_second_call_cascades_down(self, rig: Rig) -> None:
+        plotter, editing = self._plotter(rig)
+        first = editing.add_camera_node(plotter.id)
+        second = editing.add_camera_node(plotter.id)
+        x1, y1 = rig.graph.node(first).position
+        x2, y2 = rig.graph.node(second).position
+        assert x2 == pytest.approx(x1)
+        assert y2 == pytest.approx(y1 + 32.0)
+
+    def test_non_plotter_id_returns_none_and_leaves_graph(self, rig: Rig) -> None:
+        _plotter, editing = self._plotter(rig)
+        (other_id,) = rig.add(CameraNode())
+        before = sorted(n.id for n in rig.graph.nodes())
+        assert editing.add_camera_node(other_id) is None
+        assert sorted(n.id for n in rig.graph.nodes()) == before
+        assert rig.errors()
+
+    def test_seeded_from_camera_seed(self, rig: Rig) -> None:
+        plotter, editing = self._plotter(rig)
+        editing.camera_seed = lambda: {"position": (4.0, 5.0, 6.0)}
+        node_id = editing.add_camera_node(plotter.id)
+        assert rig.graph.node(node_id).params["position"].value == (4.0, 5.0, 6.0)
 
 
 class TestPickExclusivity:
@@ -6031,6 +6519,66 @@ class TestSession:
         rig.graph.node(cam).params.set("active", False)
         assert session.active_camera_id() is None
 
+    @staticmethod
+    def _viewport(plotter_id: int) -> object:
+        from _pva.base.session import ViewportCamera
+
+        pose = {
+            "position": [1.0, 2.0, 3.0],
+            "focal": [0.0, 0.0, 0.0],
+            "up": [0.0, 0.0, 1.0],
+            "view_angle": 30.0,
+            "parallel": False,
+        }
+        return ViewportCamera(plotter_id, pose, "fov", True, 1.5)
+
+    def test_collect_viewports_lands_in_saved_file(self, tmp_path: Path) -> None:
+        import yaml
+
+        rig, _, session, *_ = self._build_rig()
+        pid = rig.graph.main_plotter_id
+        vc = self._viewport(pid)
+        session.collect_viewports = lambda: [vc]
+        written = session.save(tmp_path / "scene")
+        doc = yaml.safe_load(written.read_text(encoding="utf-8"))
+        assert [e["plotter"] for e in doc["viewports"]] == [pid]
+        assert doc["viewports"][0]["view"] == "fov"
+        assert doc["viewports"][0]["letterbox"] == 1.5
+        # An as-copy save includes them too.
+        copy = session.save(tmp_path / "copy", as_copy=True)
+        copy_doc = yaml.safe_load(copy.read_text(encoding="utf-8"))
+        assert len(copy_doc["viewports"]) == 1
+
+    def test_restore_viewports_after_graph_replaced_and_not_on_new(
+        self, tmp_path: Path
+    ) -> None:
+        rig, _, session, *_ = self._build_rig()
+        vc = self._viewport(rig.graph.main_plotter_id)
+        session.collect_viewports = lambda: [vc]
+        written = session.save(tmp_path / "scene")
+        assert not session.is_modified()
+
+        order: list[object] = []
+        session.on_graph_replaced = lambda model: order.append("replaced")
+        session.restore_viewports = lambda entries: order.append(tuple(entries))
+        assert session.load(written) is not None
+        assert order == ["replaced", (vc,)]
+        assert not session.is_modified()
+
+        order.clear()
+        session.new_session()
+        assert order == ["replaced"]
+
+    def test_restore_viewports_not_called_without_entries(
+        self, tmp_path: Path
+    ) -> None:
+        _rig, _, session, *_ = self._build_rig()
+        written = session.save(tmp_path / "scene")
+        calls: list[object] = []
+        session.restore_viewports = calls.append
+        assert session.load(written) is not None
+        assert calls == []
+
 
 # ---------------------------------------------------------------------------
 # SessionController: current_path, new_session, unsaved-changes tracking
@@ -6242,3 +6790,139 @@ class TestSessionCurrentPathAndModified:
         assert session.graph_model is before_model
         assert session.current_path == written
         assert session.is_modified() is False
+
+
+class TestSceneMeasurement:
+    """``scene_entries`` / ``scene_total_bytes`` over fake actors, and the
+    commit hook the Metrics model is bound to."""
+
+    class _Dataset:
+        def __init__(self, n_points, n_cells, arrays, kib) -> None:
+            self.n_points = n_points
+            self.n_cells = n_cells
+            self.array_names = arrays
+            self.actual_memory_size = kib
+
+    @classmethod
+    def _actor(cls, dataset):
+        return SimpleNamespace(mapper=SimpleNamespace(dataset=dataset))
+
+    def _wired(self, rig: Rig):
+        (plotter_id,) = rig.add(XYZPlotterNode())
+        rig.graph.main_plotter_id = plotter_id
+        (plot_id,) = rig.add(StubPlot())
+        rig.model.connect(plot_id, plotter_id, "scene")
+        vc = ViewportController(rig.model, rig.terminal)
+        viewport = RecordingViewport()
+        vc.viewport = viewport
+        return plotter_id, plot_id, vc, viewport
+
+    def test_scene_entries_describe_the_actor_dataset(self, rig: Rig) -> None:
+        plotter_id, plot_id, vc, viewport = self._wired(rig)
+        assert vc.scene_entries(plot_id) == ()
+        viewport.actors[plot_id] = self._actor(self._Dataset(10, 4, ("a", "b"), 2))
+        (entry,) = vc.scene_entries(plot_id)
+        assert entry.plotter_id == plotter_id
+        assert (entry.n_points, entry.n_cells) == (10, 4)
+        assert entry.arrays == ("a", "b")
+        assert entry.nbytes == 2048
+
+    def test_scene_entries_tolerate_actors_without_a_mapper_dataset(
+        self, rig: Rig
+    ) -> None:
+        _plotter_id, plot_id, vc, viewport = self._wired(rig)
+        viewport.actors[plot_id] = object()
+        assert vc.scene_entries(plot_id) == ()
+
+    def test_scene_total_bytes_sums_every_viewport_once(self, rig: Rig) -> None:
+        _plotter_id, plot_id, vc, viewport = self._wired(rig)
+        shared = self._Dataset(1, 1, (), 1)
+        viewport.actors[plot_id] = self._actor(shared)
+        viewport.actors[99] = self._actor(self._Dataset(1, 1, (), 3))
+        other = RecordingViewport()
+        other.actors[plot_id] = self._actor(shared)
+        vc.viewports[777] = other
+        assert vc.scene_total_bytes() == 4 * 1024
+
+    def test_commit_fires_the_committed_hook(self, rig: Rig) -> None:
+        _plotter_id, plot_id, vc, _viewport = self._wired(rig)
+        fired: list[str] = []
+        vc.on_committed = lambda: fired.append("c")
+        vc.on_commit(plot_id, RenderSpec(node_id=plot_id, call="add_2d_slice", data=None))
+        assert fired == ["c"]
+        vc.on_commit(plot_id, "not a spec")  # nothing visual: no hook
+        assert fired == ["c"]
+
+    def test_bind_metrics_refreshes_on_commit_and_dirtying(self, rig: Rig) -> None:
+        from _pva.controllers.metrics_wiring import bind_metrics
+
+        _plotter_id, plot_id, vc, viewport = self._wired(rig)
+        bind_metrics(rig.metrics, rig.model, vc)
+        emitted: list[str] = []
+        rig.metrics.metricsChanged.connect(lambda: emitted.append("m"))
+        viewport.actors[plot_id] = self._actor(self._Dataset(2, 1, ("v",), 1))
+        vc.on_commit(plot_id, RenderSpec(node_id=plot_id, call="add_2d_slice", data=None))
+        assert emitted == ["m"]
+        rig.metrics.set_selection(plot_id)
+        emitted.clear()
+        snap = rig.metrics.snapshot()
+        assert snap["scene_memory"] == 1024
+        assert snap["scene_entries"][0].n_points == 2
+        rig.graph.node(plot_id).mark_dirty()
+        rig.model.nodeDirtied.emit(plot_id)
+        assert emitted == ["m"]
+
+
+class TestSessionLoadImportsOpacityFunctions:
+    @staticmethod
+    def _saved_with_function(tmp_path: Path):
+        from _pva.base.opacity_functions import (
+            OpacityFunction,
+            OpacityFunctions,
+            clear_overlay,
+            set_library,
+        )
+
+        fn = OpacityFunction("ramp", ((0.0, 0.0), (1.0, 1.0)), "linear")
+        set_library(OpacityFunctions([fn], autosave=False))
+        rig, _editing, session = TestSessionCurrentPathAndModified()._build_rig()
+        plot = PlotNode()
+        plot.params.set("opacity", "@ramp")
+        rig.add(plot)
+        written = session.save(tmp_path / "scene")
+        # A fresh library that lacks the function, as on another machine.
+        set_library(OpacityFunctions([], autosave=False))
+        clear_overlay()
+        return rig, session, written, fn
+
+    def test_missing_embedded_function_joins_the_library_and_is_logged(
+        self, tmp_path: Path
+    ) -> None:
+        from _pva.base.opacity_functions import library
+
+        rig, session, written, fn = self._saved_with_function(tmp_path)
+        assert session.load(written) is not None
+        assert library().get("ramp") == fn
+        infos = [
+            r.message for r in rig.terminal.records() if r.severity == "info"
+        ]
+        assert [m for m in infos if "imported opacity functions: ramp" in m]
+
+    def test_existing_library_function_is_kept_and_not_logged(
+        self, tmp_path: Path
+    ) -> None:
+        from _pva.base.opacity_functions import (
+            OpacityFunction,
+            OpacityFunctions,
+            library,
+            set_library,
+        )
+
+        rig, session, written, _fn = self._saved_with_function(tmp_path)
+        mine = OpacityFunction("ramp", ((0.0, 1.0), (1.0, 0.0)), "step")
+        set_library(OpacityFunctions([mine], autosave=False))
+        assert session.load(written) is not None
+        assert library().get("ramp") == mine
+        assert not [
+            r for r in rig.terminal.records() if "imported opacity" in r.message
+        ]

@@ -198,6 +198,7 @@ class TracerEngine(Engine):
         "_bt",
         "_bp",
         "_base",
+        "_mesh_radii",
         "_tracer",
         "_applied",
         "_kill_pending",
@@ -219,6 +220,10 @@ class TracerEngine(Engine):
         self._bp = os.fspath(bp)
         self._base = dict(mapfl_params) if mapfl_params else {}
         self._check_mapfl_keys(self._base)
+        #: The field's main-mesh radial extent in PSI_rsun (the file's
+        #: own coordinate, mapfl's too), pushed by the Tracer node; None
+        #: while unknown.
+        self._mesh_radii: tuple[float, float] | None = None
         self._tracer: Any = None
         self._applied: dict[str, Any] = {}
         #: Set by :meth:`interrupt` (any thread); cleared — and the
@@ -240,10 +245,10 @@ class TracerEngine(Engine):
         bp: FileRef | os.PathLike[str] | str,
     ) -> None:
         """Swap the field-file paths **without a subprocess restart**
-        (SCHEMA, Tracer ``time``): a same-source time-step change (a
-        directory-set fileset's ``time_mode``/``time`` moving to a
-        different sequence) still points at the same MAS field triplet
-        by *identity*, just at a different on-disk file -- unlike a
+        (SCHEMA, Tracer ``time``): a same-source time-step change (the
+        reader's selected sequence of a directory-set fileset changing)
+        still points at the same MAS field triplet by *identity*, just
+        at a different on-disk file -- unlike a
         rewired ``br``/``bt``/``bp`` port (:meth:`TracerNode.
         _adopt_files`'s identity-key change), this is not an
         identity-defining edit and must not tear the mapfl subprocess
@@ -322,7 +327,7 @@ class TracerEngine(Engine):
                     self._tracer[key] = value
 
     def domain_radii(self) -> tuple[float, float]:
-        """The base mapfl domain's inner/outer radii, in R_sun.
+        """The base mapfl domain's inner/outer radii, in PSI_rsun.
 
         Reads ``domain_r_min_`` / ``domain_r_max_`` from the base
         sparse overrides (:meth:`set_base_params`), falling back to
@@ -335,6 +340,33 @@ class TracerEngine(Engine):
             float(self._base.get("domain_r_min_", MAPFL_DEFAULTS["domain_r_min_"])),
             float(self._base.get("domain_r_max_", MAPFL_DEFAULTS["domain_r_max_"])),
         )
+
+    def set_mesh_radii(self, lo: float | None, hi: float | None = None) -> None:
+        """Record the field mesh's radial extent, in PSI_rsun.
+
+        ``set_mesh_radii(None)`` clears it.  The value only feeds
+        :meth:`boundary_radii`; the mapfl domain (:meth:`domain_radii`)
+        is untouched.
+        """
+        if lo is None or hi is None:
+            self._mesh_radii = None
+        else:
+            self._mesh_radii = (float(lo), float(hi))
+
+    def mesh_radii(self) -> tuple[float, float] | None:
+        """The recorded mesh radial extent in PSI_rsun, or None."""
+        return self._mesh_radii
+
+    def boundary_radii(self) -> tuple[float, float]:
+        """Default polarity-boundary radii, in PSI_rsun: the base domain
+        clamped to the mesh extent -- ``(max(domain_r_min, mesh_lo),
+        min(domain_r_max, mesh_hi))`` -- or :meth:`domain_radii` when
+        no mesh radii are known."""
+        lo, hi = self.domain_radii()
+        if self._mesh_radii is None:
+            return (lo, hi)
+        mesh_lo, mesh_hi = self._mesh_radii
+        return (max(lo, mesh_lo), min(hi, mesh_hi))
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -713,7 +745,8 @@ def fieldline_polarity(
     bundle : numpy.ndarray
         The ``(M, 3, N)`` coordinate bundle (FieldLines convention).
     r0, r1 : float
-        The inner/outer domain radii, R_sun.
+        The inner/outer domain radii, PSI_rsun (the Br file's own
+        radial coordinate).
     atol : float
         Absolute tolerance forwarded to mapflpy's endpoint-radius
         ``numpy.isclose`` comparison.

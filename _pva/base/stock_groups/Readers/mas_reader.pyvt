@@ -1,9 +1,9 @@
-version: 0.1.0
+version: 1.0.0
 name: MAS Reader
 nodes:
 - type: MAS File
   title: MAS File
-  position: [212.0, 0.0]
+  position: [0, 0]
   params:
     source: psi-data-utils
     dataset: MAS corona

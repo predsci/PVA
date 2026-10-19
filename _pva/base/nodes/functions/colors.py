@@ -125,6 +125,7 @@ class ColormapNode(FunctionNode):
                 "x",
                 (Kind("primitive", "array"), Kind("dataset")),
                 doc="Scalar values to map (array, or a dataset component)",
+                resolves_component=True,
             ),
             Port(
                 "alpha",

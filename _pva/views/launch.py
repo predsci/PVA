@@ -14,7 +14,7 @@ to the path):
 - an HDF file (``.hdf``/``.h5`` -- ``.hdf5`` is deliberately not
   recognized; the reader engine only knows ``.h5``/``.hdf``) is assumed
   to be a MAS file: a fresh, untitled session is loaded from the stock
-  **Data Products / First Axis Slice** template
+  **First Axis Slice** template
   (:data:`SEED_TEMPLATE`), and its ``MAS File`` node is repointed at the
   dropped file (``source = "path"``, ``path = <file>``) -- the
   established direct-base pattern (``controllers/macros.py``'s macro
@@ -48,7 +48,7 @@ _HDF_SUFFIXES = frozenset({".hdf", ".h5"})
 #: opening an HDF file at launch seeds this template and repoints its
 #: ``MAS File`` node.  One constant, one place --
 #: :meth:`LaunchOpener._seed_template_path` is the only reader.
-SEED_TEMPLATE = "Data Products/First Axis Slice.pyv"
+SEED_TEMPLATE = "First Axis Slice.pyv"
 
 
 def classify_launch_path(path: PathLike) -> Literal["session", "hdf"] | None:

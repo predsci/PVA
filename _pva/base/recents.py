@@ -1,6 +1,6 @@
 """Recent sessions: the File > Open Recent ▸ submenu's backing store.
 
-``<PVA_HOME>/recent.yaml`` holds up to :data:`MAX_RECENTS` absolute
+``<PVA_HOME>/user-settings/recent.yaml`` holds up to :data:`MAX_RECENTS` absolute
 session-file path strings, newest first, deduplicated by absolute path.
 Pure and Qt-free, like ``base/templates.py``'s discovery functions: the
 Open Recent submenu (``views/menus.py``'s ``FileMenu``) rebuilds itself
@@ -40,7 +40,7 @@ MAX_RECENTS = 10
 
 
 def recents_path() -> Path:
-    """Where the recents list lives -- ``<PVA_HOME>/recent.yaml``,
+    """Where the recents list lives -- ``<PVA_HOME>/user-settings/recent.yaml``,
     resolved fresh on every call (like every other PVA-home path, so a
     test's ``PVA_HOME`` override always takes effect)."""
     return config_dir() / RECENTS_FILENAME

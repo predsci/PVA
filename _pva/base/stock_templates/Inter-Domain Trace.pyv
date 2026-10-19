@@ -1,0 +1,172 @@
+version: 1.0.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [930, 480]
+- id: 1
+  type: MAS File
+  title: cor br file
+  position: [70, 120]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 2
+  type: MAS File
+  title: cor bt file
+  position: [70, 240]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- id: 3
+  type: MAS File
+  title: cor bp file
+  position: [70, 360]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- id: 4
+  type: Tracer
+  title: Coronal Tracer
+  position: [370, 240]
+  ports: {inputs: left, outputs: right}
+- id: 5
+  type: MAS File
+  title: hel br file
+  position: [70, 600]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: br002
+- id: 6
+  type: MAS File
+  title: hel bt file
+  position: [70, 720]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: bt002
+- id: 7
+  type: MAS File
+  title: hel bp file
+  position: [70, 840]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS heliosphere
+    file: bp002
+- id: 8
+  type: Tracer
+  title: Heliospheric Tracer
+  position: [370, 720]
+  ports: {inputs: left, outputs: right}
+- id: 9
+  type: Trace Multi Domain
+  title: Trace Multi Domain
+  position: [650, 300]
+  ports: {inputs: left, outputs: top}
+  params:
+    values: polarity
+    atol: {value: 1.0, unit: PSI_rsun}
+- id: 10
+  type: Plot
+  title: Plot
+  position: [650, 180]
+  ports: {inputs: bottom, outputs: right}
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    polarity: true
+- id: 11
+  type: Map File
+  title: Map File
+  position: [40, 1140]
+  ports: {inputs: top, outputs: bottom}
+  params:
+    source: psi-data-utils
+    dataset: Quantities
+    file: ch_pm
+- id: 12
+  type: Read
+  title: Read All
+  position: [40, 1260]
+  ports: {inputs: top, outputs: right}
+- id: 13
+  type: Set Scale
+  title: Radius
+  position: [340, 1260]
+  ports: {inputs: left, outputs: top}
+  params:
+    value: 1.0
+- id: 14
+  type: Plot
+  title: Plot
+  position: [340, 1140]
+  ports: {inputs: bottom, outputs: right}
+  params:
+    cmap: bwr
+    show_scalar_bar: false
+edges:
+- {src: 1, dst: 4, port: br}
+- {src: 2, dst: 4, port: bt}
+- {src: 3, dst: 4, port: bp}
+- {src: 5, dst: 8, port: br}
+- {src: 6, dst: 8, port: bt}
+- {src: 7, dst: 8, port: bp}
+- {src: 4, dst: 9, port: cor}
+- {src: 8, dst: 9, port: hel}
+- {src: 9, dst: 10, port: in}
+- {src: 11, dst: 12, port: reader}
+- {src: 12, dst: 13, port: x}
+- {src: 13, dst: 14, port: in}
+- {src: 10, dst: 0, port: scene}
+- {src: 14, dst: 0, port: scene}
+groups:
+- {id: 0, name: Inter-Domain Trace, members: [9, 10], collapsed: false, parent: null}
+- {id: 1, name: Coronal Tracer, members: [1, 2, 3, 4], collapsed: true, parent: 0}
+- {id: 2, name: Heliospheric Tracer, members: [5, 6, 7, 8], collapsed: true, parent: 0}
+- {id: 3, name: Coronal Hole Map, members: [11, 12, 13, 14], collapsed: true, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    Inter-Domain Trace stitches together a coronal Tracer (MAS corona) and a heliospheric Tracer (MAS heliosphere) so field lines can cross from one domain into the other -- Trace Multi Domain joins the two at r_interface, 30 R_sun by default, with the inner boundary at 1 R_sun, the outer boundary at 236 R_sun and a boundary tolerance (atol) of 1 R_sun.
+
+    Launch points come from the same n/r Fibonacci lattice as a single-domain trace, but r now refers to whichever domain the launch radius falls inside; values is polarity, same coloring convention as elsewhere.
+
+    Expand either Tracer group to point it at a different run, or change r_interface to move the handoff shell.
+
+    Built from: Groups ▸ Stock ▸ Tracing ▸ Inter-Domain Trace; Groups ▸ Stock ▸ Maps ▸ Coronal Hole Map.
+- id: 1
+  title: Inter-Domain Trace
+  body: The multi-domain trace, joining the coronal and heliospheric tracers at r_interface.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Coronal Tracer
+  body: The coronal-domain Tracer, wired to br/bt/bp MAS corona files.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Heliospheric Tracer
+  body: The heliospheric-domain Tracer, wired to br/bt/bp MAS heliosphere files.
+  collapsed: true
+  group: 2
+- id: 4
+  title: Coronal Hole Map
+  body: Photospheric coronal hole map (ch_pm), placed on a sphere of radius 1 R_sun by Set Scale, shown for context.
+  collapsed: true
+  group: 3
+camera: null
+plotter: 0

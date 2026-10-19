@@ -253,6 +253,7 @@ bind("session.new", QKeySequence.StandardKey.New)
 bind("session.save", QKeySequence.StandardKey.Save)
 bind("session.save_as", QKeySequence.StandardKey.SaveAs)
 bind("session.load", QKeySequence.StandardKey.Open)
+bind("help.docs", QKeySequence.StandardKey.HelpContents)
 # Ctrl+, is the conventional Preferences chord (and what macOS moves
 # into the app menu via PreferencesRole regardless); given alongside
 # the StandardKey so the command resolves headless too (module
@@ -293,7 +294,24 @@ bind("graph.send_backward", "Ctrl+[")
 bind("graph.send_forward", "Ctrl+]")
 bind("graph.send_to_back", "Ctrl+Shift+[")
 bind("graph.send_to_front", "Ctrl+Shift+]")
-# Capture menu (SCHEMA, "Capture", "Animations"). Never bind a bare
+# Nudge: installed as QShortcuts on GraphView with widget-with-children
+# context (canvas focus only, so text fields keep their own Ctrl+arrow
+# behavior), never on a menu action.
+bind("graph.nudge_left", "Ctrl+Left")
+bind("graph.nudge_right", "Ctrl+Right")
+bind("graph.nudge_up", "Ctrl+Up")
+bind("graph.nudge_down", "Ctrl+Down")
+bind("graph.nudge_left_far", "Ctrl+Shift+Left")
+bind("graph.nudge_right_far", "Ctrl+Shift+Right")
+bind("graph.nudge_up_far", "Ctrl+Shift+Up")
+bind("graph.nudge_down_far", "Ctrl+Shift+Down")
+# Port side: canvas-focus QShortcuts like the nudges; they act on the
+# selected port (the Canvas tab's Port card follows).
+bind("graph.port_left", "Alt+Left")
+bind("graph.port_right", "Alt+Right")
+bind("graph.port_up", "Alt+Up")
+bind("graph.port_down", "Alt+Down")
+# Export submenu (SCHEMA, "Capture", "Animations"). Never bind a bare
 # Ctrl/Cmd+digit app-wide -- these three use a letter.
 bind("capture.viewport", "Ctrl+Shift+P")
 bind("capture.viewport_as", "Ctrl+Alt+Shift+P")
@@ -328,9 +346,10 @@ bind("view.fit_all", "Ctrl+Shift+-")
 bind("view.fit_selection", "Ctrl+Shift+=")
 bind("graph.optimize_layout", "Ctrl+Shift+L")
 # GroupsMenu's own "Save Group…" action only, and the File menu's own
-# "Save as Template…" -- neither has a context-menu twin.
+# "Save as Template…" and "Reload Session" -- neither has a context-menu twin.
 bind("graph.save_group", "Ctrl+Alt+G")
 bind("session.save_template", "Ctrl+Alt+S")
+bind("session.reload", "Ctrl+Alt+R")
 # Macros menu (SCHEMA, "Macros"): the Macro Mode toggle and the
 # non-modal editor window -- two separate commands.
 bind("macro.toggle", "Ctrl+M")
@@ -339,8 +358,9 @@ bind("macro.edit", "Ctrl+Shift+M")
 # -- Nodes-menu node types ----------------------------------------------------
 #
 # No digits; none collide with the existing set (K, ⇧K, G, ⇧G, R, ⇧R, T, L,
-# P, ⇧C, ⇧N, ⇧P, ⌥⇧P, D, ⇧D, A, ⇧H, ⌥G, ⌥S, comma, brackets,
-# Return/Enter, Backspace, F, B, ⇧B, ⇧O, Delete, Preferences, M, ⇧M).
+# P, ⇧C, ⇧N, ⇧P, ⌥⇧P, D, ⇧D, A, ⇧H, ⌥G, ⌥S, ⌥R, comma, brackets,
+# Return/Enter, Backspace, F, B, ⇧B, ⇧O, Delete, Preferences, M, ⇧M, the
+# ⌘/⇧⌘ arrow nudge chords, the ⌥ arrow port-side chords).
 # Z/⇧Z are free too (Undo/Redo, bound above via StandardKey only).
 
 bind(add_command("MAS File"), "Ctrl+R")
@@ -368,10 +388,11 @@ _CATEGORY_ORDER: tuple[str, ...] = (
     "Graph",
     "Canvas",
     "Nodes",
-    "Capture",
+    "Export",
     "Macros",
     "3D viewport",
     "Mouse & trackpad",
+    "Help",
 )
 
 #: Command id -> ``(category, label)`` for every dotted (non-``add:``)
@@ -386,7 +407,9 @@ COMMAND_LABELS: dict[str, tuple[str, str]] = {
     "session.save_as": ("Session", "Save Session As…"),
     "session.load": ("Session", "Open Session…"),
     "session.save_template": ("Session", "Save as Template…"),
+    "session.reload": ("Session", "Reload Session"),
     "settings.open": ("Session", "Settings…"),
+    "help.docs": ("Help", "PyVisual Help"),
     "graph.delete": ("Graph", "Delete Selection"),
     "graph.evaluate": ("Graph", "Evaluate Selection"),
     "graph.run": ("Graph", "Run Graph"),
@@ -401,6 +424,18 @@ COMMAND_LABELS: dict[str, tuple[str, str]] = {
     "graph.send_forward": ("Graph", "Send Forward"),
     "graph.send_to_back": ("Graph", "Send to Back"),
     "graph.send_to_front": ("Graph", "Send to Front"),
+    "graph.nudge_left": ("Graph", "Nudge Left"),
+    "graph.nudge_right": ("Graph", "Nudge Right"),
+    "graph.nudge_up": ("Graph", "Nudge Up"),
+    "graph.nudge_down": ("Graph", "Nudge Down"),
+    "graph.nudge_left_far": ("Graph", "Nudge Left ×10"),
+    "graph.nudge_right_far": ("Graph", "Nudge Right ×10"),
+    "graph.nudge_up_far": ("Graph", "Nudge Up ×10"),
+    "graph.nudge_down_far": ("Graph", "Nudge Down ×10"),
+    "graph.port_left": ("Graph", "Selected Port Left"),
+    "graph.port_right": ("Graph", "Selected Port Right"),
+    "graph.port_up": ("Graph", "Selected Port Top"),
+    "graph.port_down": ("Graph", "Selected Port Bottom"),
     "graph.optimize_layout": ("Graph", "Optimize Layout"),
     "palette.open": ("Canvas", "Quick Add Palette"),
     "graph.connect_menu": ("Canvas", "Connect Menu"),
@@ -409,9 +444,9 @@ COMMAND_LABELS: dict[str, tuple[str, str]] = {
     "view.zoom_out": ("Canvas", "Zoom Out"),
     "view.fit_selection": ("Canvas", "Fit Canvas to Selection"),
     "view.fit_all": ("Canvas", "Fit Canvas to Graph"),
-    "capture.viewport": ("Capture", "Capture Viewport"),
-    "capture.viewport_as": ("Capture", "Capture Viewport As…"),
-    "capture.animate": ("Capture", "Animate…"),
+    "capture.viewport": ("Export", "Screenshot"),
+    "capture.viewport_as": ("Export", "Screenshot As…"),
+    "capture.animate": ("Export", "Animate…"),
     "macro.toggle": ("Macros", "Macro Mode"),
     "macro.edit": ("Macros", "Edit Macros…"),
 }
@@ -421,6 +456,11 @@ COMMAND_LABELS: dict[str, tuple[str, str]] = {
 #: picking, inline-editor keys) -- appended to :func:`shortcut_rows` so
 #: the Shortcuts page covers more than the keyboard table alone.
 GESTURES: tuple[tuple[str, str, str], ...] = (
+    (
+        "Canvas",
+        "Ctrl+D (palette open)",
+        "Toggle favorite on the highlighted palette row",
+    ),
     ("Mouse & trackpad", "Right-click", "Pick a port/edge, or open a context menu"),
     (
         "Mouse & trackpad",
@@ -438,6 +478,26 @@ GESTURES: tuple[tuple[str, str, str], ...] = (
     ("Mouse & trackpad", "Double-click a title", "Rename it inline"),
     ("Mouse & trackpad", "Return / Escape", "Commit / cancel an inline edit"),
     ("Mouse & trackpad", "Drag from a port", "Connect to a compatible port"),
+    (
+        "Mouse & trackpad",
+        "⌥ + right-drag",
+        "Cut every connector the line crosses",
+    ),
+    (
+        "Mouse & trackpad",
+        "Drag a link segment",
+        "Shift an angled connector",
+    ),
+    (
+        "Mouse & trackpad",
+        "Double-click a link",
+        "Add or remove a break point",
+    ),
+    (
+        "Mouse & trackpad",
+        "Right-click a link",
+        "Disconnect / Reset path",
+    ),
     (
         "Macros",
         "Macros ▸ Edit Macros…",
@@ -476,9 +536,14 @@ GESTURES: tuple[tuple[str, str, str], ...] = (
 #: - The mouse/wheel gestures pyvista's default interactor style
 #:   answers to, for the user's edification (not bindable through a
 #:   key/wheel macro anyway): drag rotate/pan/spin/zoom, and --
-#:   crucially -- an unmodified wheel notch always zooms, so a bare
+#:   crucially -- an unmodified wheel notch always zooms (a dolly, or the
+#:   view angle when the Camera tab's Scroll wheel switch is on), so a bare
 #:   ``Wheel Up``/``Wheel Down`` macro is reserved too; a wheel macro
 #:   needs a modifier (``Shift+Wheel Up``, …).
+#: - A bare ``1``-``9`` in a viewport recalls the matching saved camera
+#:   view (``views/view_recall.py``); ``reserved_macro_keys`` refuses
+#:   those digits as macro combos (Shift/Ctrl variants stay free of this
+#:   rule).
 PLOTTER_BINDINGS: tuple[tuple[str, str], ...] = (
     ("Q", "Close the viewport (pyvista quit)"),
     ("Shift+C", "Enable cell picking (pyvista)"),
@@ -488,8 +553,14 @@ PLOTTER_BINDINGS: tuple[tuple[str, str], ...] = (
     ("Down", "Zoom out (pyvista)"),
     ("+", "Increase point size / line width (pyvista)"),
     ("-", "Decrease point size / line width (pyvista)"),
-    ("Wheel Up", "Zoom in (mouse wheel / trackpad)"),
-    ("Wheel Down", "Zoom out (mouse wheel / trackpad)"),
+    (
+        "Wheel Up",
+        "Zoom in (mouse wheel / trackpad): dolly, or view angle when the Camera tab's switch is on",
+    ),
+    (
+        "Wheel Down",
+        "Zoom out (mouse wheel / trackpad): dolly, or view angle when the Camera tab's switch is on",
+    ),
     ("Left-drag", "Rotate the camera"),
     ("Shift+Left-drag", "Pan the camera"),
     ("Ctrl+Left-drag", "Spin the camera (when no picker is armed)"),
@@ -498,6 +569,7 @@ PLOTTER_BINDINGS: tuple[tuple[str, str], ...] = (
     ("Right-click", "Pick (this app's own gesture, when armed)"),
     ("Ctrl+Left-click", "Pick (when a picker is armed)"),
     ("⌘+1 … ⌘+9 + right-click", "Chorded pick (a Plotter's event ports)"),
+    ("1 … 9", "Recall saved camera view 1-9 (Camera tab)"),
 )
 
 assert all(

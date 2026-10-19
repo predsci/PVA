@@ -38,9 +38,10 @@ from ..base.graph import Graph
 from ..base.nodes.holders import EventHolderNode, PickPointHolder
 from ..base.nodes.leaves import CameraSpec, PlotNode, RenderSpec
 from ..base.nodes.plotter import PlotterNode
-from ..base.picking import PickHits, hits_to_stack
+from ..base.picking import MeshPick, PickHits, hits_to_stack
 from ..base.plot3d import apply_plotter_params
 from ..models.graph import GraphModel
+from ..models.metrics import SceneEntry
 from ..models.terminal import LogRecord, TerminalModel
 
 __all__ = [
@@ -53,11 +54,17 @@ __all__ = [
 
 #: One chord's live-arming quadruple, handed to ``ViewportLike.
 #: set_pick_chords``: the pick mode, the fire-time
-#: callback (receives one ``PickHits`` per firing), the winning
+#: callback (receives one ``PickHits`` per point firing, one
+#: ``MeshPick`` per mesh firing), the winning
 #: holder's pyvista pick kwargs, and its parsed
 #: ``target`` mesh (the Plot node id a pick must land on, or ``None``
 #: for "any", never filtered).
-PickChord = tuple[str, Callable[[PickHits], None], Mapping[str, object], int | None]
+PickChord = tuple[
+    str,
+    Callable[[PickHits], None] | Callable[[MeshPick], None],
+    Mapping[str, object],
+    int | None,
+]
 
 #: A :class:`~_pva.base.arming.ChordArming`'s ``mode`` -> the Plotter
 #: event name it fires.
@@ -104,6 +111,10 @@ class ViewportLike(Protocol):
     def set_mode_hint(self, text: str | None) -> None: ...
 
     def set_letterbox(self, aspect: float | None) -> None: ...
+
+    def actor_for(self, node_id: int) -> Any: ...
+
+    def actor_ids(self) -> tuple[int, ...]: ...
 
     def apply_theme(self) -> None: ...
 
@@ -279,6 +290,10 @@ class ViewportController:
         #: commit for that Plotter returns to a plain explicit,
         #: zero-p_angle pose, so a later reoccurrence notices again.
         self._frame_ignore_notified: set[int] = set()
+        #: Fires after every routed commit (``controllers/metrics_wiring.py``'s
+        #: ``bind_metrics`` binds the Metrics model's ``refresh`` here);
+        #: ``None`` is a no-op.
+        self.on_committed: Callable[[], None] | None = None
 
     # -- Auto execution switch -----------------------------------------------
 
@@ -404,10 +419,11 @@ class ViewportController:
         ``node.frame == "spherical"`` -- the untransformed ``(r, t,
         p)`` triples, "no transform anywhere"); ``enable_camera_events``
         hands back a plain position/focal/up triple. The per-chord
-        callbacks (:meth:`_pick_callback`) convert the ``PickHits`` to
-        the declared ``dataset(stack)`` event payload accordingly
-        (always carrying a ``hit`` value array), and target only that
-        chord's holders (plus any non-holder consumer wired straight to
+        callbacks (:meth:`_pick_callback`) convert a point pick's
+        ``PickHits`` to the declared ``dataset(stack)`` event payload
+        accordingly (always carrying a ``hit`` value array), fire a
+        mesh pick's :class:`~_pva.base.picking.MeshPick` dataset as is,
+        and target only that chord's holders (plus any non-holder consumer wired straight to
         the event) before emitting.
 
         A frame mismatch between ``node.frame`` and the live
@@ -462,20 +478,43 @@ class ViewportController:
 
     def _pick_callback(
         self, plotter_id: int, name: str, holders: tuple[int, ...], frame: str
-    ) -> Callable[[PickHits], None]:
-        """One chord's fire-time callback: convert the viewport's raw
-        pick payload -- a :class:`~_pva.base.picking.PickHits` (a bare
-        triple/array still coerces to a single hit, index 0,
-        :meth:`~_pva.base.picking.PickHits.coerce`) -- to the declared
-        ``dataset(stack)`` event payload, which always carries a
-        ``hit`` value array (dimensionless int, 0 = nearest,
-        :func:`~_pva.base.picking.hits_to_stack`), compute this
-        firing's targets **at fire time** (:func:`~_pva.base.arming.
-        event_targets` -- ``holders`` is this chord's own arming, fixed
-        when the chord was armed, but the non-holder consumer set can
-        only be read live), and emit."""
+    ) -> Callable[[Any], None]:
+        """One chord's fire-time callback.  A ``pick_point`` payload --
+        a :class:`~_pva.base.picking.PickHits` (a bare triple/array
+        still coerces to a single hit, index 0,
+        :meth:`~_pva.base.picking.PickHits.coerce`) -- converts to the
+        declared ``dataset(stack)`` event payload, which always carries
+        a ``hit`` value array (dimensionless int, 0 = nearest,
+        :func:`~_pva.base.picking.hits_to_stack`).  A ``pick_mesh``
+        payload must be a :class:`~_pva.base.picking.MeshPick`, whose
+        ``data`` (the picked Plot's source dataset) is emitted
+        verbatim; anything else is ignored with a terminal warning.
+        Either way this firing's targets are computed **at fire time**
+        (:func:`~_pva.base.arming.event_targets` -- ``holders`` is this
+        chord's own arming, fixed when the chord was armed, but the
+        non-holder consumer set can only be read live)."""
 
         def _on_pick(payload: Any) -> None:
+            if name == "pick_mesh":
+                if not isinstance(payload, MeshPick):
+                    if self.terminal_model is not None:
+                        self.terminal_model.append(
+                            LogRecord(
+                                "warning",
+                                plotter_id,
+                                self.graph_model.base.node(plotter_id).title,
+                                "ignored a mesh pick payload of type "
+                                f"{type(payload).__name__} (expected MeshPick)",
+                            )
+                        )
+                    return
+                targets = event_targets(
+                    self.graph_model.base, plotter_id, name, holders
+                )
+                self.emit_plotter_event(
+                    plotter_id, name, payload.data, targets=targets
+                )
+                return
             hits = PickHits.coerce(payload)
             stack = hits_to_stack(hits, frame=frame)
             targets = event_targets(self.graph_model.base, plotter_id, name, holders)
@@ -537,14 +576,21 @@ class ViewportController:
             return self.viewport
         return self.viewports.get(plotter_id)
 
-    def owns_widget(self, obj: QObject) -> bool:
-        """True when ``obj`` is, or is a descendant of, the main
-        viewport or any docked one (SCHEMA, "Macros": keys live in 3D
-        viewports only -- the scope gate ``MacroKeyFilter`` applies
-        before ever calling ``MacroController.fire``)."""
-        owned = [v for v in (self.viewport, *self.viewports.values()) if v is not None]
+    def _owning_viewport(self, obj: QObject) -> tuple[bool, int | None]:
+        """``(owned, plotter_id)`` for ``obj``: whether it is, or is a
+        descendant of, the main viewport or a docked one, and which
+        Plotter that viewport shows (the main Plotter's id for the main
+        viewport, the dock's key otherwise)."""
+        owned: list[tuple[Any, int | None]] = []
+        if self.viewport is not None:
+            owned.append((self.viewport, self.graph_model.base.main_plotter_id))
+        owned.extend(
+            (viewport, plotter_id)
+            for plotter_id, viewport in self.viewports.items()
+            if viewport is not None
+        )
         if not owned:
-            return False
+            return False, None
         # Walk the QObject parent chain rather than calling
         # ``QWidget.isAncestorOf``: an application-level event filter
         # hands this every QObject in the process (QActions, QWindows,
@@ -552,11 +598,25 @@ class ViewportController:
         # non-QWidget argument.
         node: Any = obj
         while node is not None:
-            if any(node is v for v in owned):
-                return True
+            for viewport, plotter_id in owned:
+                if node is viewport:
+                    return True, plotter_id
             parent = getattr(node, "parent", None)
             node = parent() if callable(parent) else None
-        return False
+        return False, None
+
+    def owns_widget(self, obj: QObject) -> bool:
+        """True when ``obj`` is, or is a descendant of, the main
+        viewport or any docked one (SCHEMA, "Macros": keys live in 3D
+        viewports only -- the scope gate ``MacroKeyFilter`` applies
+        before ever calling ``MacroController.fire``)."""
+        return self._owning_viewport(obj)[0]
+
+    def plotter_for_widget(self, obj: QObject) -> int | None:
+        """The id of the Plotter whose viewport contains ``obj`` (the
+        main Plotter for the main viewport, the dock's key for a docked
+        one), or None when ``obj`` lies in no viewport."""
+        return self._owning_viewport(obj)[1]
 
     def set_mode_hint(self, text: str | None) -> None:
         """Show (or, ``None``, clear) the Macro Mode corner hint on
@@ -669,14 +729,7 @@ class ViewportController:
             return
         node = graph.node(node_id)
         if isinstance(node, PlotNode) and not node.dirty:
-            if self._auto_evaluate:
-                node.clear_cache()
-                if self.evaluate_now is not None:
-                    self.evaluate_now(node_id)
-            else:
-                node.mark_dirty()
-                self._refresh_node_badge(node_id)
-                self._mark_plot_pending(node_id)
+            self._rerender_clean_plot(node)
             return
         if isinstance(node, PlotterNode):
             viewport = self.viewport_for_plotter(node_id)
@@ -691,6 +744,38 @@ class ViewportController:
         self.request_auto_pass()
         if not self._auto_evaluate and isinstance(node, PlotNode) and node.dirty:
             self._mark_plot_pending(node_id)
+
+    def _rerender_clean_plot(self, node: PlotNode) -> None:
+        """Re-derive a clean Plot's spec: drop its cache and evaluate it
+        now while Auto execution is on, else hold the edit (dirty badge,
+        pending actors)."""
+        if self._auto_evaluate:
+            node.clear_cache()
+            if self.evaluate_now is not None:
+                self.evaluate_now(node.id)
+        else:
+            node.mark_dirty()
+            self._refresh_node_badge(node.id)
+            self._mark_plot_pending(node.id)
+
+    def _on_scene_wired(self, src: int) -> None:
+        """A Plot was just wired into a Plotter's ``scene`` port.  The
+        connect dirties only the Plotter, which routes to no pass, so the
+        Plot must be driven here: a dirty Plot requests a pass (held
+        pending while Auto is off); a clean cached Plot is re-derived so
+        the new Plotter receives its commit."""
+        graph = self.graph_model.base
+        if src not in graph:
+            return
+        node = graph.node(src)
+        if not isinstance(node, PlotNode):
+            return
+        if node.dirty:
+            self.request_auto_pass()
+            if not self._auto_evaluate:
+                self._mark_plot_pending(src)
+        else:
+            self._rerender_clean_plot(node)
 
     def rerender_all(self) -> None:
         """Clear every Plot's cached spec and re-derive them all in one
@@ -760,6 +845,9 @@ class ViewportController:
             dst = getattr(edge, "dst", None)
             if dst is not None:
                 self._refresh_plotter_pick_targets(dst)
+            src = getattr(edge, "src", None)
+            if src is not None:
+                self._on_scene_wired(src)
 
     def on_edge_removed(self, edge: object) -> None:
         """A ``scene`` edge dropped: remove the producer's actor from
@@ -833,6 +921,64 @@ class ViewportController:
                     self.terminal_model.append(
                         LogRecord("error", root_id, "viewport", f"commit failed: {exc}")
                     )
+        if self.on_committed is not None:
+            self.on_committed()
+
+    # -- scene measurement (Metrics pane) --------------------------------------
+
+    @staticmethod
+    def _actor_dataset(viewport: object, node_id: int) -> Any:
+        """The dataset behind ``node_id``'s actor in ``viewport``, or
+        ``None`` when the viewport has no such actor or it exposes no
+        mapper dataset."""
+        lookup = getattr(viewport, "actor_for", None)
+        if lookup is None:
+            return None
+        actor = lookup(node_id)
+        mapper = getattr(actor, "mapper", None)
+        return getattr(mapper, "dataset", None)
+
+    @staticmethod
+    def _dataset_bytes(dataset: Any) -> int:
+        kib = getattr(dataset, "actual_memory_size", None)
+        return int(kib) * 1024 if isinstance(kib, (int, float)) else 0
+
+    def scene_entries(self, node_id: int) -> tuple[SceneEntry, ...]:
+        """One :class:`~_pva.models.metrics.SceneEntry` per Plotter
+        ``node_id`` (a Plot) renders into, describing the dataset its
+        actor holds there."""
+        entries: list[SceneEntry] = []
+        for plotter_id, viewport in self.viewports_for_root(node_id):
+            dataset = self._actor_dataset(viewport, node_id)
+            if dataset is None:
+                continue
+            entries.append(
+                SceneEntry(
+                    plotter_id,
+                    int(getattr(dataset, "n_points", 0)),
+                    int(getattr(dataset, "n_cells", 0)),
+                    tuple(getattr(dataset, "array_names", ())),
+                    self._dataset_bytes(dataset),
+                )
+            )
+        return tuple(entries)
+
+    def scene_total_bytes(self) -> int:
+        """Bytes held by every actor's dataset across every live
+        viewport (a dataset shared between actors counts once)."""
+        seen: set[int] = set()
+        total = 0
+        for viewport in (self.viewport, *self.viewports.values()):
+            ids = getattr(viewport, "actor_ids", None)
+            if ids is None:
+                continue
+            for node_id in ids():
+                dataset = self._actor_dataset(viewport, node_id)
+                if dataset is None or id(dataset) in seen:
+                    continue
+                seen.add(id(dataset))
+                total += self._dataset_bytes(dataset)
+        return total
 
     def _notify_ignored_camera_focus(
         self, root_id: int, plotter_id: int, viewport: ViewportLike, spec: CameraSpec

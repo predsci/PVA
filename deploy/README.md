@@ -10,19 +10,54 @@ Build a signed `PVA.app` bundle and a drag-to-`/Applications` DMG
 installer with the root-level `deploy.sh`:
 
 ```sh
-./deploy.sh --clean               # native arch (arm64 on Apple Silicon)
-./deploy.sh --arch x86_64 --clean # Intel, via Rosetta
+./deploy.sh --clean                          # native arch, macos15 variant
+./deploy.sh --variant macos12 --clean        # native arch, macos12 variant
+./deploy.sh --arch x86_64 --clean            # Intel, via Rosetta
 ```
 
-On first run per arch this creates a conda env from
-`deploy/environment.yml` (~10-15 minutes to solve/install), then
+### Variants
+
+Each arch is built in two variants, named by the macOS floor they
+support. The floor is set by the Qt build: PySide6 6.9.3 is the newest
+Qt whose wheels support macOS 12, while 6.10 and later need macOS 15.
+
+| variant  | PySide6 | `LSMinimumSystemVersion` | recipe                          | default conda env (host arch)  |
+|----------|---------|--------------------------|---------------------------------|--------------------------------|
+| macos15  | 6.11.1  | 15.0                     | `deploy/environment.yml`        | `pyvisual-apps-deploy`         |
+| macos12  | 6.9.3   | 12.0                     | `deploy/environment-macos12.yml`| `pyvisual-apps-deploy-macos12` |
+
+A foreign arch adds its arch before the variant suffix
+(`pyvisual-apps-deploy-x86_64`, `pyvisual-apps-deploy-x86_64-macos12`).
+Both variants share the app name and bundle id, so a user installs one.
+
+Known legacy limitation: on the `-macos12` build, a Plotter tab dragged
+out of its tab group can leave the remaining Plotter squashed to a title
+strip until the window is resized. The Qt 6.11 drag-state reset in
+`_pva/views/dock_polish.py` is gated off below Qt 6.10, because it crashes
+on Qt 6.9.
+
+Which DMG to take: macOS 12 to 14 take `-macos12`; macOS 15 and later,
+including Tahoe and Golden Gate (26/27), take `-macos15`. The `-macos12`
+build also launches on macOS 26/27, but there Qt runs in its Liquid
+Glass compatibility mode (the wheels are built against an older SDK)
+and the line is frozen at Qt 6.9.3.
+
+The newer variant's floor is 15, not 13: PySide6 6.10+ wheels carry a
+`macosx_13_0` tag, but their binding libraries (`PySide6/*.abi3.so`,
+`libpyside6`, `libshiboken6`) are built for macOS 15, and dyld refuses
+to load an image newer than the running OS. The Audit phase is what
+catches this: it reads the real stamps rather than trusting the wheel tag.
+
+On first run per arch and variant this creates a conda env from the
+variant's recipe (~10-15 minutes to solve/install), then
 builds, signs, smoke-tests, and packages the app (a few more minutes).
-Everything the build writes goes into one folder, `pva-deploy/<arch>/`,
-at the repo root by default (or under `--out DIR`):
-`pva-deploy/<arch>/build/` is PyInstaller's work tree,
-`pva-deploy/<arch>/dist/` holds `PVA.app` and `PVA-<version>-<arch>.dmg`.
-Building both arches on one Apple Silicon Mac produces two independent
-output trees, `pva-deploy/arm64/` and `pva-deploy/x86_64/`. VTK and
+Everything the build writes goes into one folder,
+`pva-deploy/<arch>-<variant>/`, at the repo root by default (or under
+`--out DIR`): `pva-deploy/<arch>-<variant>/build/` is PyInstaller's work
+tree, `pva-deploy/<arch>-<variant>/dist/` holds `PVA.app` and
+`PVA-<version>-<arch>-<variant>.dmg`. Building every arch and variant
+on one Apple Silicon Mac produces four independent output trees, e.g.
+`pva-deploy/arm64-macos15/` and `pva-deploy/x86_64-macos12/`. VTK and
 PySide6 ship separate wheels per architecture with no universal2 build
 available upstream, so each `PVA.app`/DMG only runs on the architecture
 it was built for -- there is no single-binary universal build.
@@ -36,8 +71,22 @@ test's hang-safety ceiling defaults to 900s under Rosetta versus 180s
 on the host arch (`--smoke-timeout` overrides either).
 
 The conda env defaults to `pyvisual-apps-deploy` when building the host
-arch, or `pyvisual-apps-deploy-<arch>` for a foreign arch (`--env`
-overrides this).
+arch, or `pyvisual-apps-deploy-<arch>` for a foreign arch, each with a
+`-macos12` suffix for that variant (`--env` overrides this).
+
+The Audit phase runs between Build and Sign: it scans every Mach-O in
+the built bundle for the macOS it was stamped to need and fails the
+build if any file requires a newer macOS than the bundle's
+`LSMinimumSystemVersion`. The same check is available by hand, on a
+bundle or a single Mach-O file (a single file needs `--floor`):
+
+```sh
+python deploy/check_min_os.py pva-deploy/arm64-macos12/dist/PVA.app
+python deploy/check_min_os.py pva-deploy/arm64-macos12/dist/PVA.app --floor 11.0
+```
+
+It prints the highest stamped minimum, lists offenders, and exits 1 when
+there are any.
 
 ## Flags
 
@@ -46,10 +95,12 @@ overrides this).
                     A foreign arch runs pyinstaller and the smoke test
                     under Rosetta (`arch -<arch>`) and requires it to be
                     installed (`softwareupdate --install-rosetta`).
+--variant NAME     macos15|macos12 (default: macos15); picks the Qt
+                    build, recipe, and plist floor (see Variants)
 --env NAME         conda env to build in (default pyvisual-apps-deploy
                     on the host arch, pyvisual-apps-deploy-<arch>
-                    otherwise; created/updated from
-                    deploy/environment.yml)
+                    otherwise, plus a -macos12 suffix for that variant;
+                    created/updated from the variant's recipe)
 --env-only         stop after the Environment phase (create/update the
                     conda env, then exit)
 --skip-env         do not create/update the env, just activate it
@@ -62,18 +113,19 @@ overrides this).
 --out DIR          parent of the pva-deploy/ output folder (default:
                     repo root); "desktop" is shorthand for ~/Desktop,
                     "~" is expanded
---clean            rm -rf <out>/pva-deploy/<arch> first
+--clean            rm -rf <out>/pva-deploy/<arch>-<variant> first
 --dry-run          run preflight, print resolved config + phase list,
                     execute nothing else
 -h, --help         show help and exit
 ```
 
-Phases: Preflight, Environment, Icon, Build, Sign, Smoke test, DMG, Summary.
+Phases: Preflight, Environment, Icon, Build, Audit, Sign, Smoke test, DMG,
+Summary.
 
 Example: `./deploy.sh --skip-env --out desktop` writes
-`~/Desktop/pva-deploy/<arch>/build/` (PyInstaller work tree) and
-`~/Desktop/pva-deploy/<arch>/dist/PVA.app` + the DMG. Each arch's folder
-is a single unit: delete it, or run `--clean`, to start over. Inside
+`~/Desktop/pva-deploy/<arch>-macos15/build/` (PyInstaller work tree) and
+`~/Desktop/pva-deploy/<arch>-macos15/dist/PVA.app` + the DMG. Each
+arch-variant folder is a single unit: delete it, or run `--clean`, to start over. Inside
 the repo, `pva-deploy/` is git-ignored.
 
 ## Gatekeeper note (ad-hoc builds)
@@ -89,7 +141,7 @@ double-click. On the machine you install it on:
 3. Confirm in the dialog that appears. This is a one-time step; after
    the first approved launch, double-clicking works normally.
 
-`spctl --assess --type execute pva-deploy/<arch>/dist/PVA.app` will report the
+`spctl --assess --type execute pva-deploy/<arch>-<variant>/dist/PVA.app` will report the
 app as rejected -- that is expected for an ad-hoc build and is
 informational only. This applies equally to an Intel (`x86_64`) DMG
 built via Rosetta: the same right-click > Open, once.
@@ -102,7 +154,7 @@ Notarization and a real Developer ID are out of scope for now; pass
 Both platforms' builds register PVA as an opener for `.pyv` session
 files and `.hdf`/`.h5` data files: double-clicking a `.pyv` loads it,
 and opening an HDF file seeds a fresh, untitled session from the stock
-**Data Products / First Axis Slice** template pointed at that file
+**First Axis Slice** template pointed at that file
 (`_pva/views/launch.py` owns the runtime side; `_pva/run.py`'s
 `PvaApplication` catches the macOS `QFileOpenEvent`/argv path and hands
 it off once the window exists). On macOS this comes from
@@ -144,7 +196,8 @@ conda run -n pyvisual-apps-dev python -m pytest deploy/tests -q
 
 (`pyproject.toml`'s `testpaths` does not cover this pre-release deploy
 tooling -- run the path explicitly.) This covers `deploy.sh`
-(`test_deploy_sh.py`), `deploy-linux.sh` (`test_deploy_linux_sh.py`),
+(`test_deploy_sh.py`), the minimum-OS checker
+(`test_check_min_os.py`), `deploy-linux.sh` (`test_deploy_linux_sh.py`),
 `deploy-all.sh` (`test_deploy_all_sh.py`), the in-container
 `deploy/linux/build.sh` (`test_linux_build_sh.py`), the static Linux/
 AppImage assets and `deploy/linux/extract_appimage.sh`
@@ -222,6 +275,18 @@ root recipe's runtime deps or pins change, mirror the change here by
 hand. This same recipe, unchanged, is baked into the Linux builder
 image (see below).
 
+`deploy/environment-macos12.yml` is a hand-synced twin of
+`deploy/environment.yml` that differs only in its `name:` line and the
+`pyside6` pin (6.9.3 instead of 6.11.1); keep every other line identical
+when editing either file. `test_env_recipes_differ_only_in_pyside6_pin`
+enforces that. Linux still bakes `deploy/environment.yml`.
+
+All three recipes (the root dev recipe and both deploy recipes) pin
+`pyvista==0.48.4` and `vtk==9.6.2` right after `psi-pyvisual`, which
+pulls pyvista in; the pins keep every env and bundle on the same
+pyvista/VTK. `test_env_recipes_agree_on_pyvista_and_vtk_pins` checks
+that they match.
+
 ## ffmpeg
 
 Both `environment.yml` (dev) and `deploy/environment.yml` pin
@@ -278,9 +343,10 @@ See `deploy/linux/README.md` for the full build, output layout, and a
 
 ## Building everything (deploy-all.sh)
 
-`deploy-all.sh`, at the repo root, orchestrates all four packaging
-targets (`macos-arm64`, `macos-x86_64`, `linux-aarch64`, `linux-x86_64`)
-in one run, calling `deploy.sh`/`deploy-linux.sh` for each:
+`deploy-all.sh`, at the repo root, orchestrates all six packaging
+targets (`macos15-arm64`, `macos12-arm64`, `macos15-x86_64`,
+`macos12-x86_64`, `linux-aarch64`, `linux-x86_64`) in one run, calling
+`deploy.sh --variant <macosNN>`/`deploy-linux.sh` for each:
 
 ```sh
 ./deploy-all.sh --out desktop
@@ -295,10 +361,11 @@ the run -- every target is attempted and reported -- unless
 per target: status, elapsed time, artifact path and size, log path)
 and exits 1 if any target failed.
 
-`--targets LIST` selects a comma list of target names (or `all`, the
-default); `--prepare-envs` runs `deploy.sh --env-only` for each
-selected macOS target and stops, useful for warming both conda envs
-ahead of a real run. `--out`, `--no-smoke`, and `--clean` forward to
-every target; `--skip-env` forwards to the macOS ones only (there is no
+`--targets LIST` selects a comma list of target names (e.g.
+`--targets macos12-arm64`), or `all`, the default; `--prepare-envs`
+runs `deploy.sh --env-only` for each selected macOS target and stops,
+useful for warming the selected macOS conda envs ahead of a real run.
+`--out`, `--no-smoke`, and `--clean` forward to every target;
+`--skip-env` forwards to the macOS ones only (there is no
 equivalent concept for the Dockerized Linux builds). See
 `./deploy-all.sh --help` for the full flag list.

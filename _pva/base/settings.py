@@ -178,7 +178,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     "align.rtol": SettingSpec(
         "align.rtol",
         "Alignment tolerance",
-        "Relative tolerance for scale-alignment comparisons.",
+        "Relative tolerance for scale-alignment comparisons, floored at that fraction of one grid spacing.",
         SettingKind.FLOAT,
         minimum=0.0,
         step=1e-6,
@@ -281,7 +281,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     "capture.directory": SettingSpec(
         "capture.directory",
         "Screenshots folder",
-        "Where Capture Viewport saves screenshots; blank uses the PVA "
+        "Where Screenshot saves screenshots; blank uses the PVA "
         "home's screenshots folder.",
         SettingKind.DIRECTORY,
     ),
@@ -326,14 +326,21 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         minimum=1,
         maximum=1000,
     ),
+    "editing.confirm_reload": SettingSpec(
+        "editing.confirm_reload",
+        "Confirm before reloading a session",
+        "Ask to save or discard unsaved changes before Reload Session "
+        "re-reads the file; off reloads immediately.",
+        SettingKind.BOOL,
+    ),
     "evaluation.slow_warning": SettingSpec(
         "evaluation.slow_warning",
-        "Slow node warning",
-        "Seconds an evaluation pass may run before the terminal logs a "
-        "warning naming the nodes still pending; 0 disables.",
+        "Slow computation warning",
+        "Seconds a single node computation may run before the terminal "
+        "logs a warning naming it; 0 disables.",
         SettingKind.FLOAT,
         minimum=0.0,
-        step=5.0,
+        step=1.0,
         unit="s",
         decimals=0,
     ),
@@ -482,9 +489,10 @@ class Settings:
         "capture.ffmpeg": "",  # blank -> the app's own ffmpeg, else imageio-ffmpeg, else PATH
         "capture.jobs": 0,  # 0 -> half the machine's CPU count
         "editing.undo_depth": 100,  # HistoryController's per-stack limit
-        # live: seconds an evaluation pass may run before the terminal
-        # warns which nodes are still pending; 0 disables.
-        "evaluation.slow_warning": 30.0,  # s
+        "editing.confirm_reload": True,
+        # live: seconds a single node computation may run before the
+        # terminal logs a warning naming it; 0 disables.
+        "evaluation.slow_warning": 3.0,  # s
     }
 
     #: Creation defaults: consulted once, at node/routine creation, to
@@ -517,6 +525,7 @@ class Settings:
             "capture.jobs",
             "tracer.timeout",
             "editing.undo_depth",
+            "editing.confirm_reload",
             "evaluation.slow_warning",
         }
     )

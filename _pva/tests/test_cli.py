@@ -28,6 +28,11 @@ class TestParseHeadless:
         assert args.size == (640, 360)
         assert args.jobs == 0
         assert args.keep_frames is False
+        assert args.frames_only is False
+
+    def test_frames_only_flag(self):
+        args = parse_headless(["--headless", "a.pyv", "--animate", "--frames-only"])
+        assert args.frames_only is True
 
     def test_animate_form_with_no_value_uses_blank_name(self):
         args = parse_headless(["--headless", "a.pyv", "--animate"])
@@ -96,6 +101,63 @@ class TestParseHeadless:
             )
         assert exc.value.code == 2
 
+    def test_export_scene_form(self):
+        args = parse_headless(["--headless", "a.pyv", "--export-scene", "out.gltf"])
+        assert args.export_scene == Path("out.gltf")
+        assert args.screenshot is None
+        assert args.animate is None
+        assert args.zoom == 1.0
+
+    def test_export_scene_with_screenshot_exits_2(self):
+        with pytest.raises(SystemExit) as exc:
+            parse_headless(
+                [
+                    "--headless",
+                    "a.pyv",
+                    "--export-scene",
+                    "out.gltf",
+                    "--screenshot",
+                    "out.png",
+                ]
+            )
+        assert exc.value.code == 2
+
+    def test_export_scene_with_animate_exits_2(self):
+        with pytest.raises(SystemExit) as exc:
+            parse_headless(
+                ["--headless", "a.pyv", "--export-scene", "out.gltf", "--animate"]
+            )
+        assert exc.value.code == 2
+
+    def test_zoom_parses(self):
+        args = parse_headless(
+            ["--headless", "a.pyv", "--screenshot", "out.png", "--zoom", "2.5"]
+        )
+        assert args.zoom == 2.5
+
+    @pytest.mark.parametrize("value", ["0", "-1", "-0.5"])
+    def test_non_positive_zoom_exits_2(self, value):
+        with pytest.raises(SystemExit) as exc:
+            parse_headless(
+                ["--headless", "a.pyv", "--screenshot", "out.png", "--zoom", value]
+            )
+        assert exc.value.code == 2
+
+    def test_new_fields_default_when_constructed_by_keyword(self):
+        args = HeadlessArgs(
+            session=Path("a.pyv"),
+            screenshot=Path("out.png"),
+            animate=None,
+            out=None,
+            plotter=None,
+            size=None,
+            jobs=0,
+            frames_dir=None,
+            keep_frames=False,
+        )
+        assert args.export_scene is None
+        assert args.zoom == 1.0
+
     def test_missing_headless_value_exits_2(self):
         with pytest.raises(SystemExit) as exc:
             parse_headless(["--headless"])
@@ -120,6 +182,10 @@ class TestParseProgressLine:
         assert parse_progress_line("PVA_PROGRESS 3 10") == ("PVA_PROGRESS", "3", "10")
 
     def test_done_line(self):
+        assert parse_progress_line("PVA_FRAMES /x/y-frames") == (
+            "PVA_FRAMES",
+            "/x/y-frames",
+        )
         assert parse_progress_line("PVA_DONE /tmp/out.png") == (
             "PVA_DONE",
             "/tmp/out.png",

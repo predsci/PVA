@@ -37,7 +37,7 @@ group is something the user does afterward, in the file system.
 
 File format (``.pyvt``, plain YAML, key order canonical)::
 
-    version: 0.1.0
+    version: 1.0.0
     name: MAS Reader
     nodes:
       - type: File
@@ -45,13 +45,18 @@ File format (``.pyvt``, plain YAML, key order canonical)::
         position: [0.0, 0.0]
         ports: {inputs: left, outputs: right}  # optional; absent -> node
                                 # class defaults ("left"/"right")
+        port_sides: {x: top}    # optional per-input side overrides; omitted
+                                # when empty
         exposed: [lps]          # optional; absent -> no catalog port exposed
-                                # (SCHEMA § parameter ports; strict -- an edge
+                                # and no quiet port pinned visible (SCHEMA
+                                # § parameter ports; strict -- an edge
                                 # indexing an unexposed catalog port fails)
         params: {...}          # optional; absent keys (or the whole map) keep
                                 # constructor defaults
         locks: [...]           # optional; absent -> nothing locked
         symmetric: [...]       # optional; absent -> nothing symmetric
+        frames: {...}          # optional; absent -> every framed VECTOR "rtp"
+        display_units: {...}   # optional; absent -> no per-component overrides
         cache_policy: auto     # optional; absent -> constructor default
       - type: MAS File
         title: MAS File
@@ -66,6 +71,9 @@ File format (``.pyvt``, plain YAML, key order canonical)::
     notes:
       - {title: Note, body: "", node: 1, collapsed: false}
       - {title: Note, body: "", group: 0, collapsed: false}
+    opacity_functions:    # optional; absent -> none.  The custom opacity
+                          # functions the saved Plots reference (``@name``)
+      - {name: ramp, points: [[0.0, 0.0], [1.0, 1.0]], interp: linear}
 
 ``nodes`` positions are absolute scene units relative to the
 template's own minimum corner (so ``(0, 0)`` is always some member's
@@ -102,20 +110,35 @@ import yaml
 
 from ..utils.typing import PathLike
 from .errors import SessionError, ValidationError
-from .fileversion import APP_VERSION, check_file_version
+from .fileversion import FORMAT_VERSION, check_file_version
 from .graph import Graph
 from .groups import whole_groups
 from .nodes.abc import INPUT_SIDES, OUTPUT_SIDES, Node
+from .nodes.leaves import PlotNode
 from .notes import NoteHost
+from .opacity_functions import (
+    OpacityFunction,
+    custom_name,
+    fn_to_entry,
+    functions_from_document,
+    is_custom,
+    register_overlay,
+    resolve,
+)
 from .paths import groups_dir
 from .registries import NODE_REGISTRY
 from .session import (
+    INTEGER_TWINS,
+    TWIN_INTEGERS,
     ensure_plain,
     node_recipe,
     restore_cache_policy,
+    restore_display_units,
     restore_exposed,
+    restore_frames,
     restore_locks,
     restore_params,
+    restore_port_overrides,
     restore_port_sides,
     restore_position,
     restore_symmetric,
@@ -137,18 +160,20 @@ __all__ = [
     "instantiate_template",
     "TemplateTree",
     "scan_template_tree",
+    "stock_groups_dir",
     "stock_groups",
     "user_groups",
     "slugify",
+    "template_path",
     "rename_template",
     "delete_template",
 ]
 
-#: The template-file structure version: the running application version
-#: (:data:`~_pva.base.fileversion.APP_VERSION`), same app-version rule
-#: as :data:`~_pva.base.session.CURRENT_VERSION` (SCHEMA, "Session
-#: file").
-TEMPLATE_VERSION: str = APP_VERSION
+#: The template-file format version
+#: (:data:`~_pva.base.fileversion.FORMAT_VERSION`; the app version moves
+#: independently), same rule as :data:`~_pva.base.session.CURRENT_VERSION`
+#: (SCHEMA, "Session file").
+TEMPLATE_VERSION: str = FORMAT_VERSION
 
 #: The template-file extension.
 TEMPLATE_EXTENSION: str = ".pyvt"
@@ -167,19 +192,21 @@ TemplateEdgeTuple = tuple[int, int, str, str | None, str | None]
 @dataclass(frozen=True, slots=True)
 class TemplateNode:
     """One template member: type, title, relative position, port
-    sides, and optional param/lock/symmetric/cache_policy/exposed
-    overrides.
+    sides, and optional param/lock/symmetric/frames/display_units/
+    cache_policy/exposed overrides.
 
     ``params`` / ``locks`` / ``symmetric`` / ``cache_policy`` absent
     (``None`` / empty) means "constructor defaults" -- a template need
     not pin every value, only the ones that make it useful (e.g. a
     pre-filled file path).  ``input_side`` / ``output_side`` default to
-    the node class's own defaults (``"left"`` / ``"right"``).
-    ``exposed`` (SCHEMA § parameter ports) lists the catalog
-    ports this template member carries pre-added -- empty means "no
-    catalog port exposed"; an edge indexing a port not in ``exposed``
-    (and not a fixed port) fails at drop time exactly like a session
-    edge into an unexposed catalog port (strict, no migrations).
+    the node class's own defaults (``"left"`` / ``"right"``);
+    ``port_sides`` holds per-input side overrides (``None`` = none).
+    ``exposed`` (SCHEMA § parameter ports) lists the catalog ports this
+    template member carries pre-added and the quiet ports it pins
+    visible -- empty means "no catalog port exposed"; an edge indexing
+    a port not in ``exposed`` (and not a fixed port) fails at drop time
+    exactly like a session edge into an unexposed catalog port (strict,
+    no migrations).
     """
 
     type: str
@@ -188,10 +215,13 @@ class TemplateNode:
     params: dict[str, Any] | None = None
     locks: tuple[str, ...] = ()
     symmetric: tuple[str, ...] = ()
+    frames: dict[str, str] | None = None
+    display_units: dict[str, list[str | None]] | None = None
     cache_policy: str | None = None
     input_side: str = "left"
     output_side: str = "right"
     exposed: tuple[str, ...] = ()
+    port_sides: dict[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +285,7 @@ class Template:
     edges: tuple[TemplateEdge, ...]
     groups: tuple[TemplateGroup, ...] = ()
     notes: tuple[TemplateNote, ...] = ()
+    opacity_functions: tuple[OpacityFunction, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -308,16 +339,21 @@ def template_from_graph(graph: Graph, member_ids: Iterable[int], name: str) -> T
         ports = recipe["ports"]
         nodes.append(
             TemplateNode(
-                type=recipe["type"],
+                type=TWIN_INTEGERS.get(recipe["type"], recipe["type"])
+                if recipe.get("dtype") == "integer"
+                else recipe["type"],
                 title=recipe["title"],
                 position=(pos_x - min_x, pos_y - min_y),
                 params=recipe["params"],
                 locks=tuple(recipe.get("locks", ())),
                 symmetric=tuple(recipe.get("symmetric", ())),
+                frames=recipe.get("frames"),
+                display_units=recipe.get("display_units"),
                 cache_policy=recipe["cache_policy"],
                 input_side=ports["inputs"],
                 output_side=ports["outputs"],
                 exposed=tuple(recipe.get("exposed", ())),
+                port_sides=recipe.get("port_sides"),
             )
         )
 
@@ -364,7 +400,26 @@ def template_from_graph(graph: Graph, member_ids: Iterable[int], name: str) -> T
         edges=tuple(edges),
         groups=groups,
         notes=tuple(notes),
+        opacity_functions=_referenced_opacity_functions(graph, ids),
     )
+
+
+def _referenced_opacity_functions(
+    graph: Graph, ids: Iterable[int]
+) -> tuple[OpacityFunction, ...]:
+    """The custom opacity functions the Plot members among ``ids``
+    reference (first-use order); unresolvable names are skipped."""
+    out: dict[str, OpacityFunction] = {}
+    for nid in ids:
+        node = graph.node(nid)
+        if not isinstance(node, PlotNode):
+            continue
+        value = node.params["opacity"].value
+        if is_custom(value) and custom_name(value) not in out:
+            fn = resolve(custom_name(value))
+            if fn is not None:
+                out[fn.name] = fn
+    return tuple(out.values())
 
 
 def _snapshot_groups(
@@ -441,16 +496,21 @@ def template_to_doc(tmpl: Template) -> dict[str, Any]:
         "edges": [_template_edge_entry(edge) for edge in tmpl.edges],
         "groups": [_template_group_entry(group) for group in tmpl.groups],
         "notes": [_template_note_entry(note) for note in tmpl.notes],
+        "opacity_functions": [fn_to_entry(fn) for fn in tmpl.opacity_functions],
     }
 
 
 def _template_node_entry(node: TemplateNode) -> dict[str, Any]:
     entry: dict[str, Any] = {
-        "type": node.type,
+        "type": INTEGER_TWINS.get(node.type, node.type),
         "title": node.title,
         "position": [float(node.position[0]), float(node.position[1])],
         "ports": {"inputs": node.input_side, "outputs": node.output_side},
     }
+    if node.port_sides:
+        entry["port_sides"] = dict(node.port_sides)
+    if node.type in INTEGER_TWINS:
+        entry["dtype"] = "integer"
     if node.exposed:
         entry["exposed"] = list(node.exposed)
     if node.params is not None:
@@ -459,6 +519,10 @@ def _template_node_entry(node: TemplateNode) -> dict[str, Any]:
         entry["locks"] = list(node.locks)
     if node.symmetric:
         entry["symmetric"] = list(node.symmetric)
+    if node.frames:
+        entry["frames"] = node.frames
+    if node.display_units:
+        entry["display_units"] = node.display_units
     if node.cache_policy is not None:
         entry["cache_policy"] = node.cache_policy
     return entry
@@ -533,8 +597,16 @@ def template_from_doc(doc: Any, source: str = "<template>") -> Template:
         _checked_template_note(entry, i, len(nodes), len(groups), source)
         for i, entry in enumerate(notes_doc)
     )
+    functions = tuple(
+        functions_from_document(doc.get("opacity_functions"), source)
+    )
     return Template(
-        name=name, nodes=tuple(nodes), edges=tuple(edges), groups=groups, notes=notes
+        name=name,
+        nodes=tuple(nodes),
+        edges=tuple(edges),
+        groups=groups,
+        notes=notes,
+        opacity_functions=functions,
     )
 
 
@@ -547,6 +619,8 @@ def _checked_template_node(entry: Any, index: int, source: str) -> TemplateNode:
     type_name = entry["type"]
     if not isinstance(type_name, str):
         raise SessionError(f"{source}: node[{index}] 'type' must be a string")
+    if entry.get("dtype") == "integer":
+        type_name = TWIN_INTEGERS.get(type_name, type_name)
     title = entry["title"]
     if not isinstance(title, str):
         raise SessionError(f"{source}: node[{index}] 'title' must be a string")
@@ -573,6 +647,14 @@ def _checked_template_node(entry: Any, index: int, source: str) -> TemplateNode:
         raise SessionError(
             f"{source}: node[{index}] 'symmetric' must be a list of strings"
         )
+    frames = entry.get("frames")
+    if frames is not None and not isinstance(frames, dict):
+        raise SessionError(f"{source}: node[{index}] 'frames' must be a mapping")
+    display_units = entry.get("display_units")
+    if display_units is not None and not isinstance(display_units, dict):
+        raise SessionError(
+            f"{source}: node[{index}] 'display_units' must be a mapping"
+        )
     exposed = entry.get("exposed", [])
     if not isinstance(exposed, list) or not all(
         isinstance(name, str) for name in exposed
@@ -583,6 +665,18 @@ def _checked_template_node(entry: Any, index: int, source: str) -> TemplateNode:
     cache_policy = entry.get("cache_policy")
     if cache_policy is not None and not isinstance(cache_policy, str):
         raise SessionError(f"{source}: node[{index}] 'cache_policy' must be a string")
+    port_sides = entry.get("port_sides")
+    if port_sides is not None and (
+        not isinstance(port_sides, dict)
+        or not all(
+            isinstance(name, str) and isinstance(side, str)
+            for name, side in port_sides.items()
+        )
+    ):
+        raise SessionError(
+            f"{source}: node[{index}] 'port_sides' must be a mapping of "
+            "input name to side"
+        )
     input_side, output_side = _checked_template_ports(entry, f"node[{index}]", source)
     return TemplateNode(
         type=type_name,
@@ -591,10 +685,13 @@ def _checked_template_node(entry: Any, index: int, source: str) -> TemplateNode:
         params=params,
         locks=tuple(locks),
         symmetric=tuple(symmetric),
+        frames=frames,
+        display_units=display_units,
         cache_policy=cache_policy,
         input_side=input_side,
         output_side=output_side,
         exposed=tuple(exposed),
+        port_sides=port_sides or None,
     )
 
 
@@ -826,7 +923,7 @@ def save_template(tmpl: Template, directory: PathLike) -> Path:
         On non-plain data (should not happen for a well-formed
         :class:`Template`) or a write failure.
     """
-    target = Path(directory) / f"{slugify(tmpl.name)}{TEMPLATE_EXTENSION}"
+    target = template_path(directory, tmpl.name)
     doc = template_to_doc(tmpl)
     ensure_plain(doc, "template document")
     text = yaml.safe_dump(
@@ -894,6 +991,7 @@ def instantiate_template(
         If a member's type is not registered in ``NODE_REGISTRY``, or
         a saved param/lock could not be restored.
     """
+    register_overlay(tmpl.opacity_functions)
     nodes: list[Node] = []
     for i, tnode in enumerate(tmpl.nodes):
         if tnode.type not in NODE_REGISTRY:
@@ -912,7 +1010,10 @@ def instantiate_template(
             restore_params(node, tnode.params, i)
         restore_locks(node, list(tnode.locks) or None, i)
         restore_symmetric(node, list(tnode.symmetric) or None, i)
+        restore_frames(node, tnode.frames, i)
+        restore_display_units(node, tnode.display_units, i)
         restore_exposed(node, list(tnode.exposed) or None, i)
+        restore_port_overrides(node, tnode.port_sides, i)
         nodes.append(node)
     edges: list[TemplateEdgeTuple] = [
         (edge.src, edge.dst, edge.port, edge.component, edge.src_port)
@@ -999,18 +1100,22 @@ def scan_template_tree(root: PathLike) -> TemplateTree:
     return TemplateTree(folders=tuple(folders), entries=tuple(entries))
 
 
+def stock_groups_dir() -> Path:
+    """The directory the stock groups ship in
+    (``_pva/base/stock_groups/``), located via :mod:`importlib.
+    resources` so a packaged build finds it the same way; an app run
+    from source resolves it as a plain directory.  The directory may
+    not exist."""
+    return Path(str(importlib.resources.files("_pva.base") / "stock_groups"))
+
+
 def stock_groups() -> TemplateTree:
     """Stock groups shipped under ``_pva/base/stock_groups/``,
     as a nested :class:`TemplateTree`.
 
-    Located via :mod:`importlib.resources` so a future packaged build
-    (not yet configured) finds them the same way; an app run from
-    source resolves them as plain files.
+    Located through :func:`stock_groups_dir`.
     """
-    root = importlib.resources.files("_pva.base") / "stock_groups"
-    if not root.is_dir():
-        return TemplateTree()
-    return scan_template_tree(Path(str(root)))
+    return scan_template_tree(stock_groups_dir())
 
 
 def user_groups(directory: PathLike | None = None) -> TemplateTree:
@@ -1041,6 +1146,15 @@ def slugify(name: str) -> str:
     """
     slug = _SLUG_RE.sub("-", name.strip().lower()).strip("-")
     return slug or "template"
+
+
+def template_path(directory: PathLike, name: str) -> Path:
+    """Where a template called ``name`` lives under ``directory``:
+    ``<directory>/<slugify(name)>.pyvt``.  Several display names share
+    one slug (case, spacing, punctuation), so a save prompt checks this
+    path for an existing file before :func:`save_template` overwrites
+    it."""
+    return Path(directory) / f"{slugify(name)}{TEMPLATE_EXTENSION}"
 
 
 # ---------------------------------------------------------------------------
@@ -1115,7 +1229,7 @@ def rename_template(
     if not stripped:
         raise ValidationError("a template name cannot be blank")
     tmpl = load_template(target)
-    new_path = target.parent / f"{slugify(stripped)}{TEMPLATE_EXTENSION}"
+    new_path = template_path(target.parent, stripped)
     if new_path != target and new_path.exists():
         raise ValidationError(
             f"a template named {stripped!r} already exists ({new_path})"

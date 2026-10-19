@@ -133,6 +133,28 @@ class TestGeometryEngineReadall:
             out.values["val"].value, [100.0, 200.0, 300.0, 400.0]
         )
 
+    def test_length_unit_converts_radii_to_r_sun(self, geom_points_h5):
+        """A non-default ``unit`` must change the numbers, not just the
+        tag: consumers read ``r.value`` as solar radii."""
+        engine = GeometryEngine(geom_points_h5, geometry="pts", unit="km")
+        out = engine.call("readall")
+        assert out.r.unit == u.R_sun
+        expected = (np.array([10.0, 20.0, 30.0, 40.0]) * u.km).to_value(u.R_sun)
+        np.testing.assert_allclose(out.r.value, expected)
+        assert out.r.value[0] < 1e-3  # 10 km is a tiny fraction of a solar radius
+
+    def test_length_unit_applies_to_cartesian_columns(self, geom_xyz_h5):
+        engine = GeometryEngine(
+            geom_xyz_h5, geometry="xyzcol", components="x,y,z", unit="AU"
+        )
+        out = engine.call("readall")
+        assert out.r.unit == u.R_sun
+        x = np.array([1.0, 0.0, 0.0, 1.0, 2.0])
+        y = np.array([0.0, 1.0, 0.0, 1.0, 0.0])
+        z = np.array([0.0, 0.0, 1.0, 1.0, 2.0])
+        expected = (xyz_to_rtp(np.stack((x, y, z), axis=0))[0] * u.AU).to_value(u.R_sun)
+        np.testing.assert_allclose(out.r.value, expected)
+
     def test_lines_readall_is_fieldlines_with_nan_padding(self, geom_lines_h5):
         engine = GeometryEngine(geom_lines_h5, geometry="lines", values=("vals",))
         out = engine.call("readall")

@@ -10,9 +10,11 @@ never a headed window (``QT_QPA_PLATFORM=offscreen``).
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import os
 import resource
+import shutil
 import signal
 import subprocess
 import sys
@@ -241,6 +243,9 @@ class FakeViewport:
     def set_depth_peeling(self, *args: object, **kwargs: object) -> None:
         pass
 
+    def _apply_letterbox(self, aspect: float | None) -> None:
+        self.calls.append(("apply_letterbox", aspect))
+
 
 # ---------------------------------------------------------------------------
 # render_roots
@@ -352,7 +357,7 @@ class TestHeadlessSceneRenderFrame:
         graph.node(cid).params.set("active", True)
         graph.connect(cid, ptid, "scene")
         camera_spec = CameraSpec(
-            node_id=cid, position=(2.0, 0.0, 0.0), focal=None, up=None, active=True
+            node_id=cid, position=(2.0, 0.0, 0.0), focal=None, active=True
         )
         result = PassResult(root_payloads={cid: camera_spec})
         monkeypatch.setattr(Graph, "evaluate", lambda self, roots, **kw: result)
@@ -376,7 +381,7 @@ class TestHeadlessSceneRenderFrame:
         graph.connect(cid, ptid, "scene")
         graph.connect(pid, ptid, "scene")
         camera_spec = CameraSpec(
-            node_id=cid, position=(1.0, 0.0, 0.0), focal=None, up=None, active=True
+            node_id=cid, position=(1.0, 0.0, 0.0), focal=None, active=True
         )
         render_spec = RenderSpec(node_id=pid, call="add_mesh_dataset", data=object())
         result = PassResult(root_payloads={cid: camera_spec, pid: render_spec})
@@ -398,7 +403,7 @@ class TestHeadlessSceneRenderFrame:
         graph.node(ptid).params.set("show_sun", True)
         graph.connect(cid, ptid, "scene")
         camera_spec = CameraSpec(
-            node_id=cid, position=(1.0, 0.0, 0.0), focal=None, up=None, active=True
+            node_id=cid, position=(1.0, 0.0, 0.0), focal=None, active=True
         )
         result = PassResult(root_payloads={cid: camera_spec})
         monkeypatch.setattr(Graph, "evaluate", lambda self, roots, **kw: result)
@@ -422,7 +427,7 @@ class TestHeadlessSceneRenderFrame:
         graph.node(cid).params.set("active", True)
         graph.connect(cid, ptid, "scene")
         camera_spec = CameraSpec(
-            node_id=cid, position=(1.0, 0.0, 0.0), focal=None, up=None, active=True
+            node_id=cid, position=(1.0, 0.0, 0.0), focal=None, active=True
         )
         result = PassResult(root_payloads={cid: camera_spec})
         monkeypatch.setattr(Graph, "evaluate", lambda self, roots, **kw: result)
@@ -498,7 +503,7 @@ class TestHeadlessSceneRenderFrame:
         ptid = graph.add_node(XYZPlotterNode())
         graph.connect(cid, ptid, "scene")
         camera_spec = CameraSpec(
-            node_id=cid, position=(1.0, 0.0, 0.0), focal=None, up=None, active=False
+            node_id=cid, position=(1.0, 0.0, 0.0), focal=None, active=False
         )
         result = PassResult(root_payloads={cid: camera_spec})
         monkeypatch.setattr(Graph, "evaluate", lambda self, roots, **kw: result)
@@ -629,6 +634,97 @@ def animate_session(tmp_path: Path) -> Path:
     return session_path
 
 
+class TestSavedViewportScene:
+    def test_letterbox_applied_once_before_any_camera(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        graph, _sid, pid, ptid = _sphere_plot_graph()
+        cid = graph.add_node(CameraNode())
+        result = PassResult(
+            root_payloads={
+                pid: RenderSpec(pid, "add_mesh", object()),
+                cid: CameraSpec(
+                    node_id=cid, position=(2.0, 0.0, 0.0), focal=None, active=True
+                ),
+            }
+        )
+        monkeypatch.setattr(Graph, "evaluate", lambda self, roots, **kw: result)
+        viewport = FakeViewport()
+        scene = HeadlessScene(
+            graph,
+            graph.node(ptid),
+            [pid, cid],
+            window_size=(64, 64),
+            letterbox=1.5,
+            viewport=viewport,
+        )
+        scene.render_frame()
+        scene.render_frame()
+        names = [name for name, _ in viewport.calls]
+        assert names.count("apply_letterbox") == 1
+        assert names.index("apply_letterbox") < names.index("apply_camera")
+
+
+class TestInitialView:
+    _POSE = {
+        "position": [1.0, 0.0, 0.0],
+        "focal": [0.0, 0.0, 0.0],
+        "up": [0.0, 0.0, 1.0],
+        "view_angle": 30.0,
+        "parallel": False,
+    }
+
+    def _anim(self, camera=None, camera_view=None):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(camera=camera, camera_view=camera_view)
+
+    def _views(self):
+        from _pva.base.camera_views import CameraView
+
+        view_pose = dict(self._POSE, position=[7.0, 0.0, 0.0])
+        return {"Far": CameraView("Far", view_pose, "los", True, 2.0)}, view_pose
+
+    def test_named_view_wins_with_its_letterbox(self):
+        from _pva.headless import _initial_view
+
+        views, view_pose = self._views()
+        anim = self._anim(camera=self._POSE, camera_view="Far")
+        assert _initial_view(anim, None, views) == (view_pose, 2.0)
+
+    def test_missing_name_uses_recorded_camera_and_warns_once(self, capsys):
+        from _pva.headless import _initial_view
+
+        views, _ = self._views()
+        anim = self._anim(camera=self._POSE, camera_view="Gone")
+        assert _initial_view(anim, None, views) == (self._POSE, None)
+        err = capsys.readouterr().err
+        assert err.count("'Gone'") == 1
+
+    def test_camera_only(self):
+        from _pva.headless import _initial_view
+
+        assert _initial_view(self._anim(camera=self._POSE), None) == (self._POSE, None)
+
+    def test_saved_entry_then_none(self):
+        from _pva.base.session import ViewportCamera
+        from _pva.headless import _initial_view
+
+        saved_pose = dict(self._POSE, position=[9.0, 0.0, 0.0])
+        saved = ViewportCamera(1, saved_pose, "fov", False, 1.5)
+        assert _initial_view(self._anim(), saved) == (saved_pose, 1.5)
+        assert _initial_view(self._anim(), None) == (None, None)
+
+    def test_saved_view_beats_the_viewport_entry(self):
+        from _pva.base.session import ViewportCamera
+        from _pva.headless import _initial_view
+
+        views, view_pose = self._views()
+        saved = ViewportCamera(1, dict(self._POSE), "fov", False, 1.5)
+        anim = self._anim(camera_view="Far")
+        assert _initial_view(anim, saved, views) == (view_pose, 2.0)
+
+
 class TestScreenshotEndToEnd:
     def test_screenshot_writes_a_png_at_the_requested_size(self, tmp_path: Path):
         graph, _sid, _pid, _ptid = _sphere_plot_graph()
@@ -653,6 +749,88 @@ class TestScreenshotEndToEnd:
         assert out.exists()
         with Image.open(out) as img:
             assert img.size == (300, 200)
+
+
+class TestExportSceneEndToEnd:
+    def _export(self, tmp_path: Path, name: str, *extra: str):
+        graph, _sid, _pid, _ptid = _sphere_plot_graph()
+        session_path = tmp_path / "s.pyv"
+        save_session(graph, session_path)
+        out = tmp_path / f"{name}.gltf"
+        result = _run_cli(
+            ["--headless", str(session_path), "--export-scene", str(out), *extra],
+            tmp_path,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "PVA_DONE" in result.stdout
+        return out, json.loads(out.with_suffix(".scene.json").read_text())
+
+    def test_writes_gltf_and_sidecar(self, tmp_path: Path):
+        out, sidecar = self._export(tmp_path, "scene")
+        assert len(json.loads(out.read_text())["meshes"]) >= 1
+        assert sidecar["version"] == 1
+        assert sidecar["rotation"] == "pyvista_export_gltf"
+        assert len(sidecar["actors"]) == 1
+        actor = sidecar["actors"][0]
+        assert actor["kind"] == "surface"
+        assert actor["title"] == "Plot"
+        assert actor["index"] == 0
+        # The sphere is uncolored, so it carries a solid color, not a colormap.
+        assert actor["colormap"] is None
+        assert len(actor["color"]) == 3
+        assert {"position", "focal_point", "up", "view_angle", "clipping_range", "parallel"} <= set(
+            sidecar["camera"]
+        )
+
+    def test_zoom_narrows_the_view_angle_without_moving_the_camera(
+        self, tmp_path: Path
+    ):
+        # camera.zoom(F) divides the view angle by F and leaves the position
+        # and focal point where the fit put them.
+        _out, plain = self._export(tmp_path, "plain", "--zoom", "1.0")
+        _out, zoomed = self._export(tmp_path, "zoomed", "--zoom", "2.0")
+        assert zoomed["camera"]["view_angle"] == pytest.approx(
+            plain["camera"]["view_angle"] / 2.0
+        )
+        assert zoomed["camera"]["position"] == pytest.approx(
+            plain["camera"]["position"]
+        )
+        assert zoomed["camera"]["focal_point"] == pytest.approx(
+            plain["camera"]["focal_point"]
+        )
+
+
+class TestScreenshotUsesSavedViewport:
+    def test_saved_pose_changes_the_screenshot(self, tmp_path: Path):
+        from _pva.base.session import ViewportCamera
+
+        graph, _sid, _pid, ptid = _sphere_plot_graph()
+        plain = tmp_path / "plain.pyv"
+        save_session(graph, plain)
+        pose = {
+            "position": [8.0, 0.0, 0.0],
+            "focal": [0.0, 0.0, 0.0],
+            "up": [0.0, 0.0, 1.0],
+            "view_angle": 30.0,
+            "parallel": False,
+        }
+        viewed = tmp_path / "viewed.pyv"
+        save_session(
+            graph,
+            viewed,
+            viewports=[ViewportCamera(ptid, pose, "explicit", False, None)],
+        )
+        shots = {}
+        for name, path in (("plain", plain), ("viewed", viewed)):
+            out = tmp_path / f"{name}.png"
+            result = _run_cli(
+                ["--headless", str(path), "--screenshot", str(out), "--size", "120x90"],
+                tmp_path,
+            )
+            assert result.returncode == 0, result.stderr
+            with Image.open(out) as img:
+                shots[name] = img.convert("RGB").tobytes()
+        assert shots["plain"] != shots["viewed"]
 
 
 class TestAnimateEndToEnd:
@@ -855,6 +1033,61 @@ class TestRunAnimateZeroDrivers:
         with pytest.raises(PvaError, match="no drivers"):
             headless_mod._run_animate(args, settings, graph)
         assert not frames_dir.exists()
+
+
+class TestAnimateSavedCameraView:
+    def test_camera_views_file_changes_the_first_frame(self, tmp_path: Path):
+        from _pva.base.camera_views import CameraView, save_camera_views
+
+        graph, sid, _pid, _ptid = _sphere_plot_graph()
+        driver = Driver(
+            node_id=sid,
+            param="radius",
+            component=None,
+            mode="range",
+            start=1.0,
+            stop=2.0,
+            steps=2,
+            values=(),
+        )
+        graph.add_animation("plain", None, [driver], width=128, height=96)
+        graph.add_animation(
+            "viewed", None, [driver], width=128, height=96, camera_view="Far"
+        )
+        session_path = tmp_path / "s.pyv"
+        save_session(graph, session_path)
+        pose = {
+            "position": [12.0, 0.0, 0.0],
+            "focal": [0.0, 0.0, 0.0],
+            "up": [0.0, 0.0, 1.0],
+            "view_angle": 30.0,
+            "parallel": False,
+        }
+        save_camera_views(
+            [CameraView("Far", pose, "explicit", False, None)],
+            tmp_path / "pva_home" / "user-settings" / "camera-views.yaml",
+        )
+        shots = {}
+        for name in ("plain", "viewed"):
+            frames_dir = tmp_path / f"{name}-frames"
+            result = _run_cli(
+                [
+                    "--headless",
+                    str(session_path),
+                    "--animate",
+                    name,
+                    "--jobs",
+                    "1",
+                    "--frames-only",
+                    "--frames-dir",
+                    str(frames_dir),
+                ],
+                tmp_path,
+            )
+            assert result.returncode == 0, result.stderr
+            with Image.open(frames_dir / "frame-00000.png") as img:
+                shots[name] = img.convert("RGB").tobytes()
+        assert shots["plain"] != shots["viewed"]
 
 
 class TestAnimateFirstFrame:
@@ -1472,3 +1705,192 @@ class TestAnimateWindowDriverEndToEnd:
         frames = sorted(frames_dir.glob("frame-*.png"))
         assert len(frames) == 4
         assert out.exists() and out.stat().st_size > 0
+
+
+class TestAnimateFramesLocations:
+    """Where an animation's frames land: a ``tempfile`` scratch folder
+    when discarded, the ``<movie stem>-frames`` sibling when kept, an
+    explicit ``--frames-dir`` over both, and no ffmpeg at all for a
+    frames-only render.  In-process, ``--jobs 1``."""
+
+    def _session(self, tmp_path: Path, **fields: object) -> Path:
+        graph, sid, _pid, _ptid = _sphere_plot_graph()
+        driver = Driver(
+            node_id=sid,
+            param="radius",
+            component=None,
+            mode="range",
+            start=1.0,
+            stop=2.0,
+            steps=3,
+            values=(),
+        )
+        graph.add_animation(
+            "orbit", None, [driver], width=64, height=48, **fields
+        )
+        path = tmp_path / "s.pyv"
+        save_session(graph, path)
+        return path
+
+    def _args(self, session: Path, out: Path, **over: object) -> HeadlessArgs:
+        base: dict[str, object] = dict(
+            session=session,
+            screenshot=None,
+            animate="orbit",
+            out=out,
+            plotter=None,
+            size=None,
+            jobs=1,
+            frames_dir=None,
+            keep_frames=False,
+        )
+        base.update(over)
+        return HeadlessArgs(**base)
+
+    @staticmethod
+    def _no_ffmpeg(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+        import _pva.headless as headless_mod
+
+        calls: list[int] = []
+
+        def _boom(_settings: object) -> str:
+            calls.append(1)
+            raise AssertionError("find_ffmpeg must not be called")
+
+        monkeypatch.setattr(headless_mod, "find_ffmpeg", _boom)
+        return calls
+
+    def test_discarded_frames_use_a_tempfile_scratch_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    ):
+        import tempfile
+
+        import _pva.headless as headless_mod
+
+        session = self._session(tmp_path)
+        made = self._spy_mkdtemp(monkeypatch)
+        out = tmp_path / "m.mp4"
+        assert headless_mod.run_headless(self._args(session, out)) == 0
+        assert len(made) == 1
+        assert made[0].name.startswith("pva-animate-")
+        assert made[0].resolve().parent == Path(tempfile.gettempdir()).resolve()
+        assert not made[0].exists()
+        from _pva.base.paths import pva_home
+
+        assert not (pva_home() / "tmp").exists()
+        assert not any(pva_home().rglob("frame-*.png"))
+        assert out.exists()
+        assert not (tmp_path / "m-frames").exists()
+        assert "PVA_FRAMES" not in capsys.readouterr().out
+
+    def test_kept_frames_land_beside_the_movie_and_clear_stale_ones(
+        self, tmp_path: Path, capsys
+    ):
+        import _pva.headless as headless_mod
+
+        session = self._session(tmp_path, keep_frames=True)
+        out = tmp_path / "m.mp4"
+        folder = tmp_path / "m-frames"
+        folder.mkdir()
+        (folder / "frame-00099.png").write_text("stale")
+        (folder / "notes.txt").write_text("keep me")
+        assert headless_mod.run_headless(self._args(session, out)) == 0
+        assert sorted(p.name for p in folder.glob("frame-*.png")) == [
+            "frame-00000.png",
+            "frame-00001.png",
+            "frame-00002.png",
+        ]
+        assert (folder / "notes.txt").exists()
+        lines = capsys.readouterr().out.splitlines()
+        frames_at = lines.index(f"PVA_FRAMES {folder}")
+        assert frames_at < lines.index(f"PVA_DONE {out}")
+        assert out.exists()
+
+    @staticmethod
+    def _spy_mkdtemp(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+        import tempfile
+
+        made: list[Path] = []
+        real = tempfile.mkdtemp
+
+        def _spy(*args: object, **kwargs: object) -> str:
+            path = real(*args, **kwargs)
+            made.append(Path(path))
+            return path
+
+        monkeypatch.setattr(tempfile, "mkdtemp", _spy)
+        return made
+
+    def test_terminated_removes_the_scratch_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import _pva.headless as headless_mod
+
+        session = self._session(tmp_path)
+        made = self._spy_mkdtemp(monkeypatch)
+
+        def _boom(*_args: object, **_kwargs: object) -> int:
+            raise headless_mod._Terminated()
+
+        monkeypatch.setattr(headless_mod, "_render_chunk", _boom)
+        code = headless_mod.run_headless(self._args(session, tmp_path / "m.mp4"))
+        assert code == 130
+        assert len(made) == 1
+        assert not made[0].exists()
+
+    def test_missing_ffmpeg_keeps_the_scratch_folder_and_names_it(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    ):
+        import _pva.headless as headless_mod
+        from _pva.base.errors import PvaError
+
+        session = self._session(tmp_path)
+        made = self._spy_mkdtemp(monkeypatch)
+
+        def _missing(_settings: object) -> str:
+            raise PvaError("ffmpeg not found")
+
+        monkeypatch.setattr(headless_mod, "find_ffmpeg", _missing)
+        code = headless_mod.run_headless(self._args(session, tmp_path / "m.mp4"))
+        assert code == 1
+        assert len(made) == 1
+        assert len(list(made[0].glob("frame-*.png"))) == 3
+        errors = [
+            line
+            for line in capsys.readouterr().out.splitlines()
+            if line.startswith("PVA_ERROR")
+        ]
+        assert len(errors) == 1
+        assert f"rendered frames kept in {made[0]}" in errors[0]
+        shutil.rmtree(made[0], ignore_errors=True)
+
+    @pytest.mark.parametrize("via_flag", [False, True])
+    def test_frames_only_never_runs_ffmpeg(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys, via_flag: bool
+    ):
+        import _pva.headless as headless_mod
+
+        calls = self._no_ffmpeg(monkeypatch)
+        session = self._session(tmp_path, **({} if via_flag else {"encode": False}))
+        out = tmp_path / "m.mp4"
+        args = self._args(session, out, frames_only=via_flag)
+        assert headless_mod.run_headless(args) == 0
+        folder = tmp_path / "m-frames"
+        assert calls == []
+        assert not out.exists()
+        assert len(list(folder.glob("frame-*.png"))) == 3
+        assert f"PVA_DONE {folder}" in capsys.readouterr().out.splitlines()
+
+    def test_explicit_frames_dir_wins_and_is_cleared(self, tmp_path: Path):
+        import _pva.headless as headless_mod
+
+        session = self._session(tmp_path, keep_frames=True)
+        out = tmp_path / "m.mp4"
+        mine = tmp_path / "mine"
+        mine.mkdir()
+        (mine / "frame-00099.png").write_text("stale")
+        args = self._args(session, out, frames_dir=mine)
+        assert headless_mod.run_headless(args) == 0
+        assert not (mine / "frame-00099.png").exists()
+        assert (mine / "frame-00002.png").exists()
+        assert not (tmp_path / "m-frames").exists()

@@ -110,8 +110,8 @@ class CameraSpec:
     ----------
     node_id : int
         The owning Camera node's id.
-    position, focal, up : tuple of float or None
-        Camera position, focal point, and up vector, each in rtp.
+    position, focal : tuple of float or None
+        Camera position and focal point, each in rtp.
         ``focal`` is populated only in ``"explicit"`` focus mode
         (``None`` otherwise -- ``focus_mode``/``los_view``/``fov_rmin``
         govern the focal point instead).
@@ -137,7 +137,6 @@ class CameraSpec:
     node_id: int
     position: tuple[float, float, float] | None
     focal: tuple[float, float, float] | None
-    up: tuple[float, float, float] | None
     active: bool
     focus_mode: str = "explicit"
     los_view: tuple[float, float, float, float] | None = None

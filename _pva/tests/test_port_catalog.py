@@ -32,24 +32,30 @@ def test_fixed_inputs_and_catalog_never_overlap(type_name: str) -> None:
 def test_no_direction_twin_is_catalog_eligible(type_name: str) -> None:
     """A direction/normal VECTOR row's local-basis twin (``<name>_sph``)
     and its Cartesian counterpart (``<name>``, the twin's name minus
-    the ``_sph`` suffix) never appear in the catalog, in any family: a
-    hidden twin's port would be unusable (only one of the pair is ever
-    visible/forwarded, SCHEMA § Shapes' two-rows-one-shown idiom), and
-    two same-label dots would confuse the card either way -- which is
-    why the twins keep their explicit ``port=False`` -- the sole
-    surviving use of that opt-out."""
+    the ``_sph`` suffix) are never *drive* ports, in any family: a
+    hidden twin's drive port would be unusable (only one of the pair is
+    ever visible/forwarded, SCHEMA § Shapes' two-rows-one-shown idiom),
+    and two same-label dots would confuse the card either way -- which
+    is why the twins keep their explicit ``port=False``.  The wire-in
+    path is the one explicit frame-following port named after the
+    Cartesian row, shadowing both twins; the ``<name>_sph`` name itself
+    never appears in the catalog."""
     node = _instantiate(type_name)
-    catalog = set(node.port_catalog())
+    catalog = node.port_catalog()
     declared = {p.name for p in node.params.declared}
     for sph_name in {n for n in declared if n.endswith("_sph")}:
         assert sph_name not in catalog, (
             f"{type_name}: {sph_name!r} is a direction twin but is catalog-eligible"
         )
         cartesian_name = sph_name[: -len("_sph")]
-        if cartesian_name in declared:
-            assert cartesian_name not in catalog, (
+        if cartesian_name in declared and cartesian_name in catalog:
+            port = catalog[cartesian_name]
+            assert port.drives is None and port.shadows == (
+                cartesian_name,
+                sph_name,
+            ), (
                 f"{type_name}: {cartesian_name!r} is a direction twin's "
-                "Cartesian counterpart but is catalog-eligible"
+                "Cartesian counterpart but is a drive port"
             )
 
 
@@ -87,13 +93,19 @@ def test_catalog_covers_every_portable_param(type_name: str) -> None:
 def test_auto_param_ports_false_keeps_an_empty_catalog(type_name: str) -> None:
     """PrimitiveNode / readers / Spacecraft / Vector Field / Plotter: a
     class-level ``auto_param_ports = False`` opt-out (SCHEMA §
-    parameter ports) keeps an EMPTY catalog -- no linkable
-    inputs; a reader's params are identity-defining, a primitive's own
-    value has nothing upstream of it to shadow."""
+    parameter ports) keeps only the hand-declared optional+shadows
+    ports in the catalog -- none for a primitive, Spacecraft, Vector
+    Field or Plotter; a directory-capable reader's two step ports
+    (``time_index``, ``time``)."""
     node = _instantiate(type_name)
     if type(node).auto_param_ports:
         pytest.skip(f"{type_name}: auto_param_ports=True")
-    assert dict(node.port_catalog()) == {}
+    declared = {
+        port.name for port in node.declare_ports() if port.optional and port.shadows
+    }
+    assert set(node.port_catalog()) == declared
+    if getattr(node, "_DIRECTORY_SOURCE", False):
+        assert declared == {"time_index", "time"}
 
 
 @pytest.mark.parametrize("type_name", sorted(NODE_REGISTRY))
@@ -106,7 +118,7 @@ def test_unexposed_catalog_ports_never_in_inputs(type_name: str) -> None:
     assert node.exposed_ports == ()
 
 
-def test_read_has_exactly_eight_catalog_ports() -> None:
+def test_read_has_exactly_six_catalog_ports() -> None:
     node = NODE_REGISTRY.get("Read").cls()
     assert set(node.port_catalog()) == {
         "r_index",
@@ -115,8 +127,6 @@ def test_read_has_exactly_eight_catalog_ports() -> None:
         "r",
         "t",
         "p",
-        "time_index",
-        "time",
     }
 
 

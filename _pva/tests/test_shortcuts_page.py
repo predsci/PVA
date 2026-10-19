@@ -43,10 +43,11 @@ class TestShortcutsPage:
             "Graph",
             "Canvas",
             "Nodes",
-            "Capture",
+            "Export",
             "Macros",
             "3D viewport",
             "Mouse & trackpad",
+            "Help",
         ]
 
     def test_every_keymap_command_label_appears(self, offscreen_qapp):

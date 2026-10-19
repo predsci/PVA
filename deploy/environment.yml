@@ -44,6 +44,8 @@ dependencies:
     - psi-data-utils==1.0.0
     - pooch==1.9.0
     - psi-pyvisual==1.0.3
+    - pyvista==0.48.4  # psi-pyvisual pulls pyvista; pinning it (and vtk) keeps every env and bundle
+    - vtk==9.6.2       # on the same pyvista/VTK
     - hapiclient==0.2.6  # Spacecraft in-situ data (vendor/cohoweb.py)
     - superqt==0.8.2  # QToggleSwitch, QCollapsible, QColormapComboBox, ...
     - cmap==0.7.2  # superqt's colormap combo backend

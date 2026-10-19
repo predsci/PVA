@@ -64,6 +64,57 @@ def write_mas_file(path, *, scale: float = 1.0) -> None:
     )
 
 
+#: The main meshes a :func:`write_mas_triplet` set shares.
+TRIPLET_R = np.linspace(1.0, 2.0, 5)
+TRIPLET_T = np.linspace(0.0, np.pi, 4)
+TRIPLET_P = np.linspace(0.0, 2.0 * np.pi, 5)
+
+
+def half_mesh(
+    main: np.ndarray, *, jitter: float = 1e-3, shift_ends: bool = False
+) -> np.ndarray:
+    """A MAS-style half mesh for ``main`` (one more point: the
+    midpoints plus a ghost point past each end), with the interior
+    points shifted by ``jitter`` cell widths so adjacent averaging does
+    *not* reproduce ``main`` exactly -- a test can then tell an actual
+    main-mesh scale from an averaged half mesh.  By default the two
+    ghost points are shifted the other way so the averaged scale keeps
+    ``main``'s exact endpoints (Vector Field's build-time lo/hi check
+    passes); ``shift_ends`` shifts everything the same way instead, so
+    even the averaged extent differs from ``main``'s."""
+    d = main[1] - main[0]
+    mids = (main[:-1] + main[1:]) / 2
+    end = jitter * d if shift_ends else -jitter * d
+    return np.concatenate(
+        [[main[0] - d / 2 + end], mids + jitter * d, [main[-1] + d / 2 + end]]
+    )
+
+
+def write_mas_triplet(
+    directory, *, sequence: int = 2001, shift_ends: bool = False
+) -> dict[str, "Path"]:
+    """Write a genuinely staggered synthetic MAS ``br``/``bt``/``bp``
+    triplet (``HMM``/``MHM``/``MMH``, half meshes from
+    :func:`half_mesh`, ``shift_ends`` forwarded) under ``directory``
+    and return the three paths keyed by name.  Values are constant
+    1/2/3 per file."""
+    from pathlib import Path
+
+    directory = Path(directory)
+    stagger = {
+        "br": (half_mesh(TRIPLET_R, shift_ends=shift_ends), TRIPLET_T, TRIPLET_P),
+        "bt": (TRIPLET_R, half_mesh(TRIPLET_T, shift_ends=shift_ends), TRIPLET_P),
+        "bp": (TRIPLET_R, TRIPLET_T, half_mesh(TRIPLET_P, shift_ends=shift_ends)),
+    }
+    out: dict[str, Path] = {}
+    for value, (name, (r, t, p)) in enumerate(stagger.items(), start=1):
+        path = directory / f"{name}{sequence:06d}.h5"
+        field = np.full((r.size, t.size, p.size), float(value))
+        psi_io.wrhdf_3d(str(path), r, t, p, np.ascontiguousarray(np.transpose(field)))
+        out[name] = path
+    return out
+
+
 def mas_reader_node(path):
     """A ready-to-evaluate ``MASFileNode`` over ``path`` (``source =
     'path'``) -- the replacement for wiring a ``FileNode``
@@ -302,6 +353,14 @@ class RecordingViewport:
         self.frame = "cartesian"
         self.set_frame_calls: list[str] = []
         self.theme_applies = 0
+        #: node id -> fake actor, for the scene-measurement hooks.
+        self.actors: dict[int, object] = {}
+
+    def actor_for(self, node_id: int) -> object | None:
+        return self.actors.get(node_id)
+
+    def actor_ids(self) -> tuple[int, ...]:
+        return tuple(self.actors)
 
     def set_frame(self, frame: str) -> None:
         self.set_frame_calls.append(frame)

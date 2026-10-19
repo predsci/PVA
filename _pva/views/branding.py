@@ -17,13 +17,22 @@ from PySide6.QtGui import QIcon, QPixmap
 
 import _pva
 
-__all__ = ["APP_NAME", "logo_path", "logo_pixmap", "app_icon", "app_version"]
+__all__ = ["APP_NAME", "DOCS_URL", "TEMPLATES_URL", "FEEDBACK_URL", "logo_path", "logo_pixmap", "app_icon", "app_version"]
 
 _log = logging.getLogger(__name__)
 
 #: The application's display name (splash screen, window title,
 #: ``QApplication.setApplicationName``).
-APP_NAME = "PVA"
+APP_NAME = "PyVisual Application"
+
+#: The documentation site (Help menu) and its template viewer (File ▸
+#: Browse Templates…).  Both
+#: are placeholders until the site is published.
+DOCS_URL = "https://www.predsci.com/doc/PVA/"
+TEMPLATES_URL = DOCS_URL + "templates/"
+
+#: The issue and feature-request tracker (Help ▸ Report an Issue…).
+FEEDBACK_URL = "https://predsci.com/feature-requests/PyVisualApps"
 
 #: The logo asset's filename, under this package.
 _LOGO_NAME = "logo.png"

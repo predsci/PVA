@@ -1,5 +1,5 @@
 """Tests for the Datasets > Point Generation nodes (SCHEMA): Fibonacci
-Sphere, Cartesian Grid, Spherical Grid."""
+Sphere, Cartesian Grid, Spherical Wedge."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from _pva.base.nodes.abc import Kind
 from _pva.base.nodes.functions.pointclouds import (
     CartesianGridNode,
     FibonacciSphereNode,
-    SphericalGridNode,
+    SphericalWedgeNode,
     seed_points,
 )
 
@@ -49,7 +49,7 @@ class TestRegistration:
         [
             ("Fibonacci Sphere", FibonacciSphereNode),
             ("Cartesian Grid", CartesianGridNode),
-            ("Spherical Grid", SphericalGridNode),
+            ("Spherical Wedge", SphericalWedgeNode),
         ],
     )
     def test_registered_as_datasets(self, name, cls):
@@ -82,7 +82,7 @@ class TestRegistration:
 # x unwired: center is the single seed
 # ---------------------------------------------------------------------------
 
-_ALL_TYPES = (FibonacciSphereNode, CartesianGridNode, SphericalGridNode)
+_ALL_TYPES = (FibonacciSphereNode, CartesianGridNode, SphericalWedgeNode)
 
 
 class TestCenterSeed:
@@ -241,16 +241,28 @@ class TestCartesianGrid:
         out = node.evaluate({"x": GRID})
         assert out.shape == (36,)  # 6 * (2 * 3 * 1)
 
-    def test_extent_bounds_offsets(self):
+    def test_declares_per_axis_widths_not_extent(self):
+        node = CartesianGridNode()
+        assert "extent" not in node.params
+        for name, axis in (("dx", "x"), ("dy", "y"), ("dz", "z")):
+            param = node.params[name]
+            assert param.value == pytest.approx(0.1)
+            assert param.unit == "R_sun"
+            assert param.minimum == 0.0
+            assert param.label == f"{axis} Width"
+
+    def test_widths_bound_offsets_per_axis(self):
         node = CartesianGridNode()
         for name in ("nx", "ny", "nz"):
             node.params.set(name, 2)
-        node.params.set("extent", 0.2)
+        for name, width in (("dx", 0.2), ("dy", 0.4), ("dz", 0.6)):
+            node.params.set(name, width)
         stack = StackDataset(np.array([2.0]), np.array([np.pi / 2]), np.array([0.0]))
         out = node.evaluate({"x": stack})
-        center = _xyz(stack)
-        offsets = _xyz(out) - center
-        assert np.allclose(np.abs(offsets), 0.1)  # corners of the cube
+        offsets = _xyz(out) - _xyz(stack)
+        assert np.allclose(
+            np.abs(offsets), np.array([[0.1], [0.2], [0.3]])
+        )  # corners of the box
 
     def test_singular_axis_stays_centered(self):
         node = CartesianGridNode()
@@ -264,18 +276,41 @@ class TestCartesianGrid:
         assert out.t.value[0] == pytest.approx(1.2)
         assert out.p.value[0] == pytest.approx(0.3)
 
-    def test_spherical_mask_keeps_center_and_face_centers(self):
+    def test_spherical_mask_is_the_inscribed_ellipsoid(self):
         node = CartesianGridNode()
         for name in ("nx", "ny", "nz"):
             node.params.set(name, 3)
-        node.params.set("extent", 0.2)
+        widths = (0.2, 0.4, 0.6)
+        for name, width in zip(("dx", "dy", "dz"), widths):
+            node.params.set(name, width)
         node.params.set("spherical", True)
         stack = StackDataset(np.array([2.0]), np.array([np.pi / 2]), np.array([0.0]))
         out = node.evaluate({"x": stack})
         assert out.shape == (7,)  # center + 6 face centers
-        center = _xyz(stack)
-        distances = np.linalg.norm(_xyz(out) - center, axis=0)
-        assert np.all(distances <= 0.1 + 1e-6)
+        offsets = _xyz(out) - _xyz(stack)
+        halves = np.array(widths)[:, np.newaxis] / 2.0
+        assert np.all(np.sum((offsets / halves) ** 2, axis=0) <= 1.0 + 1e-6)
+
+    def test_spherical_mask_ignores_a_zero_width_axis(self):
+        node = CartesianGridNode()
+        for name in ("nx", "ny", "nz"):
+            node.params.set(name, 3)
+        node.params.set("dx", 0.0)
+        node.params.set("spherical", True)
+        stack = StackDataset(np.array([2.0]), np.array([np.pi / 2]), np.array([0.0]))
+        out = node.evaluate({"x": stack})
+        # 3 x-copies of the 5-point (3 x 3 minus corners) disc in y/z
+        assert out.shape == (15,)
+
+    def test_spherical_mask_ignores_a_single_point_axis(self):
+        node = CartesianGridNode()
+        node.params.set("nx", 1)
+        node.params.set("ny", 3)
+        node.params.set("nz", 3)
+        node.params.set("spherical", True)
+        stack = StackDataset(np.array([2.0]), np.array([np.pi / 2]), np.array([0.0]))
+        out = node.evaluate({"x": stack})
+        assert out.shape == (5,)
 
     def test_spherical_mask_rejects_when_every_point_is_dropped(self):
         node = CartesianGridNode()
@@ -296,18 +331,18 @@ class TestCartesianGrid:
 
 
 # ---------------------------------------------------------------------------
-# Spherical grid
+# Spherical wedge
 # ---------------------------------------------------------------------------
 
 
-class TestSphericalGrid:
+class TestSphericalWedge:
     def test_counts_multiply(self):
-        node = SphericalGridNode()
+        node = SphericalWedgeNode()
         out = node.evaluate({"x": GRID})
         assert out.shape == (6 * 27,)
 
     def test_offsets_span_widths(self):
-        node = SphericalGridNode()
+        node = SphericalWedgeNode()
         node.params.set("nt", 1)
         node.params.set("np", 1)
         node.params.set("nr", 3)
@@ -320,14 +355,14 @@ class TestSphericalGrid:
     def test_angle_widths_default_to_degrees(self):
         """Degrees are the app-wide angle default -- the
         width params open in degrees (radians stay selectable)."""
-        node = SphericalGridNode()
+        node = SphericalWedgeNode()
         for name in ("dt", "dp"):
             assert node.params[name].unit == "deg"
             assert node.params[name].unit_choices == ["deg", "rad"]
             assert node.params[name].value == 5.0
 
     def test_angle_width_unit_converts(self):
-        node = SphericalGridNode()
+        node = SphericalWedgeNode()
         node.params.set("nr", 1)
         node.params.set("np", 1)
         node.params.set("nt", 3)
@@ -344,7 +379,7 @@ class TestSphericalGrid:
         # A dr wide enough to drive a generated point's radius
         # negative is rejected with a clear error, rather than letting
         # the xyz round-trip silently reflect it through the origin.
-        node = SphericalGridNode()
+        node = SphericalWedgeNode()
         node.params.set("nt", 1)
         node.params.set("np", 1)
         node.params.set("dr", 5.0)  # > 2 * r (2.0)
@@ -353,7 +388,7 @@ class TestSphericalGrid:
             node.evaluate({"x": stack})
 
     def test_dr_at_exactly_twice_min_r_is_accepted(self):
-        node = SphericalGridNode()
+        node = SphericalWedgeNode()
         node.params.set("nt", 1)
         node.params.set("np", 1)
         node.params.set("nr", 3)
@@ -363,7 +398,7 @@ class TestSphericalGrid:
         assert out.shape == (3,)
 
     def test_theta_clipped_phi_wrapped(self):
-        node = SphericalGridNode()
+        node = SphericalWedgeNode()
         node.params.set("nr", 1)
         node.params.set("nt", 3)
         node.params.set("np", 3)

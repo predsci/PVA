@@ -16,7 +16,7 @@ Reader's placeholder scales and a real render:
   dataset`` — attach a named value array to a grid or stack, replacing
   or adding to its existing arrays.  The general "give this dataset
   some values" node — pairs naturally with :class:`~_pva.base.nodes.
-  functions.pointclouds.SphericalGridNode` / a point-generation node
+  functions.pointclouds.SphericalWedgeNode` / a point-generation node
   that produces bare geometry.
 - :class:`SetTimeNode` ``[x: dataset(stack)|dataset(surface), time:
   primitive(array)] -> same`` — attach or replace a stack's

@@ -16,8 +16,11 @@ All tolerances are the caller's: every entry point takes ``rtol``
 
 Public API
 ----------
-``scales_close(a, b, rtol)``
-    Elementwise scale equality after unit conversion. Returns False
+``scales_close(a, b, rtol, atol=None)``
+    Elementwise scale equality after unit conversion, relative at
+    ``rtol`` and floored at ``rtol`` times one grid spacing of ``a``
+    (a remeshed axis that starts a round-off away from an exact zero
+    still aligns; a half-cell shift still does not). Returns False
     (never raises) on incompatible units or a length mismatch.
 
 ``align_values_values(target, operand, target_scales, operand_scales, rtol)``
@@ -104,6 +107,8 @@ from .quantity import as_quantity
 
 __all__ = [
     "DEFAULT_RTOL",
+    "cell_size",
+    "scale_mismatch_detail",
     "REMEDY",
     "AlignmentResult",
     "scales_close",
@@ -177,7 +182,21 @@ def _resolve_axis(axis: int | str) -> int:
     return int(axis)
 
 
-def scales_close(a: u.Quantity, b: u.Quantity, rtol: float = DEFAULT_RTOL) -> bool:
+def cell_size(values: np.ndarray) -> float:
+    """One grid spacing of a 1-D scale: its extent over the number of
+    intervals (zero for fewer than two points)."""
+    flat = np.asarray(values, dtype=float).ravel()
+    if flat.size < 2:
+        return 0.0
+    return float(np.ptp(flat)) / float(flat.size - 1)
+
+
+def scales_close(
+    a: u.Quantity,
+    b: u.Quantity,
+    rtol: float = DEFAULT_RTOL,
+    atol: float | None = None,
+) -> bool:
     """Elementwise scale equality after unit conversion.
 
     Parameters
@@ -186,8 +205,16 @@ def scales_close(a: u.Quantity, b: u.Quantity, rtol: float = DEFAULT_RTOL) -> bo
         Scales to compare, 1-D or orientation-tagged (singular
         off-axis shapes are flattened).
     rtol : float
-        Relative tolerance for `numpy.isclose` (absolute tolerance is
-        zero: closeness is purely relative, so it is unit-safe).
+        Relative tolerance for `numpy.isclose`.
+    atol : float, optional
+        Absolute tolerance for `numpy.isclose`, in ``a``'s unit.  None
+        (the default) floors the tolerance at ``rtol`` times one grid
+        spacing of ``a`` (:func:`cell_size`): a point that is exactly
+        zero on one scale and a round-off away from zero on the other
+        (a remeshed half-mesh axis next to the main mesh) then compares
+        against the mesh spacing rather than against zero, while a
+        shift of a fraction of a cell still fails.  Pass ``0.0`` for a
+        purely relative comparison.
 
     Returns
     -------
@@ -207,7 +234,46 @@ def scales_close(a: u.Quantity, b: u.Quantity, rtol: float = DEFAULT_RTOL) -> bo
         b_in_a = bv.to_value(av.unit)
     except u.UnitConversionError:
         return False
-    return bool(np.all(np.isclose(av.value, b_in_a, rtol=rtol, atol=0.0)))
+    if atol is None:
+        atol = rtol * cell_size(av.value)
+    return bool(np.all(np.isclose(av.value, b_in_a, rtol=rtol, atol=atol)))
+
+
+def scale_mismatch_detail(
+    a: u.Quantity,
+    b: u.Quantity,
+    rtol: float = DEFAULT_RTOL,
+    atol: float | None = None,
+) -> str:
+    """One clause describing why two same-length scales are not close:
+    the largest deviation, where it sits, and the tolerance that
+    applied there (``atol + rtol * |a|``, the `numpy.isclose` rule) --
+    so a Terminal line tells a mesh offset apart from a tolerance set
+    too tight.  Falls back to a unit or length note when the scales
+    cannot be compared at all."""
+    try:
+        av = _scale_1d(a, "scale")
+        bv = _scale_1d(b, "scale")
+    except AlignmentError as exc:
+        return str(exc)
+    if av.shape != bv.shape:
+        return f"lengths {av.size} vs {bv.size}"
+    try:
+        b_in_a = bv.to_value(av.unit)
+    except u.UnitConversionError:
+        return f"units {av.unit} vs {bv.unit} do not convert"
+    if atol is None:
+        atol = rtol * cell_size(av.value)
+    diff = np.abs(np.asarray(av.value, dtype=float) - np.asarray(b_in_a, dtype=float))
+    allowed = atol + rtol * np.abs(np.asarray(av.value, dtype=float))
+    excess = diff - allowed
+    index = int(np.argmax(excess))
+    unit = f" {av.unit}" if av.unit != u.dimensionless_unscaled else ""
+    return (
+        f"max deviation {diff[index]:.3g}{unit} at index {index} "
+        f"({av.value[index]:.6g} vs {b_in_a[index]:.6g}); tolerance there "
+        f"{allowed[index]:.3g}{unit} (rtol={rtol:g}, floor {atol:.3g}{unit})"
+    )
 
 
 def _per_axis(
@@ -239,8 +305,9 @@ def _per_axis(
             t_s, o_s = target_scales[ax], operand_scales[ax]
             if t_s is not None and o_s is not None and not scales_close(t_s, o_s, rtol):
                 raise AlignmentError(
-                    f"axis {name}: operand scale does not match the target "
-                    f"scale elementwise (rtol={rtol})",
+                    f"axis {name}: sizes agree ({n_t}) but the operand scale "
+                    f"does not match the target scale within tolerance: "
+                    f"{scale_mismatch_detail(t_s, o_s, rtol)}",
                     remedy=REMEDY,
                 )
             scales.append(target_scales[ax])

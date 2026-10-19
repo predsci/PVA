@@ -1,0 +1,77 @@
+version: 1.0.0
+name: Pick Line
+nodes:
+- type: MAS File
+  title: cor br file
+  position: [40, 180]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- type: MAS File
+  title: cor bt file
+  position: [40, 300]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bt002
+- type: MAS File
+  title: cor bp file
+  position: [40, 420]
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: bp002
+- type: Tracer
+  title: Tracer
+  position: [340, 300]
+- type: Trace Forward & Backward
+  title: Trace Forward & Backward
+  position: [620, 120]
+  params:
+    values: polarity
+- type: Plot
+  title: All lines
+  position: [920, 120]
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    color_by: solid
+    color: '#888888'
+- type: Pick Point
+  title: Pick Point
+  position: [0, 0]
+  params:
+    active: true
+    picker: cell
+    show_point: false
+- type: Nearest Element
+  title: Nearest Element
+  position: [920, 0]
+  params:
+    output: slice
+    pin: [line]
+  exposed: [position]
+- type: Plot
+  title: Selected line
+  position: [1220, 0]
+  params:
+    form: splines
+    fieldlines: true
+    axis: 1
+    color_by: solid
+    color: '#ff8c00'
+    line_width: 4
+edges:
+- {src: 0, dst: 3, port: br}
+- {src: 1, dst: 3, port: bt}
+- {src: 2, dst: 3, port: bp}
+- {src: 3, dst: 4, port: tracer}
+- {src: 4, dst: 5, port: in}
+- {src: 4, dst: 7, port: x}
+- {src: 6, dst: 7, port: position}
+- {src: 7, dst: 8, port: in}
+groups:
+- {name: Tracer, members: [0, 1, 2, 3], collapsed: true, parent: null}
+notes: []

@@ -249,6 +249,49 @@ class TestNewFromTemplate:
         files.new_from_template(str(target))
         assert session.loaded_paths == [target]
 
+    def test_reload_without_a_file_loads_nothing(
+        self, files: SessionFiles, session: FakeSession
+    ) -> None:
+        files.reload_session()
+        assert session.loaded_paths == []
+
+    def test_reload_unmodified_loads_the_current_path(
+        self, files: SessionFiles, session: FakeSession, tmp_path: Path
+    ) -> None:
+        session.current_path = tmp_path / "a.pyv"
+        files.reload_session()
+        assert session.loaded_paths == [tmp_path / "a.pyv"]
+
+    def test_reload_modified_prompts_unless_the_setting_is_off(
+        self,
+        files: SessionFiles,
+        session: FakeSession,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        session.current_path = tmp_path / "a.pyv"
+        session._modified = True
+        monkeypatch.setattr(
+            session_ui, "get_settings", lambda: {"editing.confirm_reload": True}
+        )
+        monkeypatch.setattr(session_ui, "ask_discard", lambda parent: "cancel")
+        files.reload_session()
+        assert session.loaded_paths == []
+        monkeypatch.setattr(session_ui, "ask_discard", lambda parent: "discard")
+        files.reload_session()
+        assert session.loaded_paths == [tmp_path / "a.pyv"]
+
+        session.loaded_paths.clear()
+        session._modified = True
+        monkeypatch.setattr(
+            session_ui, "get_settings", lambda: {"editing.confirm_reload": False}
+        )
+        monkeypatch.setattr(
+            session_ui, "ask_discard", lambda parent: pytest.fail("prompted")
+        )
+        files.reload_session()
+        assert session.loaded_paths == [tmp_path / "a.pyv"]
+
     def test_new_from_template_failure_is_silent(
         self, files: SessionFiles, session: FakeSession, tmp_path: Path
     ) -> None:
@@ -329,6 +372,35 @@ class TestSaveProjectTemplate:
         )
         assert files.save_project_template() is None
         assert session.template_saved_paths == []
+
+    def test_existing_template_asks_before_replacing(
+        self,
+        files: SessionFiles,
+        session: FakeSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from PySide6.QtWidgets import QInputDialog
+
+        from _pva.views import menus
+
+        existing = templates_dir() / "Taken.pyv"
+        existing.parent.mkdir(parents=True, exist_ok=True)
+        existing.write_text("x")
+        asked: list[tuple[Path, str]] = []
+
+        def fake_confirm(parent, path, what):
+            asked.append((path, what))
+            return False
+
+        monkeypatch.setattr(menus, "confirm_replace", fake_confirm)
+        answers = [("Taken", True), ("Taken 2", True)]
+        monkeypatch.setattr(
+            QInputDialog, "getText", staticmethod(lambda *a, **kw: answers.pop(0))
+        )
+        written = files.save_project_template()
+        assert asked == [(existing, "template")]
+        assert written == templates_dir() / "Taken 2.pyv"
+        assert session.template_saved_paths == [written]
 
     def test_connect_menu_wires_save_template(
         self,

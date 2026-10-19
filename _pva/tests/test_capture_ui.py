@@ -1,4 +1,4 @@
-"""Tests for _pva/views/capture_ui.py: CaptureMenu (SCHEMA, "Capture").
+"""Tests for _pva/views/capture_ui.py: ExportMenu (SCHEMA, "Capture").
 
 Offscreen and pyvista-free: every viewport is a recording
 ``FakeViewport`` stand-in, never a real ``PlotViewport``; this module
@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from _pva.base.settings import Settings
-from _pva.views.capture_ui import CaptureMenu
+from _pva.views.capture_ui import ExportMenu
 
 
 class FakeViewport:
@@ -50,11 +50,11 @@ def _menu(
     main_pid: int | None = None,
     settings: Settings | None = None,
     log=None,
-) -> CaptureMenu:
+) -> ExportMenu:
     from PySide6.QtWidgets import QWidget
 
     window = QWidget()
-    return CaptureMenu(
+    return ExportMenu(
         window,
         current_plotter_id=lambda: pid,
         viewport_for_plotter=lambda _pid: viewport,
@@ -67,16 +67,16 @@ def _menu(
 class TestMenuShape:
     def test_menu_title_and_actions(self, offscreen_qapp):
         menu = _menu(viewport=FakeViewport())
-        assert menu.title() == "Capture"
+        assert menu.title() == "Export"
         labels = [a.text() for a in menu.actions() if not a.isSeparator()]
         assert labels == [
-            "Capture Viewport",
-            "Capture Viewport As…",
+            "Screenshot",
+            "Screenshot As…",
             "Animate…",
-            "Open Screenshots Folder",
+            "Media Folder",
         ]
         capture_action = next(
-            a for a in menu.actions() if a.text() == "Capture Viewport"
+            a for a in menu.actions() if a.text() == "Screenshot"
         )
         assert not capture_action.shortcut().isEmpty()
         animate_action = next(a for a in menu.actions() if a.text() == "Animate…")
@@ -273,7 +273,7 @@ class TestAnimateEditorLifecycle:
             spawn=lambda: None,
         )
         window = QWidget()
-        menu = CaptureMenu(
+        menu = ExportMenu(
             window,
             current_plotter_id=lambda: pid,
             viewport_for_plotter=lambda _pid: None,
@@ -335,8 +335,61 @@ class TestForWindow:
             camera_tab=FakeCameraTab(), core=FakeCore(), _log=lambda *a: None
         )
 
-        menu = CaptureMenu.for_window(window)
+        menu = ExportMenu.for_window(window)
         pid, resolved = menu.resolve_viewport()
 
         assert pid == 7
         assert resolved is viewport
+
+
+class TestCameraViewsForwarding:
+    def test_for_window_passes_the_windows_store(self, offscreen_qapp):
+        import types
+
+        from _pva.base.camera_views import CameraViews
+
+        store = CameraViews(autosave=False)
+
+        class FakeCombo:
+            @staticmethod
+            def currentData():
+                return None
+
+        window = types.SimpleNamespace(
+            camera_tab=types.SimpleNamespace(plotter_combo=FakeCombo()),
+            core=types.SimpleNamespace(
+                graph_model=types.SimpleNamespace(
+                    base=types.SimpleNamespace(main_plotter_id=None)
+                ),
+                viewport_ctrl=types.SimpleNamespace(
+                    viewport_for_plotter=lambda pid: None
+                ),
+                animate=None,
+            ),
+            _log=lambda *a: None,
+            camera_views=store,
+        )
+        assert ExportMenu.for_window(window)._camera_views is store
+
+    def test_a_window_without_a_store_gives_none(self, offscreen_qapp):
+        import types
+
+        class FakeCombo:
+            @staticmethod
+            def currentData():
+                return None
+
+        window = types.SimpleNamespace(
+            camera_tab=types.SimpleNamespace(plotter_combo=FakeCombo()),
+            core=types.SimpleNamespace(
+                graph_model=types.SimpleNamespace(
+                    base=types.SimpleNamespace(main_plotter_id=None)
+                ),
+                viewport_ctrl=types.SimpleNamespace(
+                    viewport_for_plotter=lambda pid: None
+                ),
+                animate=None,
+            ),
+            _log=lambda *a: None,
+        )
+        assert ExportMenu.for_window(window)._camera_views is None

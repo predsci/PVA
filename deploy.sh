@@ -8,10 +8,16 @@
 #                       A foreign arch runs pyinstaller and the smoke test
 #                       under Rosetta (`arch -<arch>`) and requires it to be
 #                       installed (`softwareupdate --install-rosetta`).
+#   --variant NAME     macos15|macos12 (default: macos15). Names the macOS
+#                       floor the bundle is built for: macos15 = PySide6
+#                       6.11.1, LSMinimumSystemVersion 15.0
+#                       (deploy/environment.yml); macos12 = PySide6 6.9.3,
+#                       LSMinimumSystemVersion 12.0
+#                       (deploy/environment-macos12.yml).
 #   --env NAME         conda env to build in (default pyvisual-apps-deploy
 #                       on the host arch, pyvisual-apps-deploy-<arch>
-#                       otherwise; created/updated from
-#                       deploy/environment.yml)
+#                       otherwise, plus a -macos12 suffix for that variant;
+#                       created/updated from the variant's recipe)
 #   --env-only         stop after the Environment phase (create/update the
 #                       conda env, then exit)
 #   --skip-env         do not create/update the env, just activate it
@@ -26,15 +32,20 @@
 #                      which alone can take minutes)
 #   --out DIR          parent of the pva-deploy/ output folder (default:
 #                      repo root); "desktop" is shorthand for ~/Desktop,
-#                      "~" is expanded. Layout: <out>/pva-deploy/<arch>/build
+#                      "~" is expanded. Layout:
+#                      <out>/pva-deploy/<arch>-<variant>/build
 #                      (PyInstaller work tree) and
-#                      <out>/pva-deploy/<arch>/dist (PVA.app + DMG)
-#   --clean            rm -rf <out>/pva-deploy/<arch> first
+#                      <out>/pva-deploy/<arch>-<variant>/dist (PVA.app +
+#                      PVA-<version>-<arch>-<variant>.dmg)
+#   --clean            rm -rf <out>/pva-deploy/<arch>-<variant> first
 #   --dry-run          run preflight, print resolved config + phase list,
 #                      execute nothing else (no conda activation required)
 #   -h, --help         show this help and exit
 #
-# Phases: Preflight, Environment, Icon, Build, Sign, Smoke test, DMG, Summary.
+# Phases: Preflight, Environment, Icon, Build, Audit, Sign, Smoke test, DMG,
+# Summary. Audit fails the run when any Mach-O in the built bundle is
+# stamped for a newer macOS than the bundle's LSMinimumSystemVersion
+# (deploy/check_min_os.py).
 #
 # See deploy/README.md for details (Gatekeeper note for ad-hoc builds,
 # per-arch output layout, how to regenerate the icon).
@@ -60,21 +71,51 @@ readonly ICON_SOURCE="${ICON_DIR}/pyvisual-logo.png"
 readonly ICON_ICNS="${ICON_DIR}/pva.icns"
 readonly SPEC_FILE="${DEPLOY_DIR}/pva.spec"
 readonly ENTITLEMENTS_FILE="${DEPLOY_DIR}/entitlements.plist"
-readonly ENV_RECIPE="${DEPLOY_DIR}/environment.yml"
+readonly CHECK_MIN_OS="${DEPLOY_DIR}/check_min_os.py"
 readonly ENTRY_POINT="${REPO_ROOT}/_pva/run.py"
 
 
 # Everything the build writes goes under one folder,
-# <out>/pva-deploy/<arch>/ (build/ = PyInstaller work tree, dist/ = PVA.app
-# + DMG) -- per-arch so an arm64 and an x86_64 build can coexist without
-# clobbering each other. OUT_DIR, DIST_DIR, BUILD_DIR and DMG_STAGING_DIR
-# are set after argument parsing because --out and --arch both move them.
+# <out>/pva-deploy/<arch>-<variant>/ (build/ = PyInstaller work tree,
+# dist/ = PVA.app + DMG) -- per-arch and per-variant so builds can coexist
+# without clobbering each other. OUT_DIR, DIST_DIR, BUILD_DIR and
+# DMG_STAGING_DIR are set after argument parsing because --out, --arch and
+# --variant all move them.
 readonly OUTPUT_FOLDER="pva-deploy"
 
-readonly PHASE_NAMES=("Preflight" "Environment" "Icon" "Build" "Sign" "Smoke test" "DMG" "Summary")
+readonly PHASE_NAMES=("Preflight" "Environment" "Icon" "Build" "Audit" "Sign" "Smoke test" "DMG" "Summary")
+
+# macOS-floor variants: the name is the floor, and everything else (recipe,
+# plist LSMinimumSystemVersion, default env suffix) is looked up from it.
+readonly VARIANT_NAMES=("macos15" "macos12")
+
+_variant_recipe() {
+    case "$1" in
+        macos15) echo "environment.yml" ;;
+        macos12) echo "environment-macos12.yml" ;;
+        *) _die "Unknown variant: $1" ;;
+    esac
+}
+
+_variant_floor() {
+    case "$1" in
+        macos15) echo "15.0" ;;
+        macos12) echo "12.0" ;;
+        *) _die "Unknown variant: $1" ;;
+    esac
+}
+
+_variant_env_suffix() {
+    case "$1" in
+        macos15) echo "" ;;
+        macos12) echo "-macos12" ;;
+        *) _die "Unknown variant: $1" ;;
+    esac
+}
 
 # Overridable via flags.
 arch_selection="${HOST_ARCH}"
+variant_selection="macos15"
 env_name=""   # --env; empty means the arch-appropriate default (see below)
 env_only=false
 skip_env=false
@@ -110,10 +151,16 @@ Usage: ./deploy.sh [options]
                      A foreign arch runs pyinstaller and the smoke test
                      under Rosetta (`arch -<arch>`) and requires it to be
                      installed (`softwareupdate --install-rosetta`).
+  --variant NAME     macos15|macos12 (default: macos15). Names the macOS
+                     floor the bundle is built for: macos15 = PySide6
+                     6.11.1, LSMinimumSystemVersion 15.0
+                     (deploy/environment.yml); macos12 = PySide6 6.9.3,
+                     LSMinimumSystemVersion 12.0
+                     (deploy/environment-macos12.yml).
   --env NAME         conda env to build in (default pyvisual-apps-deploy
                      on the host arch, pyvisual-apps-deploy-<arch>
-                     otherwise; created/updated from
-                     deploy/environment.yml)
+                     otherwise, plus a -macos12 suffix for that variant;
+                     created/updated from the variant's recipe)
   --env-only         stop after the Environment phase (create/update the
                      conda env, then exit)
   --skip-env         do not create/update the env, just activate it
@@ -125,15 +172,18 @@ Usage: ./deploy.sh [options]
                      (default: 180 on the host arch, 900 under Rosetta)
   --out DIR          parent of the pva-deploy/ output folder (default:
                      repo root); "desktop" is shorthand for ~/Desktop,
-                     "~" is expanded. Layout: <out>/pva-deploy/<arch>/build
+                     "~" is expanded. Layout:
+                     <out>/pva-deploy/<arch>-<variant>/build
                      (PyInstaller work tree) and
-                     <out>/pva-deploy/<arch>/dist (PVA.app + DMG)
-  --clean            rm -rf <out>/pva-deploy/<arch> first
+                     <out>/pva-deploy/<arch>-<variant>/dist (PVA.app +
+                     PVA-<version>-<arch>-<variant>.dmg)
+  --clean            rm -rf <out>/pva-deploy/<arch>-<variant> first
   --dry-run          run preflight, print resolved config + phase list,
                      execute nothing else
   -h, --help         show this help and exit
 
-Phases: Preflight, Environment, Icon, Build, Sign, Smoke test, DMG, Summary.
+Phases: Preflight, Environment, Icon, Build, Audit, Sign, Smoke test, DMG,
+Summary.
 EOF
 }
 
@@ -186,15 +236,17 @@ _conda_subdir_for_arch() {
     esac
 }
 
-# (target arch, host arch) -> default conda env name: the plain name on
-# the host arch (matches every existing env/build folder), an arch-suffixed
-# name otherwise so a native and a foreign-arch env can coexist.
+# (target arch, host arch, variant) -> default conda env name: the plain
+# name on the host arch (matches every existing env/build folder), an
+# arch-suffixed name otherwise so a native and a foreign-arch env can
+# coexist, then the variant's suffix so each variant gets its own env.
 _default_env_for_arch() {
-    local target="$1" host="$2"
+    local target="$1" host="$2" variant="$3" suffix
+    suffix="$(_variant_env_suffix "${variant}")"
     if [[ "${target}" == "${host}" ]]; then
-        echo "pyvisual-apps-deploy"
+        echo "pyvisual-apps-deploy${suffix}"
     else
-        echo "pyvisual-apps-deploy-${target}"
+        echo "pyvisual-apps-deploy-${target}${suffix}"
     fi
 }
 
@@ -207,6 +259,11 @@ while [[ $# -gt 0 ]]; do
         --arch)
             [[ $# -ge 2 ]] || _die "--arch requires a value"
             arch_selection="$2"
+            shift 2
+            ;;
+        --variant)
+            [[ $# -ge 2 ]] || _die "--variant requires a value"
+            variant_selection="$2"
             shift 2
             ;;
         --env)
@@ -277,8 +334,15 @@ case "${arch_selection}" in
 esac
 readonly TARGET_ARCH="${arch_selection}"
 
+case "${variant_selection}" in
+    macos15|macos12) ;;
+    *) _die "--variant must be one of: $(IFS=,; echo "${VARIANT_NAMES[*]}") (got: ${variant_selection})" ;;
+esac
+readonly TARGET_VARIANT="${variant_selection}"
+readonly ENV_RECIPE="${DEPLOY_DIR}/$(_variant_recipe "${TARGET_VARIANT}")"
+
 if [[ -z "${env_name}" ]]; then
-    env_name="$(_default_env_for_arch "${TARGET_ARCH}" "${HOST_ARCH}")"
+    env_name="$(_default_env_for_arch "${TARGET_ARCH}" "${HOST_ARCH}" "${TARGET_VARIANT}")"
 fi
 
 if [[ -z "${smoke_timeout}" ]]; then
@@ -306,13 +370,14 @@ _run_native() {
 }
 
 export PVA_VERSION="$(_resolve_version)"
+export PVA_MIN_MACOS="$(_variant_floor "${TARGET_VARIANT}")"
 
 readonly OUT_ROOT="$(_resolve_out_dir "${out_dir}")"
-readonly OUT_DIR="${OUT_ROOT}/${OUTPUT_FOLDER}/${TARGET_ARCH}"
+readonly OUT_DIR="${OUT_ROOT}/${OUTPUT_FOLDER}/${TARGET_ARCH}-${TARGET_VARIANT}"
 readonly DIST_DIR="${OUT_DIR}/dist"
 readonly BUILD_DIR="${OUT_DIR}/build"
 readonly DMG_STAGING_DIR="${BUILD_DIR}/dmg"
-readonly DMG_PATH="${DIST_DIR}/${APP_NAME}-${PVA_VERSION}-${TARGET_ARCH}.dmg"
+readonly DMG_PATH="${DIST_DIR}/${APP_NAME}-${PVA_VERSION}-${TARGET_ARCH}-${TARGET_VARIANT}.dmg"
 
 #------------------------------------------------------------------------------
 # PHASE 1: Preflight — tool presence only; no conda activation, no env
@@ -334,8 +399,9 @@ phase_preflight() {
 
     [[ -f "${ENTRY_POINT}" ]] || _die "Entry point not found: ${ENTRY_POINT}"
     [[ -f "${SPEC_FILE}" ]] || _die "PyInstaller spec not found: ${SPEC_FILE}"
+    [[ -f "${CHECK_MIN_OS}" ]] || _die "Minimum-OS checker not found: ${CHECK_MIN_OS}"
     [[ -f "${ICON_ICNS}" ]] || _die "Icon not found: ${ICON_ICNS} (run deploy/icon/make_icns.py)"
-    echo "✔︎ Found ${ENTRY_POINT}, ${SPEC_FILE}, ${ICON_ICNS}"
+    echo "✔︎ Found ${ENTRY_POINT}, ${SPEC_FILE}, ${ICON_ICNS}, ${CHECK_MIN_OS}"
 
     if [[ "${TARGET_ARCH}" != "${HOST_ARCH}" ]]; then
         if ${dry_run}; then
@@ -438,7 +504,7 @@ phase_build() {
 
     (
         cd "${REPO_ROOT}"
-        PVA_VERSION="${PVA_VERSION}" _run_native pyinstaller --noconfirm --clean \
+        PVA_VERSION="${PVA_VERSION}" PVA_MIN_MACOS="${PVA_MIN_MACOS}" _run_native pyinstaller --noconfirm --clean \
             --distpath "${DIST_DIR}" --workpath "${BUILD_DIR}" "${SPEC_FILE}"
     ) || _die "pyinstaller failed"
 
@@ -448,11 +514,28 @@ phase_build() {
     local built_binary="${DIST_DIR}/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
     lipo -archs "${built_binary}" 2>/dev/null | grep -qw "${TARGET_ARCH}" \
         || _die "Built binary ${built_binary} does not report arch ${TARGET_ARCH} (lipo -archs: $(lipo -archs "${built_binary}" 2>/dev/null || echo unknown))"
-    echo "✔︎ Built ${DIST_DIR}/${APP_NAME}.app (version ${PVA_VERSION}, arch ${TARGET_ARCH})"
+    echo "✔︎ Built ${DIST_DIR}/${APP_NAME}.app (version ${PVA_VERSION}, arch ${TARGET_ARCH}, variant ${TARGET_VARIANT})"
 }
 
 #------------------------------------------------------------------------------
-# PHASE 5: Sign
+# PHASE 5: Audit — every Mach-O in the bundle must load on the bundle's
+# declared minimum macOS (the plist's LSMinimumSystemVersion is the
+# authority). Runs before Sign so a failure wastes no signing time.
+#------------------------------------------------------------------------------
+
+phase_audit() {
+    _banner "Audit"
+
+    local app_path="${DIST_DIR}/${APP_NAME}.app"
+    [[ -d "${app_path}" ]] || _die "Cannot find .app bundle at: ${app_path}"
+
+    _run_native python "${CHECK_MIN_OS}" "${app_path}" \
+        || _die "Minimum-OS audit failed: ${app_path} contains files stamped newer than its LSMinimumSystemVersion (${PVA_MIN_MACOS})"
+    echo "✔︎ Minimum-OS audit passed (floor ${PVA_MIN_MACOS})"
+}
+
+#------------------------------------------------------------------------------
+# PHASE 6: Sign
 #------------------------------------------------------------------------------
 
 phase_sign() {
@@ -488,7 +571,7 @@ phase_sign() {
 }
 
 #------------------------------------------------------------------------------
-# PHASE 6: Smoke test
+# PHASE 7: Smoke test
 #------------------------------------------------------------------------------
 
 phase_smoke_test() {
@@ -556,7 +639,7 @@ phase_smoke_test() {
 }
 
 #------------------------------------------------------------------------------
-# PHASE 7: DMG
+# PHASE 8: DMG
 #------------------------------------------------------------------------------
 
 phase_dmg() {
@@ -590,7 +673,7 @@ phase_dmg() {
 }
 
 #------------------------------------------------------------------------------
-# PHASE 8: Summary
+# PHASE 9: Summary
 #------------------------------------------------------------------------------
 
 phase_summary() {
@@ -608,6 +691,8 @@ phase_summary() {
     fi
     echo "Version:         ${PVA_VERSION}"
     echo "Arch:            ${TARGET_ARCH}"
+    echo "Variant:         ${TARGET_VARIANT}"
+    echo "Min macOS:       ${PVA_MIN_MACOS}"
     echo "Signing identity: ${sign_identity}"
     if [[ "${sign_identity}" == "-" ]]; then
         echo
@@ -642,8 +727,11 @@ if ${dry_run}; then
     echo "  Bundle id:        ${BUNDLE_ID}"
     echo "  Version:          ${PVA_VERSION}"
     echo "  Arch:             ${TARGET_ARCH}"
+    echo "  Variant:          ${TARGET_VARIANT}"
+    echo "  Min macOS:        ${PVA_MIN_MACOS}"
     echo "  Host arch:        ${HOST_ARCH}"
     echo "  Conda subdir:     $(_conda_subdir_for_arch "${TARGET_ARCH}")"
+    echo "  Env recipe:       ${ENV_RECIPE}"
     echo "  Conda env:        ${env_name} (skip-env: ${skip_env})"
     echo "  Env only:         ${env_only}"
     echo "  Signing identity: ${sign_identity}"
@@ -676,6 +764,7 @@ fi
 
 phase_icon
 phase_build
+phase_audit
 phase_sign
 phase_smoke_test
 phase_dmg

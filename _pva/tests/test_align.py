@@ -49,6 +49,13 @@ class TestScalesClose:
     def test_incompatible_units_false(self):
         assert not scales_close(np.ones(3) * u.km, np.ones(3) * u.s)
 
+    def test_atol_floors_a_zero_endpoint(self):
+        a = np.array([0.0, 1.0, 2.0]) * u.rad
+        b = np.array([1e-9, 1.0, 2.0]) * u.rad
+        assert not scales_close(a, b, rtol=1e-2, atol=0.0)  # purely relative: 0 vs 1e-9 fails
+        assert scales_close(a, b, rtol=1e-2)  # default floor: rtol * one cell
+        assert not scales_close(a, np.array([0.5, 1.0, 2.0]) * u.rad, rtol=1e-2)  # half a cell
+
     def test_length_mismatch_false(self):
         assert not scales_close(np.ones(3) * u.km, np.ones(4) * u.km)
 
@@ -310,3 +317,52 @@ def test_remedy_text_exact():
         "slice / vslice to a common window, pair-average the offending "
         "axis, or re-materialize with remesh"
     )
+
+
+# ---------------------------------------------------------------------------
+# remeshed-zero floor and the two failure messages
+# ---------------------------------------------------------------------------
+
+
+class TestRoundOffFloorAndMessages:
+    @staticmethod
+    def _pair(t_operand):
+        from _pva.base.align import align_values_values
+
+        target = u.Quantity(np.ones((2, 3, 4)), u.G)
+        operand = u.Quantity(np.ones((2, 3, 4)), u.G)
+        r = np.array([1.0, 2.0]) * u.R_sun
+        t = np.array([0.0, 1.0, 2.0]) * u.rad
+        p = np.array([0.0, 1.0, 2.0, 3.0]) * u.rad
+        return align_values_values, target, operand, (r, t, p), (r, t_operand, p)
+
+    def test_values_values_accepts_round_off_next_to_zero(self):
+        fn, target, operand, ts, os_ = self._pair(np.array([1e-9, 1.0, 2.0]) * u.rad)
+        fn(target, operand, ts, os_)  # no raise
+
+    def test_tolerance_failure_names_deviation_and_tolerance(self):
+        fn, target, operand, ts, os_ = self._pair(np.array([0.5, 1.0, 2.0]) * u.rad)
+        with pytest.raises(AlignmentError) as info:
+            fn(target, operand, ts, os_)
+        message = str(info.value)
+        assert "sizes agree (3)" in message
+        assert "max deviation 0.5 rad at index 0" in message
+        assert "tolerance there" in message
+        assert "rtol=1e-05" in message
+
+    def test_size_failure_is_reported_as_sizes(self):
+        fn, target, operand, ts, _ = self._pair(None)
+        from _pva.base.align import align_values_values
+
+        wrong = u.Quantity(np.ones((2, 5, 4)), u.G)
+        with pytest.raises(AlignmentError, match="operand size 5 does not align with target size 3"):
+            align_values_values(target, wrong, ts, ts)
+
+    def test_scale_mismatch_detail_handles_units_and_lengths(self):
+        from _pva.base.align import scale_mismatch_detail
+
+        a = np.array([0.0, 1.0, 2.0]) * u.rad
+        assert "lengths 3 vs 2" in scale_mismatch_detail(a, np.array([0.0, 1.0]) * u.rad)
+        assert "do not convert" in scale_mismatch_detail(a, np.array([0.0, 1.0, 2.0]) * u.km)
+        detail = scale_mismatch_detail(a, np.array([0.0, 1.0, 2.4]) * u.rad, rtol=1e-2)
+        assert detail.startswith("max deviation 0.4 rad at index 2")

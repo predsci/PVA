@@ -1,8 +1,10 @@
 """Primitive nodes: no-input nodes yielding ``primitive`` payloads.
 
 The Primitives family (SCHEMA, "Graph Schema" > Primitives): Number
-(a manual-entry scalar Quantity), Constant (a curated registry
-of named physical and mathematical constants), and Array (one
+(a manual-entry scalar Quantity; Integer, Vector, Integer Vector,
+Range and Integer Range are its fixed-shape and integer siblings),
+Constant (a curated registry of named physical and mathematical
+constants), and Array (one
 registered type per numpy array constructor, plus manual entry —
 SCHEMA § Naming: the Nodes-menu entry is the specific constructor).
 The former File primitive (a bare path handle, fetched via
@@ -31,6 +33,8 @@ touches Qt or disk.
 
 from __future__ import annotations
 
+from typing import ClassVar
+
 import numpy as np
 from astropy import constants as astro_const
 from astropy import units as u
@@ -47,10 +51,13 @@ from .abc import Kind, PrimitiveNode
 __all__ = [
     "CONSTANTS",
     "NumberNode",
+    "IntegerNode",
     "DateTimeNode",
     "ConstantNode",
     "VectorNode",
+    "IntegerVectorNode",
     "RangeNode",
+    "IntegerRangeNode",
     "ArrayNode",
     "ManualArrayNode",
     "ArangeNode",
@@ -72,30 +79,23 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
-@register_node(
-    family="primitives",
-    icon="mdi.numeric",
-    menu_path=("Primitives", "Number"),
-    name="Number",
-)
-class NumberNode(PrimitiveNode):
-    """``[] -> primitive(number)`` — a manual-entry scalar Quantity.
-
-    The single ``value`` parameter is a FLOAT with its unit left open:
-    no ``unit_choices`` constraint, so any astropy unit may be attached
-    via :meth:`~_pva.base.params.Parameter.set_unit`.  ``unit`` (a free
-    STR, mirroring :class:`ArrayNode`'s own ``unit`` param) is a
-    fallback applied only while ``value.unit is None`` -- ``set_unit``
-    (when ever driven) always wins.  With neither set the result is
-    dimensionless.
-    """
+class _ScalarNode(PrimitiveNode):
+    """Unregistered base of the manual-entry scalar nodes
+    (:class:`NumberNode`, :class:`IntegerNode`): a ``value`` parameter of
+    :attr:`value_kind` plus the free ``unit`` STR, emitted as a scalar
+    Quantity of :attr:`dtype`."""
 
     __slots__ = ()
+
+    value_kind: ClassVar[ParamKind]
+    value_default: ClassVar[float | int]
+    dtype: ClassVar[type]
+    blank_message: ClassVar[str] = "value is blank — enter a number"
 
     def declare_params(self) -> ParameterSet:
         return ParameterSet(
             (
-                Parameter("value", ParamKind.FLOAT, 0.0),
+                Parameter("value", self.value_kind, self.value_default),
                 Parameter("unit", ParamKind.STR, ""),
             )
         )
@@ -109,21 +109,67 @@ class NumberNode(PrimitiveNode):
         Raises
         ------
         EvaluationError
-            If the value is blank, or the ``unit`` fallback string is
-            not a recognized astropy unit.
+            If the value is blank, or the unit is not a recognized
+            astropy unit.
         """
         value = self.params["value"]
         if value.is_blank:
-            self._fail("value is blank — enter a number")
-        quantity = value.forwarded_value()
-        if value.unit is None:
-            unit = self.params["unit"]
-            if not unit.is_blank:
-                try:
-                    quantity = as_quantity(quantity, unit.value)
-                except ValidationError as exc:
-                    self._fail(str(exc), cause=exc)
-        return Number(quantity)
+            self._fail(self.blank_message)
+        unit = value.unit
+        if unit is None:
+            unit_param = self.params["unit"]
+            if not unit_param.is_blank:
+                unit = unit_param.value
+        try:
+            return Number(as_quantity(np.asarray(value.value, dtype=self.dtype), unit))
+        except ValidationError as exc:
+            self._fail(str(exc), cause=exc)
+
+
+@register_node(
+    family="primitives",
+    icon="mdi.numeric",
+    menu_path=("Primitives", "Number"),
+    name="Number",
+)
+class NumberNode(_ScalarNode):
+    """``[] -> primitive(number)`` — a manual-entry scalar Quantity.
+
+    The single ``value`` parameter is a FLOAT with its unit left open:
+    no ``unit_choices`` constraint, so any astropy unit may be attached
+    via :meth:`~_pva.base.params.Parameter.set_unit`.  ``unit`` (a free
+    STR, mirroring :class:`ArrayNode`'s own ``unit`` param) is a
+    fallback applied only while ``value.unit is None`` -- ``set_unit``
+    (when ever driven) always wins.  With neither set the result is
+    dimensionless.
+    """
+
+    __slots__ = ()
+
+    value_kind = ParamKind.FLOAT
+    value_default = 0.0
+    dtype = np.float64
+
+
+@register_node(
+    family="primitives",
+    icon="mdi.numeric-1-box-outline",
+    menu_path=("Primitives", "Integer"),
+    name="Integer",
+)
+class IntegerNode(_ScalarNode):
+    """``[] -> primitive(number)`` — a manual-entry integer scalar.
+
+    Like :class:`NumberNode`, but ``value`` is an INT and the emitted
+    Quantity holds an ``int64``.
+    """
+
+    __slots__ = ()
+
+    value_kind = ParamKind.INT
+    value_default = 0
+    dtype = np.int64
+    blank_message = "value is blank — enter an integer"
 
 
 # ---------------------------------------------------------------------------
@@ -241,37 +287,21 @@ class ConstantNode(PrimitiveNode):
 # ---------------------------------------------------------------------------
 
 
-@register_node(
-    family="primitives",
-    icon="mdi.axis-arrow",
-    menu_path=("Primitives", "Vector"),
-    name="Vector",
-)
-class VectorNode(PrimitiveNode):
-    """``[] -> primitive(array)`` — a manual-entry 3-component vector,
-    shaped to drive a VECTOR drive port (SCHEMA § parameter ports).
-
-    ``value`` is a plain Cartesian x/y/z VECTOR (default ``(0, 0, 0)``,
-    no ``pickable`` affordance -- a typed constant, not a picked
-    point); ``unit`` (a free STR, blank means dimensionless) attaches
-    to the emitted array as a whole.
-    """
+class _ArrayPrimitive(PrimitiveNode):
+    """Unregistered base of the manual-entry fixed-length array nodes
+    (pair and triple): a ``value`` parameter plus the free ``unit`` STR,
+    emitted as an Array of :attr:`dtype`."""
 
     __slots__ = ()
 
+    dtype: ClassVar[type]
+    blank_message: ClassVar[str]
+
+    def declare_value(self) -> Parameter:
+        raise NotImplementedError
+
     def declare_params(self) -> ParameterSet:
-        return ParameterSet(
-            (
-                Parameter(
-                    "value",
-                    ParamKind.VECTOR,
-                    (0.0, 0.0, 0.0),
-                    length=3,
-                    component_labels=("x", "y", "z"),
-                ),
-                Parameter("unit", ParamKind.STR, ""),
-            )
-        )
+        return ParameterSet((self.declare_value(), Parameter("unit", ParamKind.STR, "")))
 
     def output_kind(self) -> Kind:
         return Kind("primitive", "array")
@@ -287,11 +317,11 @@ class VectorNode(PrimitiveNode):
         """
         value = self.params["value"]
         if value.is_blank:
-            self._fail("value is blank — enter a vector")
+            self._fail(self.blank_message)
         unit = self.params["unit"]
         try:
             quantity = as_quantity(
-                np.asarray(value.value, dtype=np.float64),
+                np.asarray(value.value, dtype=self.dtype),
                 None if unit.is_blank else unit.value,
             )
             return Array(quantity)
@@ -301,11 +331,73 @@ class VectorNode(PrimitiveNode):
 
 @register_node(
     family="primitives",
+    icon="mdi.axis-arrow",
+    menu_path=("Primitives", "Vector"),
+    name="Vector",
+)
+class VectorNode(_ArrayPrimitive):
+    """``[] -> primitive(array)`` — a manual-entry 3-component vector,
+    shaped to drive a VECTOR drive port (SCHEMA § parameter ports).
+
+    ``value`` is a plain Cartesian x/y/z VECTOR (default ``(0, 0, 0)``,
+    no ``pickable`` affordance -- a typed constant, not a picked
+    point); ``unit`` (a free STR, blank means dimensionless) attaches
+    to the emitted array as a whole.
+    """
+
+    __slots__ = ()
+
+    dtype = np.float64
+    blank_message = "value is blank — enter a vector"
+
+    def declare_value(self) -> Parameter:
+        return Parameter(
+            "value",
+            ParamKind.VECTOR,
+            (0.0, 0.0, 0.0),
+            length=3,
+            component_labels=("x", "y", "z"),
+        )
+
+
+@register_node(
+    family="primitives",
+    icon="mdi.axis-arrow-lock",
+    menu_path=("Primitives", "Integer Vector"),
+    name="Integer Vector",
+)
+class IntegerVectorNode(_ArrayPrimitive):
+    """``[] -> primitive(array)`` — a manual-entry 3-component integer
+    vector (an index triple), shaped to drive a VECTOR or INTVECTOR
+    drive port.
+
+    ``value`` is an INTVECTOR labeled i/j/k (default ``(0, 0, 0)``) and
+    the emitted array holds ``int64``; ``unit`` (a free STR, blank means
+    dimensionless) attaches to the array as a whole.
+    """
+
+    __slots__ = ()
+
+    dtype = np.int64
+    blank_message = "value is blank — enter an integer vector"
+
+    def declare_value(self) -> Parameter:
+        return Parameter(
+            "value",
+            ParamKind.INTVECTOR,
+            (0, 0, 0),
+            length=3,
+            component_labels=("i", "j", "k"),
+        )
+
+
+@register_node(
+    family="primitives",
     icon="mdi.arrow-expand-horizontal",
     menu_path=("Primitives", "Range"),
     name="Range",
 )
-class RangeNode(PrimitiveNode):
+class RangeNode(_ArrayPrimitive):
     """``[] -> primitive(array)`` — a manual-entry ``(lo, hi)`` pair,
     shaped to drive a RANGE/INTRANGE drive port (SCHEMA § parameter
     ports).
@@ -317,39 +409,35 @@ class RangeNode(PrimitiveNode):
 
     __slots__ = ()
 
-    def declare_params(self) -> ParameterSet:
-        return ParameterSet(
-            (
-                Parameter("value", ParamKind.RANGE, (0.0, 1.0)),
-                Parameter("unit", ParamKind.STR, ""),
-            )
-        )
+    dtype = np.float64
+    blank_message = "value is blank — enter a (lo, hi) range"
 
-    def output_kind(self) -> Kind:
-        return Kind("primitive", "array")
+    def declare_value(self) -> Parameter:
+        return Parameter("value", ParamKind.RANGE, (0.0, 1.0))
 
-    def evaluate(self, inputs: dict[str, object]) -> Array:
-        """Wrap ``value`` (with ``unit`` when non-blank) in a 2-element
-        Array.
 
-        Raises
-        ------
-        EvaluationError
-            If ``value`` is blank, or ``unit`` is not a recognized
-            astropy unit.
-        """
-        value = self.params["value"]
-        if value.is_blank:
-            self._fail("value is blank — enter a (lo, hi) range")
-        unit = self.params["unit"]
-        try:
-            quantity = as_quantity(
-                np.asarray(value.value, dtype=np.float64),
-                None if unit.is_blank else unit.value,
-            )
-            return Array(quantity)
-        except ValidationError as exc:
-            self._fail(str(exc), cause=exc)
+@register_node(
+    family="primitives",
+    icon="mdi.arrow-left-right-bold",
+    menu_path=("Primitives", "Integer Range"),
+    name="Integer Range",
+)
+class IntegerRangeNode(_ArrayPrimitive):
+    """``[] -> primitive(array)`` — a manual-entry integer ``(lo, hi)``
+    pair, shaped to drive a RANGE/INTRANGE drive port.
+
+    ``value`` is an INTRANGE (default ``(0, 1)``) and the emitted array
+    holds ``int64``; ``unit`` (a free STR, blank means dimensionless)
+    attaches to the array as a whole.
+    """
+
+    __slots__ = ()
+
+    dtype = np.int64
+    blank_message = "value is blank — enter an integer (lo, hi) range"
+
+    def declare_value(self) -> Parameter:
+        return Parameter("value", ParamKind.INTRANGE, (0, 1))
 
 
 # ---------------------------------------------------------------------------

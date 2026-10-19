@@ -36,7 +36,13 @@ from PySide6.QtWidgets import (
 
 from ...base.nodes.abc import Kind
 from .. import style
-from ..style import METRICS, paint_card_shadow, resolved_fonts, shadow_margin
+from ..style import (
+    METRICS,
+    paint_card_glow,
+    paint_card_shadow,
+    resolved_fonts,
+    shadow_margin,
+)
 from .card_layout import side_normal
 from .node_item import NodeItem, PortDot, tooltip_text
 
@@ -113,7 +119,11 @@ class PlotterItem(NodeItem):
         )
         self._place_out_port()
 
-        self.setPos(*model.position)
+        self._syncing_pos = True
+        try:
+            self.setPos(*model.position)
+        finally:
+            self._syncing_pos = False
         self.setToolTip(tooltip_text(type(node).type_name, self.node_id))
 
     # -- geometry ------------------------------------------------------------
@@ -242,6 +252,8 @@ class PlotterItem(NodeItem):
         rect = self._circle_rect()
         selected = self.isSelected()
 
+        if self._glow > 0:
+            paint_card_glow(painter, rect, 0.0, self._glow, ellipse=True)
         paint_card_shadow(painter, rect, 0.0, ellipse=True)
         painter.setPen(self._border_pen(selected))
         type_name = type(self.model.base).type_name

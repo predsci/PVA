@@ -33,6 +33,8 @@ import numpy as np
 __all__ = [
     "FOCUS_MODES",
     "FOCUS_MODE_LABELS",
+    "VIEW_MODE_ORDER",
+    "WHEEL_MODES",
     "check_pose",
     "fov_to_los",
     "los_aspect",
@@ -40,19 +42,32 @@ __all__ = [
     "los_view_angle",
     "read_los_view",
     "read_orientation",
+    "rmin_to_view_angle",
+    "scale_los_to_view_angle",
     "set_orientation",
+    "view_angle_to_rmin",
 ]
 
-#: The Camera node/pane's three focus sources (declaration order == the
-#: Focus dropdown's item order).
+#: The Camera node's three focus sources (declaration order == the
+#: node's ``focus_mode`` choice list).
 FOCUS_MODES: tuple[str, str, str] = ("explicit", "los", "fov")
 
-#: ``FOCUS_MODES`` -> its Focus-dropdown display label.
+#: ``FOCUS_MODES`` -> its View-dropdown display label.
 FOCUS_MODE_LABELS: dict[str, str] = {
-    "explicit": "Explicit",
-    "los": "Line of sight",
-    "fov": "Field of view (rmin)",
+    "explicit": "Explicit Focus",
+    "los": "Line of Sight",
+    "fov": "Field of View",
 }
+
+#: The Camera pane's View-dropdown item order.  The node's choice list
+#: keeps :data:`FOCUS_MODES`' order; only the pane uses this one.
+VIEW_MODE_ORDER: tuple[str, str, str] = ("fov", "los", "explicit")
+
+#: The Camera pane's scroll-wheel routing: ``"dolly"`` (the interactor
+#: style's own zoom, the default) or ``"view_angle"`` (the wheel changes
+#: ``camera.view_angle`` with the position fixed).  Saved per Plotter in
+#: the session's ``viewports`` entry (``wheel``).
+WHEEL_MODES: tuple[str, str] = ("dolly", "view_angle")
 
 
 def _spherical_to_cartesian(rtp: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -73,7 +88,7 @@ def check_pose(
     """Reject an observer pose that would leave the camera roll (and
     hence ``camera.up``) undefined -- called before any plotter write
     by :meth:`~_pva.views.camera.CameraObserver.apply_pose` and
-    :meth:`~_pva.views.camera.CameraObserver.apply_state`, so a bad Set
+    :meth:`~_pva.views.camera.CameraObserver.apply_state`, so a bad apply
     from the Camera pane never reaches pyvisual's ``observer_*``
     setters, whose degenerate-pose behavior
     (``pyvisual.core.mixins.ObserverMixin``) leaves ``NaN`` in
@@ -86,7 +101,7 @@ def check_pose(
     focus_matters : bool, optional
         Whether ``focus`` coinciding with ``position`` is itself an
         error -- ``True`` (the default) for an explicit focal point;
-        ``False`` when the caller (a LOS/FOV Set) is about to overwrite
+        ``False`` when the caller (a LOS/FOV apply) is about to overwrite
         ``focus`` anyway, so only the polar-axis check applies.
 
     Raises
@@ -210,9 +225,8 @@ def los_to_rmin(los: tuple[float, float, float, float], d_obs: float) -> float:
     reproduce ``los``'s vertical extent at observer distance ``d_obs``
     -- ``fov_to_los``'s inverse, since pyvisual's own
     ``observer_fov_view`` has no getter (SCHEMA): ``d_obs * sin(radians(
-    los_view_angle(los) / 2))``.  Used by the Camera pane's Get to fill
-    the FOV rmin spin from whatever LOS view the plotter currently
-    carries."""
+    los_view_angle(los) / 2))``.  Used by the Camera pane to fill the
+    FOV rmin spin from the live camera's LOS view."""
     return float(d_obs * np.sin(np.radians(los_view_angle(los) / 2)))
 
 
@@ -238,3 +252,34 @@ def los_aspect(los: tuple[float, float, float, float]) -> float | None:
     if dy == 0:
         return None
     return abs(x1 - x0) / dy
+
+
+def view_angle_to_rmin(angle: float, d_obs: float) -> float:
+    """``d_obs * sin(radians(angle / 2))`` -- the FOV impact radius (R_sun)
+    whose square view spans vertical view angle ``angle`` (degrees) at
+    observer distance ``d_obs`` (R_sun); :func:`los_to_rmin` of a LOS of
+    that height."""
+    return float(d_obs * np.sin(np.radians(angle / 2)))
+
+
+def rmin_to_view_angle(rmin: float, d_obs: float) -> float:
+    """``2 * degrees(asin(rmin / d_obs))`` -- :func:`view_angle_to_rmin`'s
+    inverse; raises :func:`fov_to_los`'s ``ValueError`` for ``rmin < 0``
+    or ``rmin >= d_obs``."""
+    return los_view_angle(fov_to_los(rmin, d_obs))
+
+
+def scale_los_to_view_angle(
+    los: tuple[float, float, float, float], angle: float
+) -> tuple[float, float, float, float]:
+    """``los`` rescaled about its center so its vertical extent is
+    ``angle`` (degrees), the horizontal extent scaled by the same signed
+    aspect ``(x1 - x0) / (y1 - y0)`` (1.0 when ``y1 == y0``); each
+    extent keeps its sign."""
+    x0, x1, y0, y1 = los
+    dy = y1 - y0
+    aspect = (x1 - x0) / dy if dy else 1.0
+    half_y = angle / 2 if dy >= 0 else -angle / 2
+    half_x = aspect * half_y
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    return (cx - half_x, cx + half_x, cy - half_y, cy + half_y)

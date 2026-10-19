@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from _pva.base import ValidationError
-from _pva.base.params import ParamKind, Parameter, ParameterSet
+from _pva.base.params import PORTABLE_KINDS, ParamKind, Parameter, ParameterSet
 
 
 # ---------------------------------------------------------------------------
@@ -189,6 +189,62 @@ class TestIntrangeShape:
 
     def test_intrange_is_blank_when_none(self):
         assert Parameter("w", ParamKind.INTRANGE).is_blank
+
+
+class TestIntvectorShape:
+    def _p(self, value=(1, 2, 3), **kw):
+        return Parameter(
+            "idx", ParamKind.INTVECTOR, value, length=3,
+            component_labels=("i", "j", "k"), **kw,
+        )
+
+    def test_accepts_int_and_numpy_int_components(self):
+        p = self._p((np.int64(4), 5, np.int32(6)))
+        assert p.value == (4, 5, 6)
+        assert all(type(v) is int for v in p.value)
+
+    def test_rejects_bool_float_and_wrong_length(self):
+        with pytest.raises(ValidationError):
+            self._p((True, 2, 3))
+        with pytest.raises(ValidationError):
+            self._p((1.0, 2, 3))
+        with pytest.raises(ValidationError):
+            self._p((1, 2))
+
+    def test_string_parse(self):
+        p = self._p()
+        p.set("1, 2, 3")
+        assert p.value == (1, 2, 3)
+        assert all(type(v) is int for v in p.value)
+        with pytest.raises(ValidationError):
+            p.set("1.5, 2, 3")
+
+    def test_length_required(self):
+        with pytest.raises(ValidationError, match="positive length"):
+            Parameter("idx", ParamKind.INTVECTOR, (1, 2, 3))
+
+    def test_component_labels_length_checked(self):
+        with pytest.raises(ValidationError):
+            Parameter(
+                "idx", ParamKind.INTVECTOR, (1, 2, 3), length=3,
+                component_labels=("i", "j"),
+            )
+
+    def test_length_rejected_on_other_kinds(self):
+        with pytest.raises(ValidationError):
+            Parameter("n", ParamKind.INT, 1, length=3)
+
+    def test_bounds_apply_per_component(self):
+        p = self._p(minimum=0, maximum=5)
+        with pytest.raises(ValidationError):
+            p.set((0, 6, 0))
+
+    def test_to_plain_is_a_list(self):
+        frozen = ParameterSet([self._p((4, 5, 6))]).freeze()
+        assert frozen == {"idx": [4, 5, 6]}
+
+    def test_is_portable(self):
+        assert ParamKind.INTVECTOR in PORTABLE_KINDS
 
 
 class TestMultichoiceShape:
@@ -804,23 +860,21 @@ class TestFreeze:
         diff against the constructor).  The File primitive is gone --
         any Reader node exercises the same ``_FileSourceMixin``
         surface.  Directory sets adds the directory group's own
-        non-blank defaults (``pattern``/``first_sequence``/``t0``/
-        ``sequence_scale``/``dt``/``ratio``) to every HDF-backed
+        non-blank defaults (``pattern``/``t0``/
+        ``sequence_scale``/``dt``/``ratio``/``time_mode``) to every HDF-backed
         reader's freeze, whether or not ``source == "directory"``."""
         from _pva.base.nodes.readers import MASFileNode
 
         node = MASFileNode()
-        # "variable" is a CHOICE (only None counts as blank for CHOICE,
-        # unlike STR/PATH) whose own default is "" -- present too.
+        # "variable" is a blank CHOICE (default None) -- omitted.
         assert node.params.freeze() == {
             "source": "path",
-            "variable": "",
             "pattern": "{var}{seq:03d}.h5",
-            "first_sequence": 1,
             "t0": "2000-01-01T00:00:00",
             "sequence_scale": "linear",
             "dt": {"value": 1.0, "unit": "FNORMT"},
             "ratio": 2.0,
+            "time_mode": "index",
         }
 
 
@@ -1174,6 +1228,26 @@ class TestDerivedEffective:
             p.set_derived(99)
         assert p.derived is None
 
+    def test_set_derived_choice_requires_member(self):
+        p = Parameter("c", ParamKind.CHOICE, None, choices=["a", "b"])
+        with pytest.raises(ValidationError):
+            p.set_derived("zzz")
+        p.set_derived("a")
+        assert p.derived == "a"
+
+    def test_set_derived_quantities_shape(self):
+        fields = (
+            Parameter("quantity", ParamKind.CHOICE, "", choices=("", "br")),
+            Parameter("unit", ParamKind.STR, ""),
+        )
+        p = Parameter("q", ParamKind.QUANTITIES, (), fields=fields)
+        p.set_derived([{"name": "br", "quantity": "br", "unit": "MAS_b"}])
+        assert p.derived == ({"name": "br", "quantity": "br", "unit": "MAS_b"},)
+        with pytest.raises(ValidationError):
+            p.set_derived([{"name": "br", "quantity": "nope"}])
+        with pytest.raises(ValidationError):
+            p.set_derived("br")
+
     def test_set_derived_rejects_button(self):
         p = Parameter("go", ParamKind.BUTTON)
         with pytest.raises(ValidationError):
@@ -1236,6 +1310,44 @@ class TestQuietSetters:
         assert p.choices == ["a", "c"]
         assert seen == []
         assert p.value == "a"  # untouched, even though still valid
+
+
+class TestChoiceLabels:
+    def test_stores_mapping_and_labels_choices(self):
+        p = Parameter(
+            "c",
+            ParamKind.CHOICE,
+            "a",
+            choices=["a", "b"],
+            choice_labels={"a": "Alpha"},
+        )
+        assert p.choice_labels == {"a": "Alpha"}
+        assert p.choice_label("a") == "Alpha"
+        assert p.choice_label("b") == "b"  # unmapped: str(choice)
+
+    def test_unset_is_none_and_labels_with_str(self):
+        p = Parameter("c", ParamKind.CHOICE, "a", choices=["a", "b"])
+        assert p.choice_labels is None
+        assert p.choice_label("a") == "a"
+
+    def test_non_choice_kind_rejected(self):
+        with pytest.raises(ValidationError, match="choice_labels"):
+            Parameter("m", ParamKind.MULTICHOICE, choices=["a"], choice_labels={"a": "A"})
+        with pytest.raises(ValidationError, match="choice_labels"):
+            Parameter("n", ParamKind.INT, 1, choice_labels={"a": "A"})
+
+    def test_stray_key_rejected(self):
+        with pytest.raises(ValidationError, match="'z'"):
+            Parameter(
+                "c", ParamKind.CHOICE, "a", choices=["a", "b"], choice_labels={"z": "Z"}
+            )
+
+    def test_narrow_choices_keeps_labels(self):
+        p = Parameter(
+            "c", ParamKind.CHOICE, "a", choices=["a", "b"], choice_labels={"a": "Alpha"}
+        )
+        p.narrow_choices(["a", "c"])
+        assert p.choice_labels == {"a": "Alpha"}
 
 
 # ---------------------------------------------------------------------------
@@ -1640,3 +1752,150 @@ class TestQuantitiesKind:
         restored = ParameterSet([Parameter("q", ParamKind.QUANTITIES, (), fields=self._fields())])
         restore_params(_NodeStub(restored), frozen, node_id=0)
         assert restored["q"].value == original["q"].value
+
+
+# ---------------------------------------------------------------------------
+# Framed position VECTORs
+# ---------------------------------------------------------------------------
+
+
+def _framed(**kwargs):
+    return Parameter(
+        "center",
+        ParamKind.VECTOR,
+        (2.0, 1.0, 0.5),
+        length=3,
+        component_labels=("r", "θ", "φ"),
+        component_units=("R_sun", "rad", "rad"),
+        framed=True,
+        **kwargs,
+    )
+
+
+class TestFramedVector:
+    def test_framed_requires_length_three_with_full_component_units(self):
+        with pytest.raises(ValidationError):
+            Parameter("x", ParamKind.FLOAT, framed=True)
+        with pytest.raises(ValidationError):
+            Parameter(
+                "x",
+                ParamKind.VECTOR,
+                length=4,
+                component_units=("R_sun",) * 4,
+                framed=True,
+            )
+        with pytest.raises(ValidationError):
+            Parameter("x", ParamKind.VECTOR, length=3, framed=True)
+        with pytest.raises(ValidationError):
+            Parameter(
+                "x",
+                ParamKind.VECTOR,
+                length=3,
+                component_units=("R_sun", None, "rad"),
+                framed=True,
+            )
+
+    def test_framed_defaults(self):
+        p = _framed()
+        assert p.framed is True
+        assert p.frame == "rtp"
+        assert p.display_units is None
+        plain = Parameter("v", ParamKind.VECTOR, length=3)
+        assert plain.framed is False
+        assert plain.frame == "rtp"
+        assert plain.display_units is None
+
+    def test_set_frame_validates_and_clears_overrides(self):
+        p = _framed()
+        p.set_display_units(("km", "deg", None))
+        p.set_frame("xyz")
+        assert p.frame == "xyz"
+        assert p.display_units is None
+        with pytest.raises(ValidationError):
+            p.set_frame("polar")
+        assert p.frame == "xyz"
+        with pytest.raises(ValidationError):
+            Parameter("v", ParamKind.VECTOR, length=3).set_frame("xyz")
+
+    def test_set_display_units_checks_family_per_frame(self):
+        p = _framed()
+        p.set_display_units(("km", "deg", None))
+        assert p.display_units == ("km", "deg", None)
+        with pytest.raises(ValidationError):
+            p.set_display_units(("deg", None, None))
+        p.set_frame("xyz")
+        with pytest.raises(ValidationError):
+            p.set_display_units((None, "deg", None))
+        p.set_display_units((None, "AU", None))
+        assert p.display_units == (None, "AU", None)
+        p.set_frame("latlon")
+        p.set_display_units((None, "rad", "deg"))
+        assert p.display_units == (None, "rad", "deg")
+        with pytest.raises(ValidationError):
+            p.set_display_units(("km", "deg"))
+        p.set_display_units((None, None, None))
+        assert p.display_units is None
+
+    def test_frame_setters_do_not_fire_change_hook(self):
+        ps = ParameterSet((_framed(),))
+        seen = []
+        ps.on_change(seen.append)
+        ps["center"].set_frame("xyz")
+        ps["center"].set_display_units(("km", None, None))
+        assert seen == []
+
+    def test_copy_values_from_copies_frame_and_display_units(self):
+        src = ParameterSet((_framed(),))
+        src["center"].set_frame("latlon")
+        src["center"].set_display_units((None, "rad", None))
+        dst = ParameterSet((_framed(),))
+        dst.copy_values_from(src)
+        assert dst["center"].frame == "latlon"
+        assert dst["center"].display_units == (None, "rad", None)
+
+    def test_freeze_omits_frame_state(self):
+        ps = ParameterSet((_framed(),))
+        ps["center"].set_frame("xyz")
+        ps["center"].set_display_units(("km", None, None))
+        assert ps.freeze() == {"center": [2.0, 1.0, 0.5]}
+
+    def test_position_param_is_framed_and_direction_is_not(self):
+        from _pva.base.nodes._vectors import (
+            _DIRECTION_SPH_VECTOR,
+            _DIRECTION_VECTOR,
+            _POSITION_VECTOR,
+        )
+
+        assert Parameter("c", ParamKind.VECTOR, **_POSITION_VECTOR).framed is True
+        assert Parameter("d", ParamKind.VECTOR, **_DIRECTION_VECTOR).framed is False
+        assert (
+            Parameter("s", ParamKind.VECTOR, **_DIRECTION_SPH_VECTOR).framed is False
+        )
+
+
+class TestCustomOpacityValue:
+    def test_at_name_is_accepted_verbatim(self):
+        p = Parameter(
+            "op",
+            ParamKind.NUMCHOICE,
+            0.5,
+            minimum=0.0,
+            maximum=1.0,
+            choices=["linear"],
+        )
+        p.set("@my ramp")
+        assert p.value == "@my ramp"
+        p.set("  @other ")
+        assert p.value == "@other"
+
+    def test_bare_prefix_and_other_strings_are_still_refused(self):
+        p = Parameter("op", ParamKind.NUMCHOICE, 0.5, minimum=0.0, maximum=1.0)
+        with pytest.raises(ValidationError):
+            p.set("@")
+        with pytest.raises(ValidationError):
+            p.set("nope")
+
+    def test_editor_field_defaults_to_none(self):
+        assert Parameter("x", ParamKind.INT, 1).editor is None
+        p = Parameter("op", ParamKind.NUMCHOICE, 0.5, editor="opacity_function")
+        assert p.editor == "opacity_function"

@@ -87,6 +87,31 @@ class TestShape:
 
     def test_output_kind(self):
         assert PickPointHolder().output_kind() == Kind("dataset", "stack")
+        assert TrackCameraHolder().output_kind() == Kind("dataset", "stack")
+
+    def test_track_camera_event_port_accepts_a_stack(self):
+        assert TrackCameraHolder().inputs["event"].accepted == (
+            Kind("dataset", "stack"),
+        )
+
+    def test_pick_mesh_event_port_accepts_the_generic_dataset(self):
+        port = PickMeshHolder().inputs["event"]
+        assert port.accepted == (Kind("dataset"),)
+        assert port.doc
+
+    def test_pick_mesh_output_kind_is_the_generic_dataset(self):
+        node = PickMeshHolder()
+        assert node.output_kind() == Kind("dataset")
+        assert node.output_kinds() == (
+            Kind("dataset"),
+            Kind("dataset", "stack"),
+            Kind("dataset", "grid"),
+            Kind("dataset", "surface"),
+            Kind("dataset", "mesh"),
+        )
+
+    def test_pick_point_output_kinds_stay_the_single_stack(self):
+        assert PickPointHolder().output_kinds() == (Kind("dataset", "stack"),)
 
     def test_active_default_and_label(self):
         node = PickMeshHolder()
@@ -289,6 +314,90 @@ class TestEvaluate:
             assert "not wired to a Plotter event" in str(exc)
         else:
             raise AssertionError("expected EvaluationError")
+
+
+class TestEventPortCandidates:
+    def test_default_candidates_are_the_single_kind(self):
+        from _pva.base.nodes.abc import EventPort
+
+        event = EventPort("x", Kind("dataset", "stack"))
+        assert event.kinds is None
+        assert event.candidates() == (Kind("dataset", "stack"),)
+
+    def test_explicit_kinds_are_the_candidates(self):
+        from _pva.base.nodes.abc import EventPort
+
+        kinds = (Kind("dataset"), Kind("dataset", "grid"))
+        assert EventPort("x", Kind("dataset"), kinds=kinds).candidates() == kinds
+
+
+class TestPickMeshWiring:
+    """Pick Mesh's polymorphic output (Rule 1 via ``output_kinds``)
+    still reaches the stack-only ports older sessions wired it to."""
+
+    def _connects(self, node, port):
+        graph = Graph()
+        holder = PickMeshHolder()
+        graph.add_node(holder)
+        graph.add_node(node)
+        if port not in node.inputs:
+            graph.expose_port(node.id, port)
+        graph.connect(holder.id, node.id, port)
+        return graph
+
+    def test_connects_to_accumulator_x(self):
+        self._connects(AccumulatorNode(), "x")
+
+    def test_connects_to_trace_lps(self):
+        from _pva.base.nodes.materializers import TraceForwardNode
+
+        self._connects(TraceForwardNode(), "lps")
+
+    def test_connects_to_plot_in(self):
+        from _pva.base.nodes.leaves import PlotNode
+
+        self._connects(PlotNode(), "in")
+
+
+class TestPickMeshPayloads:
+    def _mesh(self):
+        from _pva.base.mesh import to_mesh
+
+        return to_mesh(point_stack(1.5, 0.2, 0.3))
+
+    def test_evaluate_passes_a_mesh_dataset_through(self):
+        payload = self._mesh()
+        assert PickMeshHolder().evaluate({"event": payload}) is payload
+
+    def test_mesh_dataset_payload_round_trips_through_the_session(
+        self, tmp_path: Path
+    ) -> None:
+        from _pva.base.mesh import MeshDataset
+
+        graph = Graph()
+        holder = PickMeshHolder()
+        graph.add_node(holder)
+        holder.store_cache(self._mesh())
+        holder.mark_clean()
+        target = save_session(graph, tmp_path / "case")
+        assert list((tmp_path / "case.data").glob("*.vtk"))
+        copy = load_session(target).node(holder.id)
+        assert copy.has_cache
+        assert isinstance(copy.cached_payload, MeshDataset)
+        assert not copy.dirty
+
+    def test_older_stack_payload_round_trips_through_the_session(
+        self, tmp_path: Path
+    ) -> None:
+        graph = Graph()
+        holder = PickMeshHolder()
+        graph.add_node(holder)
+        holder.store_cache(point_stack(4.0))
+        holder.mark_clean()
+        target = save_session(graph, tmp_path / "case")
+        copy = load_session(target).node(holder.id)
+        assert copy.has_cache
+        assert copy.cached_payload.r.value[0] == 4.0
 
 
 class TestGraphEvaluation:

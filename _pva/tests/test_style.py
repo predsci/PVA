@@ -99,6 +99,11 @@ class TestStyle:
             "min_tangent",
             "elbow_stub",
             "elbow_radius",
+            "waypoint_size",
+            "cut_width",
+            "cut_dash_on",
+            "cut_dash_off",
+            "cut_icon_size",
         }
         assert set(style.EDGE_STYLES) == expected
         # Data and component edges are neutral gray.
@@ -154,10 +159,21 @@ class TestStyle:
             "dash_on",
             "dash_off",
             "width",
-            "flash_stagger_ms",
-            "flash_cap",
+            "glow",
+            "glow_alpha",
+            "glow_radius",
+            "glow_period_ms",
+            "glow_floor",
+            "glow_layers",
+            "edge_style",
+            "dot_radius",
+            "dot_glow_radius",
+            "dot_speed",
         ):
             assert key in style.FEEDBACK
+        assert "flash_stagger_ms" not in style.FEEDBACK
+        assert "flash_cap" not in style.FEEDBACK
+        assert style.FEEDBACK["edge_style"] == "dot"
         assert int(style.FEEDBACK["flash_ms"]) > 0
         assert style.FEEDBACK["error"] == style.BADGE_PALETTE["error"]
         assert style.FEEDBACK["hue"] == style.BADGE_PALETTE["evaluating"]
@@ -174,10 +190,13 @@ class TestStyle:
         assert port_label.pointSizeF() == style.FONTS["port_label_size"]
         assert not port_label.bold()
 
-    def test_type_icon_degrades_gracefully(self):
+    def test_type_icon_degrades_gracefully(self, offscreen_qapp):
         from PySide6.QtGui import QIcon
 
-        # Known type: a QIcon (null headless -- no QApplication fonts).
+        # Needs the QApplication: a first qtawesome call without one
+        # leaves its font singleton broken for the rest of the process,
+        # so every later icon in the same worker would be null.
+        # Known type: a QIcon.
         icon = style.type_icon("Plot")
         assert isinstance(icon, QIcon)
         # Unknown type: a null QIcon, never a raise.
@@ -237,6 +256,17 @@ class TestChrome:
         assert style.CHROME["tooltip_text"] in qss
         assert "QDockWidget::title" in qss
         assert style.CHROME["surface_raised"] in qss
+
+    def test_warning_severity_color_and_chrome_token(self):
+        assert "warning" in style.SEVERITY_COLORS
+        tokens = style.chrome_tokens()
+        assert tokens["severity_warning"] == style.SEVERITY_COLORS["warning"]
+        diameter = int(style.METRICS["unread_badge_diameter"])
+        assert tokens["unread_badge_diameter"] == f"{diameter}px"
+        assert tokens["unread_badge_radius"] == f"{diameter // 2}px"
+        assert "@severity_warning" in (
+            Path(style.__file__).parent / "chrome.qss"
+        ).read_text(encoding="utf-8")
 
     def test_chrome_qss_uses_focus_token(self):
         qss = style.chrome_qss()
@@ -924,6 +954,7 @@ class TestNewStylesheetKeys:
         "chrome_padding",
         "chrome_padding_wide",
         "chrome_radius",
+        "menu_radius",
         "chrome_border_px",
         "chrome_lighten",
         "scalar_bar_x",
@@ -1619,7 +1650,39 @@ class TestPaintCardShadow:
         style.METRICS["shadow_offset_x"] = 2.0
         style.METRICS["shadow_offset_y"] = 5.0
         style.METRICS["shadow_blur"] = 10.0
+        style.FEEDBACK["glow_radius"] = 0.0
         assert style.shadow_margin() == 15.0
+
+    def test_shadow_margin_covers_the_glow_radius(self, restore_style):
+        style.METRICS["shadow_offset_x"] = 0.0
+        style.METRICS["shadow_offset_y"] = 0.0
+        style.METRICS["shadow_blur"] = 4.0
+        style.FEEDBACK["glow_radius"] = 20.0
+        assert style.shadow_margin() == 20.0
+        style.FEEDBACK["glow_radius"] = 2.0
+        assert style.shadow_margin() == 4.0
+
+    def test_glow_paints_outside_the_card_and_is_a_noop_at_level_zero(
+        self, offscreen_qapp
+    ):
+        from PySide6.QtCore import QRectF
+        from PySide6.QtGui import QColor, QImage, QPainter
+
+        def render(level):
+            image = QImage(120, 120, QImage.Format.Format_ARGB32)
+            image.fill(QColor("#000000"))
+            painter = QPainter(image)
+            style.paint_card_glow(painter, QRectF(40, 40, 40, 40), 4.0, level)
+            painter.end()
+            return image
+
+        blank = render(0.0)
+        assert blank.pixelColor(36, 60) == QColor("#000000")
+        lit = render(1.0)
+        assert lit.pixelColor(36, 60).red() > 0  # inside the halo ring
+        assert lit.pixelColor(2, 2) == QColor("#000000")  # beyond it
+        dim = render(0.3)
+        assert 0 < dim.pixelColor(36, 60).red() < lit.pixelColor(36, 60).red()
 
     def test_shadow_darkens_a_pixel_below_the_card(self, offscreen_qapp):
         from PySide6.QtCore import QRectF
@@ -1720,7 +1783,15 @@ class TestLinkStyleAndSymmetricStyleKeys:
     toggle glyph (``ICON_GLYPHS``)."""
 
     _NEW_APP = ("edge_style",)
-    _NEW_EDGE_STYLES = ("elbow_stub", "elbow_radius")
+    _NEW_EDGE_STYLES = (
+        "elbow_stub",
+        "elbow_radius",
+        "waypoint_size",
+        "cut_width",
+        "cut_dash_on",
+        "cut_dash_off",
+        "cut_icon_size",
+    )
 
     def test_new_keys_present_in_live_tables(self):
         for key in self._NEW_APP:
@@ -1827,3 +1898,18 @@ class TestBoldVariant:
         assert bold.family() == font.family()
         assert bold.pointSize() == font.pointSize()
         assert font.bold() is False
+
+
+class TestPackRow:
+    def test_pack_row_without_stretch_sets_spacing_only(self, offscreen_qapp) -> None:
+        from PySide6.QtWidgets import QHBoxLayout
+
+        packed = QHBoxLayout()
+        style.pack_row(packed)
+        assert packed.count() == 1
+        assert packed.itemAt(0).spacerItem() is not None
+
+        bare = QHBoxLayout()
+        style.pack_row(bare, stretch=False)
+        assert bare.count() == 0
+        assert bare.spacing() == int(style.METRICS["form_label_spacing"])

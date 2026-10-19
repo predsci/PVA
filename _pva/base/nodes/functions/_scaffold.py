@@ -24,7 +24,7 @@ Everything here is Qt-free and headless.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 
 from ...dataset import SCALE_COMPONENTS, GridDataset, StackDataset
@@ -164,17 +164,20 @@ def grid_value_key(ds: GridDataset, selection: str) -> str:
     raise PvaError(f"{selection!r} is not a value component of this grid")
 
 
-def refresh_component_param(param: Parameter, ds: object) -> None:
+def refresh_component_param(
+    param: Parameter, ds: object, extra: Sequence[str] = ()
+) -> None:
     """Interface refresh: re-derive a component CHOICE/MULTICHOICE domain
     from an upstream dataset payload.
 
     Selections that remain valid are kept; a MULTICHOICE entry naming a
     vanished component is dropped; an invalidated CHOICE resets to blank
-    (its default).
+    (its default).  ``extra`` names are appended to the dataset's
+    components as further choices.
     """
     if not isinstance(ds, (GridDataset, StackDataset)):
         return
-    choices = list(ds.components())
+    choices = [*ds.components(), *(n for n in extra if n not in ds.components())]
     param.narrow_choices(choices)
     value = param.value
     if value is None:

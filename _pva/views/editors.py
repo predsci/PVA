@@ -24,7 +24,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import cache, partial
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QPushButton,
     QToolButton,
     QVBoxLayout,
@@ -61,8 +62,18 @@ from superqt.cmap import QColormapComboBox, QColormapLineEdit
 from superqt.cmap._cmap_combo import CMAP_ROLE
 from superqt.cmap._cmap_utils import pick_font_color
 
-from ..base.colormaps import colormap_names
+from ..base.colormaps import colormap_names, compose_cmap
 from ..base.errors import ValidationError
+from ..base.opacity_functions import library
+from ..base.frames import (
+    FRAME_LABELS,
+    FRAME_ORDER,
+    effective_display_units,
+    frame_component_labels,
+    frame_unit_family,
+    from_frame,
+    to_frame,
+)
 from ..base.units import (
     from_display,
     from_display_seq,
@@ -72,6 +83,7 @@ from ..base.units import (
 )
 from ..models.params import ParameterSetModel, ParamRow
 from .datetime_edit import OptionalDateTimeEdit
+from .opacity_dialog import open_opacity_editor
 from .pattern_dialog import open_pattern_editor
 from .quantities_editor import make_quantities_editor
 from .spinboxes import OptionalDoubleSpinBox, OptionalSpinBox
@@ -94,6 +106,7 @@ __all__ = [
     "HasBounds",
     "apply_spin_bounds",
     "display_row",
+    "frame_row",
     "fill_multichoice",
     "fill_colormap_combo",
     "new_colormap_combo",
@@ -448,6 +461,27 @@ def display_row(row: ParamRow) -> tuple[ParamRow, Callable[[Any], Any]]:
     return row, _identity
 
 
+def frame_row(row: ParamRow) -> tuple[ParamRow, Callable[[Any], Any]]:
+    """A row converted for display: a framed VECTOR's stored native
+    ``(r, θ, φ)`` shown in its frame and per-component units
+    (:mod:`~_pva.base.frames`) with the frame's component labels and
+    units, plus ``back(value)`` converting a committed display triple
+    to the stored point; every other row goes through
+    :func:`display_row`.  Bounds are untouched (a VECTOR's bound is one
+    scalar shared by mixed-unit components)."""
+    if not row.framed:
+        return display_row(row)
+    frame, units = row.frame, effective_display_units(row.frame, row.display_units)
+    new_row = dataclasses.replace(
+        row,
+        value=to_frame(row.value, frame, units),
+        derived=to_frame(row.derived, frame, units),
+        component_labels=frame_component_labels(frame),
+        component_units=units,
+    )
+    return new_row, lambda v: from_frame(v, frame, units)
+
+
 def make_spin_editor(
     row: ParamRow,
     model: ParameterSetModel,
@@ -639,48 +673,117 @@ def make_vector_editor(
     row: ParamRow,
     model: ParameterSetModel,
     *,
+    integer: bool = False,
     on_error: OnError,
     on_action: OnAction | None = None,
 ) -> tuple[QWidget, Callable[[ParamRow], None]]:
-    """The VECTOR editor: ``row.length`` optional double spin boxes in
+    """The VECTOR (``integer=False``) / INTVECTOR (``integer=True``)
+    editor: ``row.length`` optional double (integer: plain) spin boxes in
     a row, each preceded by its ``component_labels`` entry (when
-    given) and followed by a muted ``component_units`` label (when
-    given -- a trailing :class:`QLabel`, not a spin-box suffix: Qt's
-    own line-edit validator re-inserts a suffix on every edit, which
-    would defeat the blank/placeholder state).
+    given) and followed by its ``component_units`` entry (when given).
+    Every spin takes an equal share of the row's width (layout stretch
+    1), so long values are never clipped.
+
+    A non-framed row's unit is a muted :class:`QLabel` (not a spin-box
+    suffix: Qt's own line-edit validator re-inserts a suffix on every
+    edit, which would defeat the blank/placeholder state) and its
+    labels are fixed at construction.  A *framed* position row
+    (:attr:`~_pva.models.params.ParamRow.framed`) shows the stored
+    point through :func:`frame_row` instead: each unit is a
+    ``role="unit"`` :class:`QToolButton` whose menu offers the
+    component's unit family (committing
+    :meth:`~_pva.models.params.ParameterSetModel.set_display_units`),
+    and a trailing frame combo switches the display frame
+    (:meth:`~_pva.models.params.ParameterSetModel.set_frame`).  Framed
+    rows re-read their labels and units on every update.
+
+    A framed row is two lines (a vertical stack): the components on
+    the first, the frame combo at the left of the second.  The
+    container exposes that second line as ``trailing_line``, a
+    :class:`QHBoxLayout` ending in a stretch, onto which
+    :class:`~_pva.views.panes.ParameterPane` places the row's own
+    trailing widgets (auto caption, reset, pick, port toggle); no other
+    editor has the attribute.
 
     All components blank commits ``None``.  With some (not all) blank,
     each blank component fills from the matching
     :attr:`~_pva.models.params.ParamRow.derived` component when one
     exists; with none, nothing commits and :data:`_INCOMPLETE_HINT`
     shows instead.  Each component with a fixed, convertible
-    ``component_units`` entry converts through :func:`display_row` at
-    the preferred-unit boundary, like the FLOAT/RANGE editors.
+    ``component_units`` entry converts through :func:`frame_row` /
+    :func:`display_row` at the display-unit boundary, like the
+    FLOAT/RANGE editors.
     """
     name = row.name
+    framed = row.framed
     commit = partial(_commit, model, on_error)
-    row, back = display_row(row)
+    state: dict[str, Any] = {
+        "frame": row.frame,
+        "display_units": row.display_units,
+    }
+    spin_cls = OptionalSpinBox if integer else OptionalDoubleSpinBox
+    if integer:
+        back: Callable[[Any], Any] = _identity
+    else:
+        row, back = frame_row(row)
+    state["derived"] = row.derived
+    state["back"] = back
     n = row.length or 0
     labels = row.component_labels or ()
     units = row.component_units or ()
 
     container = QWidget()
-    box = QHBoxLayout(container)
-    box.setContentsMargins(0, 0, 0, 0)
-    spins: list[OptionalDoubleSpinBox] = []
+    if framed:
+        outer = QVBoxLayout(container)
+        outer.setContentsMargins(0, 0, 0, 0)
+        box = QHBoxLayout()
+        box.setContentsMargins(0, 0, 0, 0)
+        outer.addLayout(box)
+        trailing_line = QHBoxLayout()
+        trailing_line.setContentsMargins(0, 0, 0, 0)
+        outer.addLayout(trailing_line)
+        container.trailing_line = trailing_line  # type: ignore[attr-defined]
+    else:
+        box = QHBoxLayout(container)
+        box.setContentsMargins(0, 0, 0, 0)
+    spins: list[OptionalSpinBox | OptionalDoubleSpinBox] = []
+    name_labels: list[QLabel] = []
+    unit_buttons: list[QToolButton] = []
     for i in range(n):
         if i < len(labels):
-            box.addWidget(QLabel(labels[i], container))
-        spin = OptionalDoubleSpinBox(container)
-        apply_spin_bounds(spin, row, integer=False)
+            label = QLabel(labels[i], container)
+            name_labels.append(label)
+            box.addWidget(label)
+        spin = spin_cls(container)
+        apply_spin_bounds(spin, row, integer=integer)
         spins.append(spin)
-        box.addWidget(spin)
+        box.addWidget(spin, 1)
         if i < len(units) and units[i]:
-            unit_label = QLabel(units[i], container)
-            unit_label.setProperty("role", "muted")
-            box.addWidget(unit_label)
+            if framed:
+                button = QToolButton(container)
+                button.setProperty("role", "unit")
+                button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+                button.setToolTip("Display unit")
+                button.setText(units[i])
+                unit_buttons.append(button)
+                box.addWidget(button)
+            else:
+                unit_label = QLabel(units[i], container)
+                unit_label.setProperty("role", "muted")
+                box.addWidget(unit_label)
 
-    state: dict[str, Any] = {"derived": row.derived}
+    frame_combo: QComboBox | None = None
+    if framed:
+        frame_combo = QComboBox(container)
+        frame_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToContents
+        )
+        frame_combo.setToolTip("Display frame")
+        for frame_name in FRAME_ORDER:
+            frame_combo.addItem(FRAME_LABELS[frame_name], frame_name)
+        trailing_line.addWidget(frame_combo)
+        trailing_line.addStretch(1)
+
     _sync_vector_spins(spins, row.value, row.derived)
 
     def commit_vector(*_args: object) -> None:
@@ -694,16 +797,76 @@ def make_vector_editor(
                 on_error(_INCOMPLETE_HINT)
                 return
             values = [d if v is None else v for v, d in zip(values, derived)]
-        commit(name, back(tuple(values)))
+        if integer:
+            commit(name, tuple(int(v) for v in values))
+        else:
+            commit(name, state["back"](tuple(values)))
 
     for spin in spins:
         spin.edited.connect(commit_vector)
 
+    def commit_unit(index: int, unit: str) -> None:
+        overrides = list(state["display_units"] or (None, None, None))
+        overrides[index] = unit
+        try:
+            model.set_display_units(name, overrides)
+        except ValidationError as exc:
+            on_error(str(exc))
+        else:
+            on_error(None)
+
+    def commit_frame(index: int) -> None:
+        assert frame_combo is not None
+        frame_name = frame_combo.itemData(index)
+        if frame_name is None or frame_name == state["frame"]:
+            return
+        try:
+            model.set_frame(name, frame_name)
+        except ValidationError as exc:
+            on_error(str(exc))
+        else:
+            on_error(None)
+
+    def rebuild_unit_menu(index: int, frame_name: str, current: str) -> None:
+        button = unit_buttons[index]
+        old = button.menu()
+        menu = QMenu(button)
+        for unit in frame_unit_family(frame_name, index):
+            action = menu.addAction(unit)
+            action.setCheckable(True)
+            action.setChecked(unit == current)
+            action.triggered.connect(
+                lambda _checked=False, i=index, unit=unit: commit_unit(i, unit)
+            )
+        button.setMenu(menu)
+        button.setText(current)
+        if old is not None:
+            old.deleteLater()
+
+    if framed:
+        assert frame_combo is not None
+        for i, button in enumerate(unit_buttons):
+            rebuild_unit_menu(i, state["frame"], units[i])
+        frame_combo.setCurrentIndex(frame_combo.findData(state["frame"]))
+        frame_combo.currentIndexChanged.connect(commit_frame)
+
     def update(r: ParamRow, ws=spins, c=container) -> None:
-        r = display_row(r)[0]
+        state["frame"] = r.frame
+        state["display_units"] = r.display_units
+        if not integer:
+            r, state["back"] = frame_row(r)
+        if framed:
+            assert frame_combo is not None
+            for label, text in zip(name_labels, r.component_labels or ()):
+                label.setText(text)
+            for i, button in enumerate(unit_buttons):
+                rebuild_unit_menu(i, state["frame"], (r.component_units or ())[i])
+            frame_combo.blockSignals(True)
+            frame_combo.setCurrentIndex(frame_combo.findData(state["frame"]))
+            frame_combo.blockSignals(False)
         for spin in ws:
             spin.blockSignals(True)
-            apply_spin_bounds(spin, r, integer=False)
+            apply_spin_bounds(spin, r, integer=integer)
         state["derived"] = r.derived
         _sync_vector_spins(ws, r.value, r.derived)
         for spin in ws:
@@ -714,7 +877,9 @@ def make_vector_editor(
 
 
 def _sync_vector_spins(
-    spins: Sequence[OptionalDoubleSpinBox], value: Any, derived: Any
+    spins: Sequence[OptionalSpinBox | OptionalDoubleSpinBox],
+    value: Any,
+    derived: Any,
 ) -> None:
     for i, spin in enumerate(spins):
         v = value[i] if value is not None else None
@@ -832,7 +997,14 @@ def _make_choice_editor(
     searchable = len(choices) >= int(APP["searchable_choice_min"])
     combo: QComboBox = QSearchableComboBox() if searchable else QComboBox()
     compact_combo(combo)
-    _fill_choice_combo(combo, choices, row.value, searchable=searchable)
+    _fill_choice_combo(
+        combo,
+        choices,
+        row.value,
+        searchable=searchable,
+        labels=dict(row.choice_labels or ()),
+    )
+    _apply_choice_placeholder(combo, row, searchable=searchable)
     # Reads the widget's *current* item data, not a captured choices
     # list -- after update_choice repopulates the combo (a
     # relevance-driven condition change, e.g.), an index no longer maps
@@ -848,19 +1020,52 @@ def _make_choice_editor(
 
     def update(r: ParamRow, w=combo) -> None:
         w.blockSignals(True)
-        _fill_choice_combo(w, list(r.choices or ()), r.value, searchable=searchable)
+        _fill_choice_combo(
+            w,
+            list(r.choices or ()),
+            r.value,
+            searchable=searchable,
+            labels=dict(r.choice_labels or ()),
+        )
+        _apply_choice_placeholder(w, r, searchable=searchable)
         w.blockSignals(False)
         w.setEnabled(r.enabled)
 
     return combo, update
 
 
+def _apply_choice_placeholder(
+    combo: QComboBox, row: ParamRow, *, searchable: bool
+) -> None:
+    """Show the row's derived default as the combo's placeholder while
+    its value is blank (the combo itself stays empty); clear it
+    otherwise."""
+    text = ""
+    if row.value is None and row.derived is not None:
+        labels = dict(row.choice_labels or ())
+        text = labels.get(row.derived, str(row.derived))
+    combo.setPlaceholderText(text)
+    if searchable:
+        combo.lineEdit().setPlaceholderText(text)
+    mark = "true" if text else "false"
+    if combo.property("derived") != mark:
+        combo.setProperty("derived", mark)
+        combo.style().unpolish(combo)
+        combo.style().polish(combo)
+
+
 def _fill_choice_combo(
-    combo: QComboBox, choices: Sequence[Any], current: Any, *, searchable: bool
+    combo: QComboBox,
+    choices: Sequence[Any],
+    current: Any,
+    *,
+    searchable: bool,
+    labels: Mapping[Any, str] | None = None,
 ) -> None:
     combo.clear()
+    labels = labels or {}
     for choice in choices:
-        combo.addItem(str(choice), choice)
+        combo.addItem(labels.get(choice, str(choice)), choice)
     if current is not None and current in choices:
         combo.setCurrentIndex(choices.index(current))
     else:
@@ -1234,6 +1439,14 @@ def _make_strlist_editor(
     return container, update
 
 
+def _text_placeholder(value: Any, derived: Any) -> str:
+    """The placeholder text for a text field: the derived default while
+    the value is blank, else empty."""
+    if value in (None, "") and derived is not None:
+        return str(derived)
+    return ""
+
+
 def _make_str_editor(
     row: ParamRow,
     model: ParameterSetModel,
@@ -1246,11 +1459,13 @@ def _make_str_editor(
     line_edit = QLineEdit()
     if row.value is not None:
         line_edit.setText(str(row.value))
+    line_edit.setPlaceholderText(_text_placeholder(row.value, row.derived))
     line_edit.editingFinished.connect(lambda w=line_edit: commit(name, w.text()))
 
     def update(r: ParamRow, w=line_edit) -> None:
         w.blockSignals(True)
         w.setText("" if r.value is None else str(r.value))
+        w.setPlaceholderText(_text_placeholder(r.value, r.derived))
         w.blockSignals(False)
         w.setEnabled(r.enabled)
 
@@ -1319,7 +1534,58 @@ def _make_numchoice_editor(
             m.appendRow(QStandardItem(str(choice)))
         w.setEnabled(r.enabled)
 
-    return line_edit, update
+    if row.editor != "opacity_function":
+        return line_edit, update
+
+    container = QWidget()
+    box = QHBoxLayout(container)
+    box.setContentsMargins(0, 0, 0, 0)
+    edit_button = QPushButton("Edit…", container)
+    edit_button.setAutoDefault(False)
+    box.addWidget(line_edit, 1)
+    box.addWidget(edit_button)
+
+    def open_editor(*_args: object) -> None:
+        cmap, clim = _opacity_context(model)
+        chosen = open_opacity_editor(
+            container, line_edit.text() or None, library(), cmap, clim
+        )
+        if chosen is not None:
+            line_edit.setText(chosen)
+            do_commit(chosen)
+
+    edit_button.clicked.connect(open_editor)
+
+    def update_wrapped(r: ParamRow, c=container) -> None:
+        update(r)
+        c.setEnabled(r.enabled)
+
+    return container, update_wrapped
+
+
+def _opacity_context(
+    model: ParameterSetModel,
+) -> tuple[str | None, tuple[float, float] | None]:
+    """The Plot's composed colormap name and color limits, for the
+    opacity editor's strip and axis labels (each None when the model has
+    no such row or it is blank)."""
+
+    def value(name: str) -> object:
+        try:
+            row = model.row(name)
+        except KeyError:
+            return None
+        return row.value if row.value is not None else row.derived
+
+    clim = value("clim")
+    limits = (
+        (float(clim[0]), float(clim[1]))
+        if isinstance(clim, (tuple, list)) and len(clim) == 2
+        else None
+    )
+    cmap = value("cmap")
+    name = cmap if isinstance(cmap, str) else None
+    return compose_cmap(name, bool(value("reverse"))), limits
 
 
 def _make_color_editor(
@@ -1358,7 +1624,7 @@ def _make_color_editor(
 
     def pick_color(*_args: object, w=line_edit) -> None:
         current = QColor(w.text()) if w.text() else QColor(str(CHROME["surface"]))
-        chosen = QColorDialog.getColor(current, container, "Solid color")
+        chosen = QColorDialog.getColor(current, container, row.label)
         if chosen.isValid():
             hex_name = chosen.name().lower()
             w.setText(hex_name)
@@ -1392,7 +1658,8 @@ EDITOR_BUILDERS: dict[str, EditorBuilder] = {
     "MULTICHOICE": _make_multichoice_editor,
     "RANGE": partial(make_range_editor, integer=False),
     "INTRANGE": partial(make_range_editor, integer=True),
-    "VECTOR": make_vector_editor,
+    "VECTOR": partial(make_vector_editor, integer=False),
+    "INTVECTOR": partial(make_vector_editor, integer=True),
     "BUTTON": _make_button_editor,
     "PATH": _make_path_editor,
     "STR": _make_str_editor,

@@ -73,6 +73,8 @@ class GraphModel(BaseModel):
     nodeRemoved = Signal(int)
     edgeAdded = Signal(object)  # DataEdge
     edgeRemoved = Signal(object)  # DataEdge
+    #: An edge's canvas route changed (set, edited or cleared).
+    edgeRouteChanged = Signal(object)  # DataEdge
     #: Relay of Graph.on_dirtied; also the render-refresh channel.
     nodeDirtied = Signal(int)
     #: The selected node ids, in order; an empty tuple is no selection.
@@ -95,7 +97,7 @@ class GraphModel(BaseModel):
         super().__init__(graph, parent)
         self.selection: tuple[int, ...] = ()
         self._node_models: dict[int, NodeModel] = {
-            node.id: NodeModel(node, parent=self) for node in graph.nodes()
+            node.id: NodeModel(node, parent=self, graph=graph) for node in graph.nodes()
         }
         self._group_models: dict[int, GroupModel] = {
             group.id: GroupModel(group, parent=self) for group in graph.groups()
@@ -338,7 +340,7 @@ class GraphModel(BaseModel):
         ``nodeAdded``.  Base validation errors propagate; nothing is
         emitted on failure."""
         node_id = self.base.add_node(node)
-        self._node_models[node_id] = NodeModel(node, parent=self)
+        self._node_models[node_id] = NodeModel(node, parent=self, graph=self.base)
         self._emit("nodeAdded", node_id)
         return node_id
 
@@ -476,6 +478,18 @@ class GraphModel(BaseModel):
         self._emit("edgeRemoved", edge)
         return edge
 
+    def edge_route(self, edge: DataEdge) -> tuple[tuple[float, float], ...] | None:
+        """The waypoints routing ``edge`` (``None`` = automatic route)."""
+        return self.base.edge_route(edge)
+
+    def set_edge_route(
+        self, edge: DataEdge, points: Iterable[tuple[float, float]] | None
+    ) -> None:
+        """Set or clear ``edge``'s route via base, then emit
+        ``edgeRouteChanged``."""
+        self.base.set_edge_route(edge, points)
+        self._emit("edgeRouteChanged", edge)
+
     def set_port_exposed(self, node_id: int, port: str, exposed: bool) -> bool:
         """Add (``exposed=True``) or remove catalog port ``port`` on
         ``node_id`` via base (SCHEMA § parameter ports --
@@ -590,4 +604,5 @@ class GraphModel(BaseModel):
         model = self._node_models.get(node_id)
         if model is not None:
             model.refresh_state()
+            model.refresh_ports()
         self._emit("nodeDirtied", node_id)

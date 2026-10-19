@@ -44,6 +44,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QObject, Signal
 
+from ..base.graph import Graph
 from ..base.nodes.abc import Node
 from .abc import BaseModel
 
@@ -83,14 +84,23 @@ class NodeModel(BaseModel):
     #: Whether the node currently holds a cached payload (pull-based,
     #: see :meth:`refresh_state`).
     cacheChanged = Signal(bool)
-    #: A catalog port was added or removed (SCHEMA § parameter ports):
-    #: the card must rebuild its input dots.  Emitted by
-    #: :meth:`notify_ports_changed` (``GraphModel.set_port_exposed``);
-    #: carries no payload -- the observer re-reads ``base.inputs``.
+    #: The set of drawn input ports changed (a catalog port was added or
+    #: removed, SCHEMA § parameter ports, or a quiet port appeared or
+    #: disappeared): the card must rebuild its input dots.  Emitted by
+    #: :meth:`notify_ports_changed` and :meth:`refresh_ports`; carries no
+    #: payload -- the observer re-reads :meth:`visible_inputs`.
     portsChanged = Signal()
 
-    def __init__(self, node: Node, parent: QObject | None = None) -> None:
+    def __init__(
+        self,
+        node: Node,
+        parent: QObject | None = None,
+        *,
+        graph: Graph | None = None,
+    ) -> None:
         super().__init__(node, parent)
+        self._graph = graph
+        self._last_ports: tuple[str, ...] = self.visible_inputs()
         self._runtime_state: str | None = None
         self._last_badge: str = self._derive_badge()
         self._last_has_cache: bool = node.has_cache
@@ -142,6 +152,34 @@ class NodeModel(BaseModel):
         return self.base.output_side
 
     @property
+    def port_sides(self) -> dict[str, str]:
+        """A copy of the per-input side overrides (input name -> side)."""
+        return dict(self.base.port_sides)
+
+    def effective_input_side(self, name: str) -> str:
+        """The side input ``name`` sits on (its override, else
+        :attr:`input_side`)."""
+        return self.base.effective_input_side(name)
+
+    def set_port_side(self, name: str, side: str) -> None:
+        """Place input ``name`` on ``side``; emits ``portSidesChanged``
+        only on an actual change.
+
+        Raises
+        ------
+        ValueError
+            If ``side`` is illegal or ``name`` is not an input
+            (``Node.set_port_side``).
+        """
+        if side == self.base.effective_input_side(name):
+            # Still validate the request so a bad name or side never
+            # succeeds silently.
+            self.base.validate_port_side(name, side)
+            return
+        self.base.set_port_side(name, side)
+        self._emit("portSidesChanged", self.base.input_side, self.base.output_side)
+
+    @property
     def supports_port_sides(self) -> bool:
         """Whether this node's card honors per-node port placement
         (``False`` for a Plotter's fixed circular card)."""
@@ -157,7 +195,10 @@ class NodeModel(BaseModel):
             If either side is not a legal port side (``Node.
             set_port_sides``).
         """
-        if (input_side, output_side) == (self.base.input_side, self.base.output_side):
+        if (input_side, output_side) == (
+            self.base.input_side,
+            self.base.output_side,
+        ) and not self.base.port_sides:
             return
         self.base.set_port_sides(input_side, output_side)
         self._emit("portSidesChanged", input_side, output_side)
@@ -168,12 +209,31 @@ class NodeModel(BaseModel):
         (SCHEMA § parameter ports)."""
         return self.base.exposed_ports
 
+    def visible_inputs(self) -> tuple[str, ...]:
+        """The input port names the card draws, in ``inputs`` order
+        (:meth:`~_pva.base.graph.Graph.visible_inputs`); every input
+        when this model has no graph (a standalone model)."""
+        graph = self._graph
+        if graph is None or self.base.id not in graph:
+            return tuple(self.base.inputs)
+        return graph.visible_inputs(self.base.id)
+
     def notify_ports_changed(self) -> None:
         """Emit ``portsChanged`` (``GraphModel.set_port_exposed`` -- a
-        catalog port was just added to or removed from ``base.inputs``
-        by base, unconditionally: the caller already checked the
-        exposure actually changed)."""
+        port was just exposed, unexposed, pinned or unpinned by base,
+        unconditionally: the caller already checked the exposure
+        actually changed)."""
+        self._last_ports = self.visible_inputs()
         self._emit("portsChanged")
+
+    def refresh_ports(self) -> None:
+        """Re-derive :meth:`visible_inputs`; emit ``portsChanged`` iff
+        the tuple changed (a quiet port became relevant, was wired or
+        unwired).  Pull-based like :meth:`refresh_state`."""
+        ports = self.visible_inputs()
+        if ports != self._last_ports:
+            self._last_ports = ports
+            self._emit("portsChanged")
 
     # -- state / badge -------------------------------------------------------
 

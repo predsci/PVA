@@ -28,6 +28,7 @@ from _pva.base.nodes.leaves import PlotNode
 from _pva.base.nodes.plotter import PlotterNode
 from _pva.base.params import Parameter, ParameterSet, ParamKind
 from _pva.base import Array
+from _pva.models import terminal as terminal_module
 from _pva.models import (
     BaseModel,
     GraphModel,
@@ -39,7 +40,7 @@ from _pva.models import (
     ParameterSetModel,
     TerminalModel,
 )
-from _pva.models.payload import PayloadSummary
+from _pva.models.payload import PayloadSummary, payload_summary
 from _pva.tests.helpers import StubGenerator
 
 
@@ -1056,6 +1057,37 @@ class TestNodeModel:
         assert NodeModel(node).node_id == node.id
 
 
+class TestNodeModelVisiblePorts:
+    def test_standalone_model_shows_every_input(self) -> None:
+        node = PlotNode()
+        model = NodeModel(node)
+        assert model.visible_inputs() == tuple(node.inputs)
+
+    def test_graph_backed_model_hides_quiet_ports(self) -> None:
+        graph = Graph()
+        node = PlotNode()
+        graph.add_node(node)
+        model = NodeModel(node, graph=graph)
+        assert model.visible_inputs() == ("in",)
+
+    def test_refresh_ports_emits_only_on_change(self) -> None:
+        graph = Graph()
+        node = PlotNode()
+        graph.add_node(node)
+        model = NodeModel(node, graph=graph)
+        fired: list[int] = []
+        model.portsChanged.connect(lambda: fired.append(1))
+        model.refresh_ports()
+        assert fired == []
+        node.params.set("color_by", "rgba")
+        model.refresh_ports()
+        model.refresh_ports()
+        assert fired == [1]
+        node.params.set("color_by", "values")
+        model.refresh_ports()
+        assert fired == [1, 1]
+
+
 class TestNodeModelPortSides:
     """Per-node port sides (SCHEMA, "Node representation")."""
 
@@ -1093,6 +1125,43 @@ class TestNodeModelPortSides:
         assert model.input_side == "left"
         assert model.output_side == "right"
         assert rec.events == []
+
+    def test_set_port_side_overrides_one_input_and_emits(self) -> None:
+        node = DoubleNode()
+        model = NodeModel(node)
+        rec = Recorder(model)
+        model.set_port_side("x", "top")
+        assert model.effective_input_side("x") == "top"
+        assert model.input_side == "left"
+        assert model.port_sides == {"x": "top"}
+        assert node.port_sides == {"x": "top"}
+        assert rec.named("portSidesChanged") == [("portSidesChanged", "left", "right")]
+
+    def test_set_port_side_same_effective_side_does_not_emit(self) -> None:
+        model = NodeModel(DoubleNode())
+        rec = Recorder(model)
+        model.set_port_side("x", "left")
+        assert rec.events == []
+        assert model.port_sides == {}
+
+    def test_set_port_side_validates(self) -> None:
+        model = NodeModel(DoubleNode())
+        rec = Recorder(model)
+        with pytest.raises(ValueError):
+            model.set_port_side("x", "diagonal")
+        with pytest.raises(ValueError):
+            model.set_port_side("nope", "top")
+        assert model.port_sides == {}
+        assert rec.events == []
+
+    def test_set_port_sides_clears_overrides(self) -> None:
+        model = NodeModel(DoubleNode())
+        model.set_port_side("x", "top")
+        rec = Recorder(model)
+        model.set_port_sides("left", "right")  # same role defaults
+        assert model.port_sides == {}
+        assert model.effective_input_side("x") == "left"
+        assert rec.named("portSidesChanged") == [("portSidesChanged", "left", "right")]
 
     def test_plotter_does_not_support_port_sides(self) -> None:
         assert PlotterNode.supports_port_sides is False
@@ -1411,6 +1480,45 @@ class TestParameterSetModelLockAndDerived:
         assert row.derived == (1.0, 5.0)
         assert row.is_auto is True
 
+    def test_quantities_row_copies_derived(self) -> None:
+        fields = (Parameter("unit", ParamKind.STR, ""),)
+        params = ParameterSet(
+            (Parameter("q", ParamKind.QUANTITIES, (), fields=fields),)
+        )
+        params["q"].set_derived([{"name": "br", "unit": "MAS_b"}])
+        row = ParameterSetModel(params).row("q")
+        assert row.derived == ({"name": "br", "unit": "MAS_b"},)
+        assert row.derived[0] is not params["q"].derived[0]
+
+    def test_choice_row_is_auto_with_none_value_and_derived(self) -> None:
+        params = ParameterSet(
+            (Parameter("c", ParamKind.CHOICE, None, choices=["a", "b"]),)
+        )
+        model = ParameterSetModel(params)
+        assert model.row("c").is_auto is False
+        params["c"].set_derived("a")
+        row = model.row("c")
+        assert row.is_auto is True
+        assert row.derived == "a"
+        assert row.value is None
+
+    def test_row_carries_choice_labels(self) -> None:
+        params = ParameterSet(
+            (
+                Parameter(
+                    "mode",
+                    ParamKind.CHOICE,
+                    "a",
+                    choices=["a", "b"],
+                    choice_labels={"a": "Alpha"},
+                ),
+                Parameter("plain", ParamKind.CHOICE, "a", choices=["a", "b"]),
+            )
+        )
+        model = ParameterSetModel(params)
+        assert model.row("mode").choice_labels == (("a", "Alpha"),)
+        assert model.row("plain").choice_labels is None
+
     def test_set_lock_chains_node_hook(self) -> None:
         graph = Graph()
         model = GraphModel(graph)
@@ -1659,6 +1767,63 @@ class TestParamRowVector:
         assert row.component_units is None
 
 
+class TestParamRowFramed:
+    @staticmethod
+    def _model():
+        from _pva.base.nodes.shapes import SphereNode
+
+        node = SphereNode()
+        graph = Graph()
+        graph.add_node(node)
+        return node, ParameterSetModel(node.params)
+
+    def test_param_row_carries_frame_fields(self) -> None:
+        _node, model = self._model()
+        row = model.row("center")
+        assert (row.framed, row.frame, row.display_units) == (True, "rtp", None)
+        model.base["center"].set_frame("xyz")
+        model.base["center"].set_display_units(("km", None, None))
+        row = model.row("center")
+        assert (row.frame, row.display_units) == ("xyz", ("km", None, None))
+        other = model.row("radius")
+        assert (other.framed, other.frame, other.display_units) == (
+            False,
+            "rtp",
+            None,
+        )
+
+    def test_model_set_frame_records_before_edit_and_emits_parameter_changed(
+        self,
+    ) -> None:
+        node, model = self._model()
+        node.mark_clean()
+        model.subscribe()
+        rec = Recorder(model)
+        before: list[str] = []
+        model.on_before_edit = before.append
+
+        model.set_frame("center", "xyz")
+
+        assert before == ["center"]
+        assert rec.events.count(("parameterChanged", "center")) == 1
+        assert model.row("center").frame == "xyz"
+        assert node.dirty is False
+
+    def test_model_set_display_units_failure_calls_on_edit_failed_and_raises(
+        self,
+    ) -> None:
+        _node, model = self._model()
+        failed: list[str] = []
+        model.on_edit_failed = lambda: failed.append("failed")
+        with pytest.raises(ValidationError):
+            model.set_display_units("center", ("deg", None, None))
+        assert failed == ["failed"]
+        assert model.row("center").display_units is None
+        with pytest.raises(ValidationError):
+            model.set_frame("center", "polar")
+        assert failed == ["failed", "failed"]
+
+
 # ---------------------------------------------------------------------------
 # TerminalModel
 # ---------------------------------------------------------------------------
@@ -1678,7 +1843,12 @@ class TestTerminalModel:
         record = LogRecord("info", None, "app", "hello")
         assert record.timestamp > 0
         with pytest.raises(ValueError):
-            LogRecord("warning", None, "app", "nope")
+            LogRecord("verbose", None, "app", "nope")
+
+    def test_warning_is_a_valid_severity(self) -> None:
+        record = LogRecord("warning", 4, "Tracer", "still computing")
+        assert record.severity == "warning"
+        assert terminal_module.SEVERITIES == ("error", "warning", "info")
 
     def test_ring_drops_oldest(self) -> None:
         model = TerminalModel(max_records=3)
@@ -1864,9 +2034,127 @@ class TestMetricsModel:
         snap = metrics.snapshot()
         assert snap["selected_payload"] == "dirty"
 
+    def _last_pass_metrics(self):
+        graph, gmodel, (sid,) = chain(ArraySourceNode())
+        graph.node(sid).cache_policy = "always"
+        result = graph.evaluate([sid])
+        summary = payload_summary(graph.node(sid).cached_payload)
+        result.summaries[sid] = summary
+        metrics = MetricsModel(graph)
+        Recorder(metrics)
+        metrics.ingest_pass(result, graph)
+        metrics.set_selection(sid)
+        return graph, gmodel, metrics, sid, summary
+
+    def test_source_tags_cached_then_last_pass_then_none(self) -> None:
+        graph, gmodel, metrics, sid, summary = self._last_pass_metrics()
+        snap = metrics.snapshot()
+        assert snap["selected_payload_source"] == "cached"
+        graph.node(sid).clear_cache()
+        snap = metrics.snapshot()
+        assert snap["selected_payload"] is summary
+        assert snap["selected_payload_source"] == "last pass"
+
+    def test_never_evaluated_node_reads_dirty_with_no_source(self) -> None:
+        graph, gmodel, (sid,) = chain(ArraySourceNode())
+        metrics = MetricsModel(graph)
+        Recorder(metrics)
+        metrics.set_selection(sid)
+        snap = metrics.snapshot()
+        assert snap["selected_payload"] == "dirty"
+        assert snap["selected_payload_source"] is None
+
+    def test_last_summaries_pruned_with_removed_nodes(self) -> None:
+        graph, gmodel, metrics, sid, _summary = self._last_pass_metrics()
+        gmodel.remove_node(sid)
+        metrics.refresh()
+        assert metrics._last_summaries == {}
+
+    def test_files_ingested_pruned_and_only_for_a_single_selection(self) -> None:
+        graph, gmodel, (sid,) = chain(ArraySourceNode())
+        result = graph.evaluate([sid])
+        result.files[sid] = (("file", "/data/a.h5"),)
+        metrics = MetricsModel(graph)
+        Recorder(metrics)
+        metrics.ingest_pass(result, graph)
+        assert "selected_files" not in metrics.snapshot()  # nothing selected
+        metrics.set_selection(sid)
+        assert metrics.snapshot()["selected_files"] == (("file", "/data/a.h5"),)
+        metrics.set_selection(None)
+        assert "selected_files" not in metrics.snapshot()
+        gmodel.remove_node(sid)
+        metrics.refresh()
+        assert metrics._last_files == {}
+
+    def test_selected_files_empty_without_a_report(self) -> None:
+        graph, gmodel, (sid,) = chain(ArraySourceNode())
+        metrics = MetricsModel(graph)
+        Recorder(metrics)
+        metrics.set_selection(sid)
+        assert metrics.snapshot()["selected_files"] == ()
+
+    def test_refresh_emits_and_remeasures_memory(self) -> None:
+        graph, gmodel, (sid,) = chain(ArraySourceNode())
+        graph.node(sid).cache_policy = "always"
+        graph.evaluate([sid])
+        metrics = MetricsModel(graph)
+        rec = Recorder(metrics)
+        assert metrics.snapshot()["memory_total"] == 0
+        metrics.refresh()
+        assert rec.events == [("metricsChanged",)]
+        assert metrics.snapshot()["memory_per_node"] == {sid: 32}
+        graph.node(sid).clear_cache()
+        metrics.refresh()
+        assert metrics.snapshot()["memory_total"] == 0
+
+    def test_scene_probes_feed_the_snapshot(self) -> None:
+        from _pva.models.metrics import SceneEntry
+
+        graph, gmodel, (sid,) = chain(ArraySourceNode())
+        metrics = MetricsModel(graph)
+        Recorder(metrics)
+        assert "scene_memory" not in metrics.snapshot()
+        entry = SceneEntry(3, 10, 4, ("v",), 512)
+        asked: list[int] = []
+        metrics.scene_probe = lambda nid: (asked.append(nid), (entry,))[1]
+        metrics.scene_bytes_probe = lambda: 2048
+        metrics.set_selection(sid)
+        snap = metrics.snapshot()
+        assert snap["scene_memory"] == 2048
+        assert snap["scene_entries"] == (entry,)
+        assert asked == [sid]
+
+    def test_faulty_scene_probe_reads_empty(self) -> None:
+        graph, gmodel, (sid,) = chain(ArraySourceNode())
+        metrics = MetricsModel(graph)
+        Recorder(metrics)
+
+        def boom(*_a):
+            raise RuntimeError("gone")
+
+        metrics.scene_probe = boom
+        metrics.scene_bytes_probe = boom
+        metrics.set_selection(sid)
+        snap = metrics.snapshot()
+        assert snap["scene_memory"] == 0
+        assert snap["scene_entries"] == ()
+
     def test_selected_payload_absent_without_a_single_selection(self) -> None:
         graph, gmodel, (sid,) = chain(ArraySourceNode())
         metrics = MetricsModel(graph)
         Recorder(metrics)
         snap = metrics.snapshot()
         assert "selected_payload" not in snap  # no selection at all
+
+
+class TestParamRowEditor:
+    def test_row_mirrors_the_editor_field(self) -> None:
+        ps = ParameterSet(
+            (
+                Parameter("op", ParamKind.NUMCHOICE, 0.5, editor="opacity_function"),
+                Parameter("n", ParamKind.INT, 1),
+            )
+        )
+        model = ParameterSetModel(ps)
+        assert model.row("op").editor == "opacity_function"
+        assert model.row("n").editor is None

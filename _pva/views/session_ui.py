@@ -4,7 +4,7 @@ Split out of ``app.py`` alongside :class:`~_pva.views.menus.FileMenu`
 and :class:`~_pva.views.settings.SettingsDialog` (app.py's line
 budget): this module owns every *session* ``QFileDialog``
 call (Open / Save / Save As -- :mod:`~_pva.views.capture_ui` owns its
-own Capture Viewport As... dialog, SCHEMA "Capture"), the recents list
+own Screenshot As... dialog, SCHEMA "Capture"), the recents list
 (:mod:`~_pva.base.recents`)
 persistence, the main window's title (:func:`window_title`), one of the
 app's three sanctioned modals (session discard, settings discard,
@@ -18,7 +18,8 @@ save/load/new-session orchestration itself stays in
 :class:`SessionFiles` only decides *when* to call it and what to do
 with the result -- :meth:`SessionFiles.save_project_template`
 (File ▸ Save as Template…) prompts for a name
-(:func:`~_pva.views.menus.ask_name`) then calls
+(:func:`~_pva.views.menus.ask_save_name`, which confirms before an
+existing template file is replaced) then calls
 :meth:`~_pva.controllers.session.SessionController.save` with
 ``as_copy=True``, leaving the live session's own path/title untouched.
 
@@ -53,8 +54,9 @@ from ..base.recents import (
     push_recent,
 )
 from ..base.session import EXTENSION
+from ..base.settings import get_settings
 from ..utils.typing import PathLike
-from .menus import FileMenu, ask_name
+from .menus import FileMenu, ask_save_name
 from .settings import SettingsDialog
 from .style_refresh import refresh_plotter_theme, refresh_style
 
@@ -153,6 +155,9 @@ class SessionFiles(QObject):
         #: ``units.length`` edit reaches the built window immediately.
         #: ``None`` (default) is a no-op.
         self.on_setting_applied: Callable[[str, object], None] | None = None
+        #: Called with the session's current path (or ``None``) after
+        #: every title refresh -- drives the Reload controls' enablement.
+        self.on_path_changed: Callable[[Path | None], None] | None = None
 
     # -- wiring --------------------------------------------------------------
 
@@ -164,6 +169,7 @@ class SessionFiles(QObject):
         menu.newFromTemplateRequested.connect(self.new_from_template)
         menu.openRequested.connect(self.open_session)
         menu.openRecentRequested.connect(self.open_recent)
+        menu.reloadRequested.connect(self.reload_session)
         menu.saveRequested.connect(self.save_session)
         menu.saveAsRequested.connect(self.save_session_as)
         menu.saveTemplateRequested.connect(self.save_project_template)
@@ -252,6 +258,20 @@ class SessionFiles(QObject):
             return
         self._open(path)
 
+    def reload_session(self) -> None:
+        """Reload Session: re-read the current session file.
+
+        A no-op (logged) without a file.  With ``editing.confirm_reload``
+        on, unsaved changes get the Save / Discard / Cancel prompt first.
+        """
+        path = self.session.current_path
+        if path is None:
+            self._log("session", "no session file to reload", False)
+            return
+        if get_settings()["editing.confirm_reload"] and not self._confirm_discard():
+            return
+        self._open(path)
+
     def _open(self, path: PathLike) -> None:
         if self.before_replace is not None:
             self.before_replace()
@@ -294,13 +314,22 @@ class SessionFiles(QObject):
         Template ▸ Saved on its next ``aboutToShow``.
 
         A blank/canceled name is a no-op; an existing file of the same
-        name is overwritten silently (the user's own templates folder).
+        name is replaced only after :func:`~_pva.views.menus.
+        confirm_replace` (a declined replace re-prompts for the name).
         """
-        name = ask_name(self._window, "Save as Template")
+        name = ask_save_name(
+            self._window, "Save as Template", self._project_template_path, "template"
+        )
         if name is None:
             return None
-        path = ensure_dir(templates_dir()) / f"{name}{EXTENSION}"
-        return self.session.save(path, as_copy=True)
+        ensure_dir(templates_dir())
+        return self.session.save(self._project_template_path(name), as_copy=True)
+
+    @staticmethod
+    def _project_template_path(name: str) -> Path:
+        """``<templates_dir>/<name>.pyv`` -- the file "Save as
+        Template…" writes for ``name``."""
+        return templates_dir() / f"{name}{EXTENSION}"
 
     # -- title -----------------------------------------------------------------
 
@@ -308,6 +337,8 @@ class SessionFiles(QObject):
         """Re-render the main window's title from
         :attr:`~_pva.controllers.session.SessionController.current_path`."""
         self._window.setWindowTitle(window_title(self.session.current_path))
+        if self.on_path_changed is not None:
+            self.on_path_changed(self.session.current_path)
 
     # -- settings --------------------------------------------------------------
 
@@ -322,6 +353,7 @@ class SessionFiles(QObject):
             log=lambda message, ok: self._log("settings", message, ok),
             on_style_applied=lambda: refresh_style(self._window),
             on_plotter_applied=lambda: refresh_plotter_theme(self._window),
+            favorites=getattr(self._window, "favorites", None),
             parent=self._window,
         )
         dialog.settingApplied.connect(self._on_setting_applied)

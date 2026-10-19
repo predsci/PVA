@@ -1,11 +1,13 @@
-"""The headless renderer: screenshot and animate modes (SCHEMA, "Headless
-mode").
+"""The headless renderer: screenshot, export-scene and animate modes
+(SCHEMA, "Headless mode").
 
 Runs with no ``QApplication`` and never imports PySide6/pyvistaqt --
 :func:`run_headless` is the whole entry point, called from
 ``_pva.run.main`` once :func:`~_pva.cli.parse_headless` confirms a
 ``--headless`` invocation.  A screenshot renders one frame and writes
-one PNG; an animate render renders its first frame in the parent
+one PNG; an export-scene run renders one frame and writes a glTF file
+plus a styling sidecar (:mod:`~_pva.base.scene_export`); an animate render
+renders its first frame in the parent
 process (:func:`_render_first_frame` -- this also settles the shared
 camera pose and measures the process tree's memory footprint) and
 fans the rest out over ``multiprocessing`` worker processes
@@ -16,6 +18,9 @@ configured/CPU-derived ceiling: :func:`resolve_jobs` also caps it
 against available memory, sized from the first frame's measured
 footprint, and prints the decision as a ``PVA_JOBS <jobs>
 <footprint_mb> <available_mb>`` stdout line before any worker starts.
+The rest of the stdout protocol is ``PVA_PROGRESS <done> <total>``,
+``PVA_FRAMES <dir>`` (where kept frames went), ``PVA_DONE <path>`` and
+``PVA_ERROR <message>``.
 
 :class:`HeadlessScene` mirrors ``ViewportController.on_commit``'s
 per-root dispatch (RenderSpec -> execute, CameraSpec -> apply, ``None``
@@ -37,6 +42,7 @@ import signal
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -51,17 +57,20 @@ from .base.animation import (
     animation_from_entry,
     apply_assignments,
     checked_animation_entry,
+    clear_frames,
     find_ffmpeg,
     ffmpeg_command,
     frame_assignments,
+    frames_directory,
+    frames_kept,
     validate_animation,
 )
+from .base.camera_views import CameraView, load_camera_views
 from .base.capture import capture_directory
 from .base.errors import PvaError
 from .base.graph import Graph
 from .base.nodes.leaves import CameraNode, PlotNode
 from .base.nodes.plotter import PlotterNode
-from .base.paths import tmp_dir
 from .base.plot3d import (
     CameraPose,
     OffscreenViewport,
@@ -73,7 +82,14 @@ from .base.plot3d import (
 )
 from .base.plotter_theme import load_plotter_theme
 from .base.render import CameraSpec, RenderSpec
-from .base.session import load_session
+from .base.session import (
+    ViewportCamera,
+    graph_from_document,
+    load_session,
+    read_session_document,
+    viewports_from_document,
+)
+from .base.scene_export import export_scene
 from .base.settings import Settings, load_user_settings
 from .cli import HeadlessArgs
 
@@ -221,7 +237,15 @@ class HeadlessScene:
         wins once one has been seen, even on a later frame where
         nothing new was committed) -- keeping every frame of an
         animation with no Camera node on the same view instead of each
-        one independently auto-fitting.
+        one independently auto-fitting.  The precedence is an active
+        Camera node, then an animation's recorded ``camera``, then the
+        session's saved viewport pose, then auto-fit; the caller
+        resolves the last three into this one pose.
+    letterbox : float, optional
+        The saved viewport's letterbox aspect, applied once on the first
+        frame (after the plotter params, before any camera); an active
+        CameraSpec's own letterbox call still wins afterward, as in the
+        GUI.
     viewport : object, optional
         Injectable in place of a real :class:`~_pva.base.plot3d.
         OffscreenViewport` -- anything satisfying its duck (used by
@@ -237,6 +261,7 @@ class HeadlessScene:
         *,
         window_size: tuple[int, int],
         pose: CameraPose | None = None,
+        letterbox: float | None = None,
         viewport: Any | None = None,
     ) -> None:
         self.graph = graph
@@ -248,6 +273,7 @@ class HeadlessScene:
             else viewport
         )
         self.pose = pose
+        self.letterbox = letterbox
         self.last_payloads: dict[int, object] = {}
         self._params_applied = False
         self._last_camera: CameraSpec | None = None
@@ -297,6 +323,8 @@ class HeadlessScene:
         if not self._params_applied:
             apply_plotter_params(self.viewport, self.plotter_node)
             self._params_applied = True
+            if self.letterbox is not None:
+                self.viewport._apply_letterbox(self.letterbox)
 
         committed_camera = False
         for spec in camera_specs:
@@ -327,12 +355,20 @@ def _build_scene(
     window_size: tuple[int, int],
     *,
     pose: CameraPose | None = None,
+    letterbox: float | None = None,
 ) -> HeadlessScene:
     plotter_node = graph.node(plotter_id)
     if not isinstance(plotter_node, PlotterNode):
         raise PvaError(f"node {plotter_id} is not a Plotter")
     roots = render_roots(graph, plotter_id)
-    return HeadlessScene(graph, plotter_node, roots, window_size=window_size, pose=pose)
+    return HeadlessScene(
+        graph,
+        plotter_node,
+        roots,
+        window_size=window_size,
+        pose=pose,
+        letterbox=letterbox,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -367,6 +403,7 @@ def _render_chunk(
     size: tuple[int, int],
     frame_indices: list[int],
     frames_dir: str,
+    letterbox: float | None = None,
 ) -> int:
     """Render ``frame_indices`` (a contiguous chunk of one animation's
     frames) to ``frames_dir/frame-%05d.png``, in a fresh process: the
@@ -392,7 +429,7 @@ def _render_chunk(
         anim.plotter_id if anim.plotter_id is not None else graph.main_plotter_id
     )
     pose = pose_from_entry(pose_entry) if pose_entry is not None else None
-    scene = _build_scene(graph, plotter_id, size, pose=pose)
+    scene = _build_scene(graph, plotter_id, size, pose=pose, letterbox=letterbox)
     assignments = frame_assignments(anim, graph)
     _render_indices(scene, assignments, frame_indices, Path(frames_dir))
     scene.close()
@@ -487,6 +524,49 @@ def resolve_jobs(
     return max(1, min(ceiling, by_memory, n_remaining))
 
 
+def _pinned_view(
+    anim: Animation, views: dict[str, CameraView] | None
+) -> tuple[dict[str, Any] | None, float | None]:
+    """The ``(pose entry, letterbox)`` an animation pins itself to: the
+    saved view named by ``anim.camera_view`` (its pose and letterbox),
+    else the recorded ``anim.camera`` (no letterbox), else
+    ``(None, None)``.  A name absent from ``views`` prints one warning
+    to stderr and falls through to the recorded pose."""
+    if anim.camera_view is not None:
+        view = (views or {}).get(anim.camera_view)
+        if view is not None:
+            return dict(view.pose), view.letterbox
+        print(
+            f"warning: saved camera view {anim.camera_view!r} not found; "
+            "using the recorded camera",
+            file=sys.stderr,
+            flush=True,
+        )
+    if anim.camera is not None:
+        return anim.camera, None
+    return None, None
+
+
+def _initial_view(
+    anim: Animation,
+    fallback: ViewportCamera | None,
+    views: dict[str, CameraView] | None = None,
+) -> tuple[dict[str, Any] | None, float | None]:
+    """The ``(pose entry, letterbox)`` a headless render starts from.
+
+    Precedence: an active Camera node (always first -- applied by
+    :class:`HeadlessScene` and never reaching this function), then the
+    saved view named by ``anim.camera_view``, then the animation's
+    recorded ``camera``, then the session's saved viewport entry for the
+    Plotter, then ``(None, None)`` (auto-fit)."""
+    pose, letterbox = _pinned_view(anim, views)
+    if pose is not None:
+        return pose, letterbox
+    if fallback is not None:
+        return fallback.pose, fallback.letterbox
+    return None, None
+
+
 def _render_first_frame(
     graph: Graph,
     anim: Animation,
@@ -494,14 +574,19 @@ def _render_first_frame(
     size: tuple[int, int],
     assignments: list[Any],
     frames_dir: Path,
+    initial: tuple[dict[str, Any] | None, float | None, bool] = (None, None, False),
 ) -> tuple[dict[str, Any] | None, int]:
     """Render frame 0 in the parent process and return
     ``(pose_entry, footprint)``.
 
     Establishes the camera pose every worker renders the rest of the
-    animation with: a saved ``anim.camera`` pose is applied and
-    returned unchanged; otherwise this frame's own auto-fit settles the
-    pose, which is then read back and returned -- without a shared pose
+    animation with: ``initial`` is ``(pose entry, letterbox, pinned)``
+    from :func:`_initial_view`; a pinned pose (a saved view or the
+    recorded ``anim.camera``) is applied and returned unchanged;
+    otherwise the session's saved viewport pose, if ``initial`` carries
+    one, is applied; otherwise this frame's own auto-fit settles the
+    pose.  Either way the pose is then read
+    back and returned -- without a shared pose
     each worker's first frame would auto-fit its own camera
     independently, jittering the view across chunk boundaries.  Also
     measures this process's rendered-frame footprint
@@ -516,11 +601,12 @@ def _render_first_frame(
     known, the parent holds this graph only to relay progress and
     assemble the final movie, not to keep re-evaluating it.
     """
-    pose = pose_from_entry(anim.camera) if anim.camera is not None else None
-    scene = _build_scene(graph, plotter_id, size, pose=pose)
+    pose_source, letterbox, pinned = initial
+    pose = pose_from_entry(pose_source) if pose_source is not None else None
+    scene = _build_scene(graph, plotter_id, size, pose=pose, letterbox=letterbox)
     _render_indices(scene, assignments, [0], frames_dir)
-    if anim.camera is not None:
-        pose_entry = anim.camera
+    if pinned and pose_source is not None:
+        pose_entry = pose_source
     else:
         pose_entry = pose_to_entry(read_pose(scene.viewport.plotter))
     footprint = frame_footprint_bytes()
@@ -533,14 +619,25 @@ def _render_first_frame(
     return pose_entry, footprint
 
 
-def _run_animate(args: HeadlessArgs, settings: Settings, graph: Graph) -> int:
+def _run_animate(
+    args: HeadlessArgs,
+    settings: Settings,
+    graph: Graph,
+    saved: dict[int, ViewportCamera] | None = None,
+) -> int:
     """Render ``args.animate``'s frames and assemble them with ffmpeg.
 
-    The rendered PNG frame sequence is removed only once ffmpeg
-    finishes successfully (subject to ``--keep-frames``/``anim.
-    keep_frames``); a canceled render, or a failure to find or run
-    ffmpeg, leaves it in place unconditionally so the frames are not
-    lost.
+    Frames are kept when ``--keep-frames`` or ``anim.keep_frames`` is
+    set, and always when no movie is assembled (``anim.encode`` false or
+    ``--frames-only``).  The frames folder is, in order: an explicit
+    ``--frames-dir``; else, when kept, ``<movie stem>-frames`` beside the
+    movie; else a fresh ``tempfile`` scratch folder.  An explicit or
+    sibling folder has its stale ``frame-*.png`` files cleared first
+    (other files are left alone).  A scratch folder is removed on
+    success and on cancel; a failure to find or run ffmpeg keeps the
+    frames and names the folder.  A kept folder is reported as ``PVA_FRAMES
+    <dir>`` before ``PVA_DONE <movie>``; a frames-only render never looks
+    up ffmpeg and finishes with ``PVA_DONE <frames folder>``.
     """
     anim = _resolve_animation(graph, args.animate or "")
     validate_animation(graph, anim)
@@ -559,13 +656,16 @@ def _run_animate(args: HeadlessArgs, settings: Settings, graph: Graph) -> int:
     else:
         out = capture_directory(settings) / f"{anim.name}.mp4"
     out = args.out or out
-    frames_dir = Path(
-        args.frames_dir or (tmp_dir() / f"animate-{anim.name}-{os.getpid()}")
-    )
-    frames_dir.mkdir(parents=True, exist_ok=True)
-
-    def _keep() -> bool:
-        return bool(args.keep_frames or anim.keep_frames)
+    encode = anim.encode and not args.frames_only
+    keep = bool(args.keep_frames or frames_kept(anim) or not encode)
+    if args.frames_dir:
+        frames_dir = Path(args.frames_dir)
+        clear_frames(frames_dir)
+    elif keep:
+        frames_dir = frames_directory(out)
+        clear_frames(frames_dir)
+    else:
+        frames_dir = Path(tempfile.mkdtemp(prefix="pva-animate-"))
 
     try:
         assignments = frame_assignments(anim, graph)
@@ -578,8 +678,18 @@ def _run_animate(args: HeadlessArgs, settings: Settings, graph: Graph) -> int:
         # over-count a driver whose types confuse that inference.
         n = len(assignments)
 
+        fallback = (saved or {}).get(plotter_id)
+        views = {view.name: view for view in load_camera_views()}
+        pinned = anim.camera is not None or anim.camera_view in views
+        pose_source, letterbox = _initial_view(anim, fallback, views)
         pose_entry, footprint = _render_first_frame(
-            graph, anim, plotter_id, size, assignments, frames_dir
+            graph,
+            anim,
+            plotter_id,
+            size,
+            assignments,
+            frames_dir,
+            (pose_source, letterbox, pinned),
         )
         done = 1
         print(f"PVA_PROGRESS {done} {n}", flush=True)
@@ -615,6 +725,7 @@ def _run_animate(args: HeadlessArgs, settings: Settings, graph: Graph) -> int:
                 pose_entry,
                 size,
                 frames_dir=frames_dir_str,
+                letterbox=letterbox,
             )
 
             if jobs == 1:
@@ -630,9 +741,13 @@ def _run_animate(args: HeadlessArgs, settings: Settings, graph: Graph) -> int:
         # A canceled render (SIGTERM/SIGINT, run_headless's own handler)
         # must not leave a half-rendered frames directory behind --
         # the same keep-frames rule the success path below applies.
-        if not _keep():
+        if not keep:
             shutil.rmtree(frames_dir, ignore_errors=True)
         raise
+
+    if not encode:
+        print(f"PVA_DONE {frames_dir}", flush=True)
+        return 0
 
     try:
         ffmpeg = find_ffmpeg(settings)
@@ -647,9 +762,11 @@ def _run_animate(args: HeadlessArgs, settings: Settings, graph: Graph) -> int:
     except PvaError as exc:
         # Lookup or encode failed -- the rendered frames are the only
         # record of the work done so far, so they are kept regardless
-        # of keep_frames (below, the rmtree only runs on success).
+        # of keep (below, the rmtree only runs on success).
         raise PvaError(f"{exc}; rendered frames kept in {frames_dir}") from exc
-    if not _keep():
+    if keep:
+        print(f"PVA_FRAMES {frames_dir}", flush=True)
+    else:
         shutil.rmtree(frames_dir, ignore_errors=True)
     print(f"PVA_DONE {out}", flush=True)
     return 0
@@ -660,20 +777,79 @@ def _run_animate(args: HeadlessArgs, settings: Settings, graph: Graph) -> int:
 # ---------------------------------------------------------------------------
 
 
-def _run_screenshot(args: HeadlessArgs, settings: Settings, graph: Graph) -> int:
+def _render_target(
+    args: HeadlessArgs,
+    graph: Graph,
+    saved: dict[int, ViewportCamera] | None,
+) -> tuple[int, HeadlessScene]:
+    """Build the target Plotter's scene, render its one frame, and apply
+    ``--zoom`` -- the setup shared by screenshot and export-scene modes."""
     plotter_id = args.plotter if args.plotter is not None else graph.main_plotter_id
     if plotter_id is None or plotter_id not in graph:
         raise PvaError(
             "no Plotter to render (no main Plotter set and none given via --plotter)"
         )
     size = args.size or _DEFAULT_SIZE
-    scene = _build_scene(graph, plotter_id, size)
+    entry = (saved or {}).get(plotter_id)
+    pose = pose_from_entry(entry.pose) if entry is not None else None
+    letterbox = entry.letterbox if entry is not None else None
+    scene = _build_scene(graph, plotter_id, size, pose=pose, letterbox=letterbox)
     scene.render_frame()
+    if args.zoom != 1.0:
+        scene.viewport.plotter.camera.zoom(args.zoom)
+        scene.viewport.plotter.render()
+    return plotter_id, scene
+
+
+def _run_screenshot(
+    args: HeadlessArgs,
+    settings: Settings,
+    graph: Graph,
+    saved: dict[int, ViewportCamera] | None = None,
+) -> int:
+    _plotter_id, scene = _render_target(args, graph, saved)
     transparent = str(settings.get("capture.transparent")) == "yes"
     out = args.screenshot
     assert out is not None
     scene.screenshot(out, scale=1, transparent_background=transparent)
     scene.close()
+    print(f"PVA_DONE {out}", flush=True)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Export-scene mode
+# ---------------------------------------------------------------------------
+
+
+def _run_export_scene(
+    args: HeadlessArgs,
+    settings: Settings,
+    graph: Graph,
+    saved: dict[int, ViewportCamera] | None = None,
+) -> int:
+    plotter_id, scene = _render_target(args, graph, saved)
+    out = args.export_scene
+    assert out is not None
+    node = scene.plotter_node
+    viewport = scene.viewport
+    try:
+        export_scene(
+            viewport.plotter,
+            out,
+            actors=viewport._actors,
+            sun_actor=viewport._sun_actor,
+            titles={nid: graph.node(nid).title for nid in viewport._actors},
+            source=str(args.session),
+            plotter_info={
+                "id": plotter_id,
+                "title": node.title,
+                "frame": node.frame,
+                "show_axes": bool(node.params["show_axes"].value),
+            },
+        )
+    finally:
+        scene.close()
     print(f"PVA_DONE {out}", flush=True)
     return 0
 
@@ -691,14 +867,21 @@ def _run_headless(args: HeadlessArgs) -> int:
             print(problem, file=sys.stderr)
     pv.OFF_SCREEN = True
 
-    graph = load_session(args.session)
+    doc = read_session_document(args.session)
+    graph = graph_from_document(doc, source=args.session)
+    saved = {
+        vc.plotter_id: vc
+        for vc in viewports_from_document(doc, graph, source=args.session)
+    }
     if args.screenshot is not None:
-        return _run_screenshot(args, settings, graph)
-    return _run_animate(args, settings, graph)
+        return _run_screenshot(args, settings, graph, saved)
+    if args.export_scene is not None:
+        return _run_export_scene(args, settings, graph, saved)
+    return _run_animate(args, settings, graph, saved)
 
 
 def run_headless(args: HeadlessArgs) -> int:
-    """Run one headless invocation (screenshot or animate) end to end.
+    """Run one headless invocation (screenshot, export-scene or animate) end to end.
 
     Every failure prints ``PVA_ERROR <message>`` to stdout and returns
     1 (:class:`~.base.errors.PvaError` and its subclasses

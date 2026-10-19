@@ -143,7 +143,7 @@ class TestNodeRegistry:
         assert "Sequence" not in NODE_REGISTRY
 
     def test_shapes_menu_group_count(self):
-        # Datasets > Shapes (SCHEMA): nine pyvista primitives plus the
+        # Datasets > Shapes (SCHEMA): ten pyvista primitives plus the
         # Thomson Sphere, all sharing one menu_path so they group under
         # one submenu (the single-entry flattening gotcha).
         names = [
@@ -153,6 +153,7 @@ class TestNodeRegistry:
         ]
         assert sorted(names) == [
             "Arrow",
+            "Circle",
             "Cone",
             "Cube",
             "Cylinder",
@@ -180,7 +181,7 @@ class TestNodeRegistry:
 
     def test_point_generation_menu_group_count(self):
         # Datasets > Point Generation (SCHEMA): Fibonacci Sphere,
-        # Cartesian Grid, and Spherical Grid share one menu_path so
+        # Cartesian Grid, and Spherical Wedge share one menu_path so
         # they group under one submenu, moved from Functions alongside
         # Fields.
         names = [
@@ -191,7 +192,7 @@ class TestNodeRegistry:
         assert sorted(names) == [
             "Cartesian Grid",
             "Fibonacci Sphere",
-            "Spherical Grid",
+            "Spherical Wedge",
         ]
         for name in names:
             assert NODE_REGISTRY.get(name).family == "datasets"

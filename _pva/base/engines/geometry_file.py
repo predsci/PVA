@@ -28,7 +28,10 @@ three columns as ``(r, colatitude, longitude)`` directly (angles in
 read the same way as ``geometry`` and must each match the point shape
 (``N`` for a point stack, ``(M, N)`` for lines); they attach as
 dimensionless value arrays. The radial (or Cartesian) length unit is
-``unit`` when given, else ``R_sun``; angles never take a length unit.
+``unit`` when given, else ``R_sun``, and the radii are converted to
+``R_sun`` on the way out -- every consumer (the plot included) reads a
+stack's ``r`` as bare solar radii, so a tagged-but-unconverted unit
+would change nothing downstream; angles never take a length unit.
 """
 
 from __future__ import annotations
@@ -249,12 +252,12 @@ class GeometryEngine(Engine):
             length_unit = u.R_sun
         if spherical:
             angle_unit = u.deg if self._angle_unit == "deg" else u.rad
-            r = u.Quantity(permuted[..., 0], length_unit)
+            r = u.Quantity(permuted[..., 0], length_unit).to(u.R_sun)
             t = u.Quantity(permuted[..., 1], angle_unit).to(u.rad)
             p = u.Quantity(permuted[..., 2], angle_unit).to(u.rad)
         else:
             rtp = xyz_to_rtp(np.moveaxis(permuted, -1, 0))
-            r = u.Quantity(rtp[0], length_unit)
+            r = u.Quantity(rtp[0], length_unit).to(u.R_sun)
             t = u.Quantity(rtp[1], u.rad)
             p = u.Quantity(rtp[2], u.rad)
         point_shape = pts.shape[:-1]

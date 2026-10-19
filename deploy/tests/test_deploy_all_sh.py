@@ -19,7 +19,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY_ALL_SH = REPO_ROOT / "deploy-all.sh"
 
 PHASE_NAMES = ("Preflight", "Targets", "Summary")
-TARGET_NAMES = ("macos-arm64", "macos-x86_64", "linux-aarch64", "linux-x86_64")
+TARGET_NAMES = (
+    "macos15-arm64",
+    "macos12-arm64",
+    "macos15-x86_64",
+    "macos12-x86_64",
+    "linux-aarch64",
+    "linux-x86_64",
+)
 
 
 def _run(*args: str, timeout: float = 60) -> subprocess.CompletedProcess:
@@ -70,7 +77,7 @@ def test_targets_rejects_empty_value():
         assert name in message
 
 
-def test_dry_run_lists_all_four_targets_and_commands(tmp_path):
+def test_dry_run_lists_all_six_targets_and_commands(tmp_path):
     out = tmp_path / "somewhere"
     result = _run("--dry-run", "--out", str(out))
     assert result.returncode == 0, result.stderr
@@ -80,8 +87,10 @@ def test_dry_run_lists_all_four_targets_and_commands(tmp_path):
     for name in TARGET_NAMES:
         assert name in result.stdout
 
-    assert "deploy.sh --arch arm64" in result.stdout
-    assert "deploy.sh --arch x86_64" in result.stdout
+    assert "deploy.sh --arch arm64 --variant macos15" in result.stdout
+    assert "deploy.sh --arch arm64 --variant macos12" in result.stdout
+    assert "deploy.sh --arch x86_64 --variant macos15" in result.stdout
+    assert "deploy.sh --arch x86_64 --variant macos12" in result.stdout
     assert "deploy-linux.sh --arch aarch64" in result.stdout
     assert "deploy-linux.sh --arch x86_64" in result.stdout
 
@@ -100,7 +109,7 @@ def test_targets_subset_and_forwarded_flags():
     result = _run(
         "--dry-run",
         "--targets",
-        "macos-arm64,linux-x86_64",
+        "macos12-arm64,linux-x86_64",
         "--no-smoke",
         "--skip-env",
         "--out",
@@ -108,24 +117,41 @@ def test_targets_subset_and_forwarded_flags():
     )
     assert result.returncode == 0, result.stderr
 
-    assert "macos-arm64" in result.stdout
+    assert "macos12-arm64" in result.stdout
     assert "linux-x86_64" in result.stdout
-    assert "macos-x86_64" not in result.stdout
+    assert "macos15-arm64" not in result.stdout
+    assert "macos15-x86_64" not in result.stdout
+    assert "macos12-x86_64" not in result.stdout
     assert "linux-aarch64" not in result.stdout
 
     desktop = str(Path.home() / "Desktop")
     assert desktop in result.stdout
 
     macos_line = next(
-        line for line in result.stdout.splitlines() if line.strip().startswith("macos-arm64:")
+        line for line in result.stdout.splitlines() if line.strip().startswith("macos12-arm64:")
     )
     linux_line = next(
         line for line in result.stdout.splitlines() if line.strip().startswith("linux-x86_64:")
     )
+    assert "--variant macos12" in macos_line
     assert "--no-smoke" in macos_line
     assert "--no-smoke" in linux_line
     assert "--skip-env" in macos_line
     assert "--skip-env" not in linux_line
+
+
+def test_targets_rejects_old_macos_names():
+    result = _run("--targets", "macos-arm64")
+    assert result.returncode != 0
+    message = result.stdout + result.stderr
+    for name in TARGET_NAMES:
+        assert name in message
+
+    result = _run("--targets", "macos13-arm64")
+    assert result.returncode != 0
+    message = result.stdout + result.stderr
+    for name in TARGET_NAMES:
+        assert name in message
 
 
 def test_prepare_envs_dry_run_lists_env_only_commands():
@@ -135,11 +161,12 @@ def test_prepare_envs_dry_run_lists_env_only_commands():
     macos_lines = [
         line
         for line in result.stdout.splitlines()
-        if line.strip().startswith("macos-arm64:") or line.strip().startswith("macos-x86_64:")
+        if line.strip().startswith("macos") and "deploy.sh" in line
     ]
-    assert macos_lines, "expected macOS target command lines in --prepare-envs dry run"
+    assert len(macos_lines) == 4, "expected four macOS command lines in --prepare-envs dry run"
     for line in macos_lines:
         assert "--env-only" in line
+        assert "--variant macos1" in line
 
     assert "linux-aarch64: skipped" in result.stdout
     assert "linux-x86_64: skipped" in result.stdout

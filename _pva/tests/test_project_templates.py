@@ -3,7 +3,6 @@ project-template discovery (SCHEMA, "GUI surfaces")."""
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import pytest
@@ -11,15 +10,14 @@ import yaml
 
 import _pva
 from _pva.base import Graph
-from _pva.base.datafiles import DATASET_LABELS
+from _pva.base.fileversion import compatible
+from _pva.base.datafiles import DATASET_LABELS, catalog
 from _pva.base.nodes.accumulator import AccumulatorNode
 from _pva.base.nodes.functions.resample import UpsampleNode
-from _pva.base.nodes.functions.unary_functions import Log10Node
-from _pva.base.nodes.functions.volume import VolumePatchNode
 from _pva.base.nodes.holders import PickMeshHolder, PickPointHolder
 from _pva.base.nodes.leaves import CameraNode, PlotNode
 from _pva.base.nodes.plotter import PlotterNode, XYZPlotterNode
-from _pva.base.nodes.readers import MASFileNode, _FileSourceMixin
+from _pva.base.nodes.readers import _FileSourceMixin
 from _pva.base.nodes.snapshot import SnapshotNode
 from _pva.base.project_templates import (
     scan_project_tree,
@@ -67,68 +65,29 @@ class TestScanProjectTree:
         assert [name for name, _ in tree.entries] == ["broken"]
 
 
-#: The 36 stock project templates' folder -> entry-label lists (alphabetical
-#: within each folder, matching :func:`scan_project_tree`'s own sort).
-_STOCK_PROJECT_TEMPLATES: dict[str, list[str]] = {
-    "Complex Analysis": [
-        "Clip by Scalar",
-        "Current Sheet Sampled",
-        "Ephemeris Log Radius",
-        "Intersecting Isosurfaces",
-        "J over B",
-        "Mesh Filters",
-        "Multiple Isosurfaces",
-    ],
-    "Data Products": [
-        "Coronal Hole Map",
-        "Current Sheet",
-        "Fieldline File",
-        "First Axis Slice",
-        "Geometry Sampling",
-        "RTP Slices (Index)",
-        "RTP Slices (Value)",
-        "Thomson Sphere",
-    ],
-    "Fieldline Tracing": [
-        "Inter-Domain Trace",
-        "Trace (Array Launch Points)",
-        "Trace (Default Launch Points)",
-        "Trace (Geometry Launch Points)",
-        "Trace (Launch Point File)",
-    ],
-    "Interactivity": [
-        "Camera Follows Pick",
-        "Click Cloud Trace",
-        "Click to Trace",
-        "Click to Volume",
-        "Spline Builder",
-        "Two Plotters (Camera)",
-        "Two Plotters (Trace)",
-    ],
-    "Spacecraft Data": [
-        "Ballistic Map",
-        "Ephemeris Camera",
-        "Ephemeris Plot",
-        "In Situ vs Model",
-        "Spacecraft Launch Points",
-        "Table Time Series",
-    ],
-    "Time-Dependent": [
-        "Ephemeris Sync",
-        "Shared Controllers",
-        "Vector Field (B)",
-    ],
-}
+#: The stock project templates' entry labels (flat, no folders;
+#: alphabetical, matching :func:`scan_project_tree`'s own sort).
+_STOCK_PROJECT_TEMPLATES: tuple[str, ...] = (
+    "Click to Trace",
+    "Coronal Hole Map",
+    "Current Sheet",
+    "Current Sheet Sampled",
+    "Ephemeris Plot",
+    "First Axis Slice",
+    "In Situ vs Model",
+    "Inter-Domain Trace",
+    "RTP Slices (Index)",
+    "RTP Slices (Value)",
+    "Trace (Default Launch Points)",
+    "Trace (Geometry Launch Points)",
+)
 
 #: Project templates whose reader is deliberately left pointed at a blank
 #: ``path`` for the user to fill in (SCHEMA, "bring your own file") --
 #: exempted from the psi-data-utils/directory rule below, on the strength
-#: of their own README documenting the expected columns.
-_BYO_PROJECT_TEMPLATES: tuple[str, ...] = (
-    "Fieldline Tracing / Trace (Launch Point File)",
-    "Spacecraft Data / Ballistic Map",
-    "Spacecraft Data / Table Time Series",
-)
+#: of their own README documenting the expected columns.  The shipped
+#: set has none.
+_BYO_PROJECT_TEMPLATES: tuple[str, ...] = ()
 
 
 def _all_labels(tree: TemplateTree) -> set[str]:
@@ -149,11 +108,8 @@ _STOCK_GROUP_LABELS: set[str] = _all_labels(stock_groups())
 class TestStockProjectTemplates:
     def test_stock_project_templates_discovered(self):
         tree = stock_project_templates()
-        assert [name for name, _ in tree.folders] == sorted(_STOCK_PROJECT_TEMPLATES)
-        for name, subtree in tree.folders:
-            assert [entry for entry, _ in subtree.entries] == _STOCK_PROJECT_TEMPLATES[
-                name
-            ]
+        assert tree.folders == ()
+        assert [entry for entry, _ in tree.entries] == list(_STOCK_PROJECT_TEMPLATES)
         for path in tree.flat().values():
             assert path.suffix == EXTENSION
 
@@ -164,7 +120,7 @@ class TestStockProjectTemplates:
         for path in paths:
             load_session(path)
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-            assert doc["version"] == _pva.__version__
+            assert compatible(doc["version"])
 
     @pytest.mark.parametrize(
         "label", list(stock_project_templates().flat()), ids=lambda s: s
@@ -255,14 +211,31 @@ class TestStockProjectTemplates:
                         "needs the word 'path' in the free note"
                     )
                     continue
-                assert source in ("psi-data-utils", "directory"), (
+                # Accepted reader sources: psi-data-utils (dataset/file
+                # picker), psi-data-utils-run (a whole run's dataset +
+                # quantities), and directory.
+                assert source in (
+                    "psi-data-utils",
+                    "psi-data-utils-run",
+                    "directory",
+                ), (
                     f"{label}: reader {node.id} is in neither psi-data-utils, "
-                    "directory, nor bring-your-own-file (path) mode"
+                    "psi-data-utils-run, directory, nor bring-your-own-file "
+                    "(path) mode"
                 )
+                if source == "psi-data-utils-run":
+                    dataset = node.params["dataset"].value
+                    assert dataset in catalog().run_datasets(
+                        node.params["pattern"].value
+                    ), f"{label}: reader {node.id} dataset {dataset!r} is not a run"
+                    assert node.params["quantities"].value, (
+                        f"{label}: reader {node.id} has an empty quantities list"
+                    )
+                    assert node.params["path"].value == ""
+                    continue
                 if source == "directory":
-                    # The Time-Dependent folder's policy (SCHEMA): a
-                    # directory-mode reader pins an absolute path on a
-                    # local volume instead of a psi-data-utils sample --
+                    # A directory-mode reader pins a directory and
+                    # pattern instead of a psi-data-utils sample --
                     # non-blank directory/pattern and a non-empty
                     # quantities list stand in for the dataset/file
                     # check below.
@@ -312,77 +285,12 @@ class TestStockProjectTemplates:
                 f"message: {result.failed[reader.id]!r}"
             )
 
-    def test_click_to_volume_wiring(self) -> None:
-        """Click to Volume's pick-to-cube chain (SCHEMA § Plotter):
-        the Pick Point holder fires off the Plotter's pick_point event,
-        its payload feeds Volume Patch's pos port directly, Volume
-        Patch's own grid input is the t002 temperature chain, and the
-        resulting volume renders through to the Plotter's scene port."""
-        path = stock_project_templates().flat()["Interactivity / Click to Volume"]
-        graph = load_session(path)
-
-        pick_points = [n for n in graph.nodes() if isinstance(n, PickPointHolder)]
-        assert len(pick_points) == 1
-        pick_point = pick_points[0]
-
-        volume_patches = [n for n in graph.nodes() if isinstance(n, VolumePatchNode)]
-        assert len(volume_patches) == 1
-        volume_patch = volume_patches[0]
-
-        event_edges = [
-            edge for edge in graph.data_edges() if edge.dst == pick_point.id
-        ]
-        assert len(event_edges) == 1
-        assert event_edges[0].src_port == "pick_point"
-        assert isinstance(graph.node(event_edges[0].src), PlotterNode)
-
-        pos_edges = [
-            edge
-            for edge in graph.data_edges()
-            if edge.dst == volume_patch.id and edge.port == "pos"
-        ]
-        assert len(pos_edges) == 1
-        assert pos_edges[0].src == pick_point.id
-
-        x_edges = [
-            edge
-            for edge in graph.data_edges()
-            if edge.dst == volume_patch.id and edge.port == "x"
-        ]
-        assert len(x_edges) == 1
-        assert isinstance(graph.node(x_edges[0].src), Log10Node)
-        reader_chain_root = x_edges[0].src
-        while True:
-            producers = [
-                edge for edge in graph.data_edges() if edge.dst == reader_chain_root
-            ]
-            if not producers:
-                break
-            reader_chain_root = producers[0].src
-        mas_file = graph.node(reader_chain_root)
-        assert isinstance(mas_file, MASFileNode)
-        assert mas_file.params["file"].value == "t002"
-
-        plotter_ids = {n.id for n in graph.nodes() if isinstance(n, PlotterNode)}
-        scene_srcs = {
-            edge.src
-            for edge in graph.data_edges()
-            if edge.dst in plotter_ids and edge.port == "scene"
-        }
-        volume_plot_ids = [
-            edge.dst
-            for edge in graph.data_edges()
-            if edge.src == volume_patch.id and edge.port == "in"
-        ]
-        assert len(volume_plot_ids) == 1
-        assert volume_plot_ids[0] in scene_srcs
-
 
 #: Node types that carry a stack payload's own value arrays straight
 #: through to their output (Accumulator concatenates, Snapshot passes
 #: through, Upsample interpolates) -- a Plot walk continues through
 #: any of these but stops at anything else (a point generator such as
-#: Spherical Grid builds a fresh, value-less lattice; a Tracer/Trace
+#: Spherical Wedge builds a fresh, value-less lattice; a Tracer/Trace
 #: node replaces the values with its own trace semantics, e.g.
 #: polarity, colored separately and left untouched).
 _STACK_PRESERVING_TYPES: tuple[type, ...] = (AccumulatorNode, SnapshotNode, UpsampleNode)
@@ -433,12 +341,10 @@ class TestPickFedPlotsAreSolid:
     stack-preserving nodes must opt into ``color_by: solid`` or it
     would color by ``hit`` under the default ``color_by: values``."""
 
-    _INTERACTIVITY_TEMPLATES: tuple[str, ...] = tuple(
-        f"Interactivity / {name}" for name in _STOCK_PROJECT_TEMPLATES["Interactivity"]
-    )
+    _INTERACTIVITY_TEMPLATES: tuple[str, ...] = ("Click to Trace",)
     _INTERACTIVITY_GROUPS: tuple[str, ...] = (
+        "Interactivity / Pick Line",
         "Interactivity / Pick to Trace",
-        "Interactivity / Spline Builder",
     )
 
     @pytest.mark.parametrize("label", _INTERACTIVITY_TEMPLATES)
@@ -480,7 +386,7 @@ class TestUserProjectTemplates:
 # ---------------------------------------------------------------------------
 
 _CORONAL_TRACES = ("Trace Forward", "Trace Backward", "Trace Forward & Backward")
-_R_SUN = lambda value: {"value": value, "unit": "R_sun"}  # noqa: E731
+_PSI_RSUN = lambda value: {"value": value, "unit": "PSI_rsun"}  # noqa: E731
 
 
 def _stock_docs() -> list[tuple[str, dict]]:
@@ -501,19 +407,20 @@ def _stock_docs() -> list[tuple[str, dict]]:
 )
 def test_stock_file_tracing_conventions(label: str, doc: dict) -> None:
     """User conventions: a fieldline Plot always draws on
-    ``axis`` 1; a coronal polarity trace pins r0 = 1 / r1 = 30 R_sun;
-    an inter-domain trace pins r0 = 1 / r1 = 236 / atol = 1 R_sun."""
+    ``axis`` 1; no trace node pins the polarity boundaries ``r0`` /
+    ``r1`` (they derive from the wired Tracer's main mesh, in
+    PSI_rsun); an inter-domain trace pins atol = 1 PSI_rsun."""
     for node in doc["nodes"]:
         params = node.get("params") or {}
         if node["type"] == "Plot" and params.get("fieldlines") is True:
             assert params.get("axis") == 1, (label, node["title"])
-        if node["type"] in _CORONAL_TRACES and params.get("values") == "polarity":
-            assert params.get("r0") == _R_SUN(1.0), (label, node["title"])
-            assert params.get("r1") == _R_SUN(30.0), (label, node["title"])
+        if node["type"] in _CORONAL_TRACES or node["type"] == "Trace Multi Domain":
+            assert "r0" not in params, (label, node["title"])
+            assert "r1" not in params, (label, node["title"])
+            unit = (params.get("atol") or {}).get("unit")
+            assert unit in (None, "PSI_rsun"), (label, node["title"])
         if node["type"] == "Trace Multi Domain":
-            assert params.get("r0") == _R_SUN(1.0), (label, node["title"])
-            assert params.get("r1") == _R_SUN(236.0), (label, node["title"])
-            assert params.get("atol") == _R_SUN(1.0), (label, node["title"])
+            assert params.get("atol") == _PSI_RSUN(1.0), (label, node["title"])
 
 
 def test_in_situ_vs_model_lps_producer_is_spacecraft_read_with_br_component() -> None:
@@ -522,7 +429,7 @@ def test_in_situ_vs_model_lps_producer_is_spacecraft_read_with_br_component() ->
     ``sc`` edge carries ``component: br`` (the single in-situ quantity
     this template selects) -- the former ``Fetch In Situ Data`` type no
     longer exists."""
-    path = stock_project_templates().flat()["Spacecraft Data / In Situ vs Model"]
+    path = stock_project_templates().flat()["In Situ vs Model"]
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     by_id = {node["id"]: node for node in doc["nodes"]}
     lps_edge = next(e for e in doc["edges"] if e["port"] == "lps")
@@ -538,75 +445,14 @@ def test_in_situ_vs_model_converts_model_to_gauss() -> None:
     is in code units (MAS_b), so a Convert node to G sits between the
     points-mode Read node and its Plot (Interpolate folded
     into Read, method=points)."""
-    path = stock_project_templates().flat()["Spacecraft Data / In Situ vs Model"]
+    path = stock_project_templates().flat()["In Situ vs Model"]
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     by_id = {node["id"]: node for node in doc["nodes"]}
     convert = next(n for n in doc["nodes"] if n["type"] == "Convert")
-    assert convert["params"] == {"unit": "G"}
+    assert convert["params"] == {"unit": "G", "target": ["sampled"]}
     producers = {e["dst"]: e for e in doc["edges"] if e["port"] in ("x", "in")}
     source = by_id[producers[convert["id"]]["src"]]
     assert source["type"] == "Read"
     assert source["params"] == {"method": "points"}
     consumer = next(e for e in doc["edges"] if e["src"] == convert["id"])
     assert by_id[consumer["dst"]]["type"] == "Plot"
-
-
-# ---------------------------------------------------------------------------
-# Time-Dependent (real-volume, directory-mode readers)
-# ---------------------------------------------------------------------------
-
-#: The Time-Dependent folder's local-volume run (plan decision 6): every
-#: directory-mode reader in it points here. Absent (an unmounted data volume), the
-#: real-volume checks below are skipped -- everything else in this module
-#: (structure, well-formedness, tracing conventions) still runs against the
-#: checked-in .pyv text regardless.
-ECLIPSE_DIR = os.environ.get("PVA_ECLIPSE_DIR", "/path/to/eclipse_2024_subset1_psp")
-
-#: Both axis modes (table, linear) describe the same 25 hourly steps
-#: (sequences 2127-2151) over the same span -- decision 6's binding check.
-_ECLIPSE_FIRST_ISO = "2024-03-29T14:00:00"
-_ECLIPSE_LAST_ISO = "2024-03-30T14:00:00"
-_ECLIPSE_N_SEQUENCES = 25
-
-
-@pytest.mark.skipif(
-    not os.path.isdir(ECLIPSE_DIR), reason="eclipse data volume is not mounted"
-)
-class TestTimeDependentTemplates:
-    """Real-volume checks for the Time-Dependent folder's directory-mode
-    templates: load each one through the session loader and evaluate only
-    its directory reader node(s) -- no downstream materializer, so no
-    network and no volume reads beyond the on-disk directory scan -- and
-    assert the on-disk sequence count and time-axis bounds both axis modes
-    (table, linear) agree on (plan decision 6)."""
-
-    @pytest.mark.parametrize(
-        "label",
-        [
-            "Time-Dependent / Ephemeris Sync",
-            "Time-Dependent / Shared Controllers",
-            "Time-Dependent / Vector Field (B)",
-        ],
-    )
-    def test_directory_reader_sequences_and_bounds(self, label: str) -> None:
-        from _pva.base.primitives import iso_from_mjd
-
-        path = stock_project_templates().flat()[label]
-        graph = load_session(path)
-        readers = [
-            node
-            for node in graph.nodes()
-            if isinstance(node, MASFileNode)
-            and node.params["source"].value == "directory"
-        ]
-        assert readers, f"{label}: no directory-mode reader found"
-        for reader in readers:
-            result = graph.evaluate([reader.id])
-            assert reader.id not in result.failed, (
-                f"{label}: reader {reader.id} failed: "
-                f"{result.failed.get(reader.id)}"
-            )
-            engine = result.root_payloads[reader.id]
-            assert len(engine.sequences) == _ECLIPSE_N_SEQUENCES
-            assert iso_from_mjd(engine.time_axis.mjd[0]) == _ECLIPSE_FIRST_ISO
-            assert iso_from_mjd(engine.time_axis.mjd[-1]) == _ECLIPSE_LAST_ISO

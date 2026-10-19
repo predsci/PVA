@@ -54,6 +54,15 @@ class Widget(FunctionNode):
                     maximum=5.0,
                     component_labels=("x", "y", "z"),
                 ),
+                Parameter(
+                    "ivec",
+                    ParamKind.INTVECTOR,
+                    (1, 2, 3),
+                    length=3,
+                    minimum=0,
+                    maximum=10,
+                    component_labels=("i", "j", "k"),
+                ),
                 Parameter("label", ParamKind.STR, "hi"),
                 Parameter("shadowed", ParamKind.INT, 3, enabled=False),
                 Parameter(
@@ -423,6 +432,33 @@ class TestApplyMacroVector:
         assert apply_macro(
             param, _macro(node.id, "vec", "decrement", amount=10.0, component=0)
         ) == (0.0, 2.0, 3.0)
+
+
+class TestApplyMacroIntvector:
+    def test_increment_keeps_ints_and_clamps(self):
+        node = Widget()
+        param = node.params["ivec"]  # (1, 2, 3), bounds 0..10
+        out = apply_macro(
+            param, _macro(node.id, "ivec", "increment", amount=2, component=1)
+        )
+        assert out == (1, 4, 3)
+        assert all(type(v) is int for v in out)
+        assert apply_macro(
+            param, _macro(node.id, "ivec", "increment", amount=50, component=2)
+        ) == (1, 2, 10)
+        assert apply_macro(
+            param, _macro(node.id, "ivec", "decrement", amount=50, component=0)
+        ) == (0, 2, 3)
+
+    def test_non_integer_amount_refused(self):
+        node = Widget()
+        with pytest.raises(ValidationError):
+            validate_macro(
+                node, param="ivec", action="increment", amount=0.5, component=0
+            )
+        validate_macro(
+            node, param="ivec", action="increment", amount=2.0, component=0
+        )
 
 
 class TestApplyMacroButton:

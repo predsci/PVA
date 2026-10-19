@@ -15,17 +15,22 @@ Modules
   (``EDITOR_BUILDERS``).
 - ``viewport`` -- the QtInteractor-backed Plot3d viewport.
 - ``menus`` -- the File menu (New/Open/Open Recent ▸/Save/Save As/
-  Settings…), the Nodes menu, the Groups menu (Group/Ungroup, Stock ▸,
+  Download All Assets…/Settings…), the Help menu (``HelpMenu``,
+  ``open_external_url``), the Nodes menu, the Groups menu (Group/Ungroup, Stock ▸,
   Saved ▸, Save Group…) and the canvas right-click menu (the Nodes
   tree plus Stock ▸/Saved ▸).
-- ``capture_ui`` -- ``CaptureMenu``: the Capture menu (Capture
-  Viewport / Capture Viewport As… / Open Screenshots Folder).
+- ``capture_ui`` -- ``ExportMenu``: the File ▸ Export submenu
+  (Screenshot / Screenshot As… / Animate… / Media Folder).
 - ``table_view`` -- ``DatasetTables`` / ``DatasetTableWindow``: the
   table icon's pop-out read-only dataset value table.
 - ``keymap`` -- the single command id -> key sequence table every
   accelerator in the app is drawn from.
-- ``palette`` -- the quick-add palette: fuzzy type search over the node
-  registry, the Nodes menu reached by name instead of by family.
+- ``palette`` -- the quick-add palette: fuzzy search over the node
+  registry and the group templates, sectioned Favorites / Nodes /
+  Groups -- the Nodes menu reached by name instead of by family.
+- ``favorites_ui`` -- ``FavoritesMenu`` and the glue between the
+  favorites store and the window (the context-menu entries, "Add to
+  Favorites…" on a group, the palette's pick handler).
 - ``docks`` -- the extra-Plotter viewport tab manager (``ViewportManager``,
   add/drop/raise/title-binding over ``viewport_host.ViewportHost``).
 - ``viewport_host`` -- ``ViewportHost`` / ``ViewportDock``: the right-
@@ -52,10 +57,13 @@ Modules
   without a restart.
 - ``session_ui`` -- the File menu's file-system half: dialogs, recents,
   the window title, and the unsaved-changes prompt.
-- ``branding`` -- app identity: name, version, logo, window/app icon.
+- ``datafiles_ui`` -- ``DatafileDownloadUI``: File ▸ Download All
+  Assets… (confirm dialog, Terminal progress, cancel).
+- ``branding`` -- app identity: name, version, logo, window/app icon,
+  and the documentation URL constants.
 - ``splash`` -- the startup splash screen (``PvaSplash``).
 - ``menubar`` -- ``build_menus``: the main window's whole menu bar
-  (File / Edit / Nodes / Groups / View / Capture / Macros), moved out
+  (File / Edit / Nodes / Groups / Favorites / View / Macros / Help), moved out
   of ``app.py`` for its line budget; ``on_main_plotter_changed`` -- the
   ``GraphModel.mainPlotterChanged`` window-level handler, same reason.
 - ``view_menu`` -- ``ViewMenu``: one raise action per dockable bottom
@@ -63,6 +71,8 @@ Modules
 - ``macro_keys`` -- key/wheel gesture plumbing for session macros
   (``sequence_text`` / ``wheel_text`` / ``normalize_keys`` /
   ``reserved_macro_keys`` / ``macro_problem`` / ``MacroKeyFilter``).
+- ``view_recall`` -- ``ViewRecallFilter`` / ``install_view_recall``: bare
+  ``1``-``9`` in a 3D viewport recalls the saved camera views.
 - ``macro_ui`` -- ``MacrosMenu`` (Macro Mode / Edit Macros…) and
   ``MacroEditor``, the non-modal macro list-plus-builder window.
 
@@ -113,6 +123,8 @@ _LAZY: dict[str, str] = {
     "action_enablement": ".menus",
     "ORDER_SPECS": ".menus",
     "ORDER_ACTIONS": ".menus",
+    "SELECT_SPECS": ".menus",
+    "SELECT_ACTIONS": ".menus",
     "build_actions_menu": ".menus",
     "build_holder_menu": ".menus",
     "groups_menu_spec": ".menus",
@@ -121,12 +133,14 @@ _LAZY: dict[str, str] = {
     "build_canvas_menu": ".menus",
     "build_note_menu": ".menus",
     "ask_name": ".menus",
+    "ask_save_name": ".menus",
+    "confirm_replace": ".menus",
     "ask_group_name": ".menus",
     "GroupsMenu": ".menus",
     "EditMenu": ".menus",
     "text_entry_focused": ".menus",
-    # capture menu (SCHEMA, "Capture")
-    "CaptureMenu": ".capture_ui",
+    # export submenu (SCHEMA, "Capture")
+    "ExportMenu": ".capture_ui",
     # dataset value table (the table icon's pop-out)
     "DatasetTableWindow": ".table_view",
     "DatasetTables": ".table_view",
@@ -168,9 +182,15 @@ _LAZY: dict[str, str] = {
     # palette
     "PaletteEntry": ".palette",
     "palette_entries": ".palette",
+    "palette_group_entries": ".palette",
+    "sectioned_results": ".palette",
     "fuzzy_score": ".palette",
     "rank_entries": ".palette",
     "QuickAddPalette": ".palette",
+    # favorites
+    "FavoritesMenu": ".favorites_ui",
+    "favorite_rows": ".favorites_ui",
+    "node_favorite_label": ".favorites_ui",
     # canvas item-module aliases
     "node_item": ".canvas.node_item",
     "edge_item": ".canvas.edge_item",
@@ -193,6 +213,8 @@ _LAZY: dict[str, str] = {
     "reserved_macro_keys": ".macro_keys",
     "macro_problem": ".macro_keys",
     "MacroKeyFilter": ".macro_keys",
+    "ViewRecallFilter": ".view_recall",
+    "install_view_recall": ".view_recall",
     # Macros menu + editor
     "MacrosMenu": ".macro_ui",
     "MacroEditor": ".macro_ui",

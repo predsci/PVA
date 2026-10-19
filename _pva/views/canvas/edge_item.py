@@ -21,12 +21,25 @@ cursor and tints green/red with the live validation verdict.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Protocol, runtime_checkable
 
-from PySide6.QtCore import QPointF
-from PySide6.QtGui import QColor, QPainterPath, QPainterPathStroker, QPen
-from PySide6.QtWidgets import QGraphicsPathItem
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QPainter,
+    QPainterPath,
+    QPainterPathStroker,
+    QPen,
+    QRadialGradient,
+)
+from PySide6.QtWidgets import (
+    QGraphicsLineItem,
+    QGraphicsPathItem,
+    QStyleOptionGraphicsItem,
+    QWidget,
+)
 
 from ...base.graph import DataEdge
 from ..style import (
@@ -37,8 +50,9 @@ from ..style import (
     Z_EDGE,
     Z_GHOST,
     edge_pen,
+    qta_icon,
 )
-from .card_layout import elbow_points
+from .card_layout import ElbowRoute, elbow_points, elbow_route, interior_segments
 
 __all__ = [
     "EDGE_STYLE_CHOICES",
@@ -50,6 +64,7 @@ __all__ = [
     "edge_path",
     "EdgeItem",
     "GhostEdge",
+    "CutLineItem",
 ]
 
 #: The Canvas tab's Links combo vocabulary (SCHEMA, "Links"): the
@@ -161,27 +176,42 @@ def _round_polyline(points: list[tuple[float, float]], radius: float) -> QPainte
     return path
 
 
-def elbow_path(p1: QPointF, n1: QPointF, p2: QPointF, n2: QPointF) -> QPainterPath:
+def elbow_path(
+    p1: QPointF,
+    n1: QPointF,
+    p2: QPointF,
+    n2: QPointF,
+    waypoints: Sequence[tuple[float, float]] = (),
+) -> QPainterPath:
     """The "Angled" link style: a draw.io-style orthogonal route (no
     obstacle avoidance, draw.io's own default behavior either) --
     :func:`~.card_layout.elbow_points` computes the pure-tuple
     waypoints, rounded here to ``EDGE_STYLES["elbow_radius"]`` via
-    ``quadTo`` (``0`` gives sharp corners)."""
+    ``quadTo`` (``0`` gives sharp corners).  ``waypoints`` are the
+    user's break points (absolute scene points), forwarded to the
+    route."""
     points = elbow_points(
         (p1.x(), p1.y()),
         (n1.x(), n1.y()),
         (p2.x(), p2.y()),
         (n2.x(), n2.y()),
         float(EDGE_STYLES["elbow_stub"]),
+        waypoints,
     )
     return _round_polyline(points, float(EDGE_STYLES["elbow_radius"]))
 
 
 def edge_path(
-    p1: QPointF, n1: QPointF, p2: QPointF, n2: QPointF, style: str
+    p1: QPointF,
+    n1: QPointF,
+    p2: QPointF,
+    n2: QPointF,
+    style: str,
+    waypoints: Sequence[tuple[float, float]] = (),
 ) -> QPainterPath:
     """Dispatch to the path builder for ``style`` (a member of
-    :data:`EDGE_STYLE_CHOICES`).
+    :data:`EDGE_STYLE_CHOICES`).  ``waypoints`` shape only the
+    ``"angled"`` route; the other styles ignore them.
 
     Raises
     ------
@@ -191,7 +221,7 @@ def edge_path(
     if style == "curved":
         return cubic_path(p1, n1, p2, n2)
     if style == "angled":
-        return elbow_path(p1, n1, p2, n2)
+        return elbow_path(p1, n1, p2, n2, waypoints)
     if style == "straight":
         return straight_path(p1, p2)
     raise ValueError(
@@ -224,6 +254,10 @@ class EdgeItem(_GrabbablePathItem):
         :data:`EDGE_STYLE_CHOICES`), read fresh on every
         :meth:`update_path` so a live Links-combo change rebuilds the
         path; defaults to always ``"curved"``.
+    route : callable, optional
+        ``() -> waypoints or None`` -- this edge's saved break points,
+        read fresh on every :meth:`update_path` (honored by the angled
+        style only); defaults to always ``None``.
     """
 
     def __init__(
@@ -231,11 +265,21 @@ class EdgeItem(_GrabbablePathItem):
         edge: DataEdge,
         resolver: Resolver,
         edge_style: Callable[[], str] = lambda: "curved",
+        route: Callable[[], Sequence[tuple[float, float]] | None] = lambda: None,
     ) -> None:
         super().__init__()
         self.edge = edge
         self._resolver = resolver
         self._edge_style = edge_style
+        self._route = route
+        #: The angled route's polyline with stub ends (``None`` under
+        #: the other styles) and the straight/angled drawn polyline the
+        #: cut test crosses; refreshed by :meth:`update_path`.
+        self._geometry: ElbowRoute | None = None
+        self._cut_polyline: list[tuple[float, float]] | None = None
+        self._hovered = False
+        self._cut_preview = False
+        self.setAcceptHoverEvents(True)
         if edge.src_port is not None:
             self._style = "event"
         elif edge.component is not None:
@@ -244,11 +288,14 @@ class EdgeItem(_GrabbablePathItem):
             self._style = "data"
         self._base_pen = edge_pen(self._style)
         #: The traveling evaluation-feedback pen: built once per
-        #: ``begin_node`` (:meth:`set_feedback`'s first non-``None``
-        #: call after a ``None`` clear), then only its dash offset is
-        #: updated per animation tick -- a fresh ``QPen`` no longer
-        #: allocated on every 40 ms tick for every animated edge.
+        #: animation run (:meth:`set_feedback`'s first non-``None``
+        #: call after a ``None`` clear; dash style only), then only its
+        #: dash offset is updated per animation tick.
         self._feedback_pen: QPen | None = None
+        #: Animation position (0..1) while evaluating, else ``None``,
+        #: and the shared pulse level the dot's halo follows.
+        self._progress: float | None = None
+        self._level = 1.0
         self.setPen(self._base_pen)
         # construction default; GraphScene.apply_stacking owns the live value
         self.setZValue(Z_EDGE)
@@ -291,26 +338,151 @@ class EdgeItem(_GrabbablePathItem):
             n1 = src.component_normal(self.edge.component)
         p2 = dst.input_anchor(self.edge.port)
         n2 = dst.input_normal(self.edge.port)
-        self.setPath(edge_path(p1, n1, p2, n2, self._edge_style()))
+        style = self._edge_style()
+        waypoints = tuple(self._route() or ()) if style == "angled" else ()
+        self.setPath(edge_path(p1, n1, p2, n2, style, waypoints))
+        a, b = (p1.x(), p1.y()), (p2.x(), p2.y())
+        if style == "angled":
+            args = (a, (n1.x(), n1.y()), b, (n2.x(), n2.y()))
+            stub = float(EDGE_STYLES["elbow_stub"])
+            self._geometry = elbow_route(*args, stub, waypoints)
+            self._cut_polyline = elbow_points(*args, stub, waypoints)
+        else:
+            self._geometry = None
+            self._cut_polyline = [a, b] if style == "straight" else None
+        # A break point added on a straight segment leaves the painted
+        # path identical, so ``setPath`` alone schedules no repaint; the
+        # hovered handles still have to be redrawn.
+        self.update()
+
+    # -- route editing geometry ----------------------------------------------
+
+    def waypoints(self) -> tuple[tuple[float, float], ...]:
+        """The break points currently applied (angled style only)."""
+        if self._geometry is None:
+            return ()
+        return tuple(self._route() or ())
+
+    @property
+    def geometry(self) -> ElbowRoute | None:
+        """The angled route with its stub ends marked, or ``None``
+        under another link style."""
+        return self._geometry
+
+    @property
+    def cut_polyline(self) -> list[tuple[float, float]] | None:
+        """The drawn polyline for straight and angled links (what a cut
+        line is tested against); ``None`` for a curve."""
+        return self._cut_polyline
+
+    def segment_at(self, scene_pos: QPointF) -> tuple[int, str] | None:
+        """The draggable ``(segment index, "h" | "v")`` under
+        ``scene_pos`` (within the edge hit width), or ``None``."""
+        route = self._geometry
+        if route is None:
+            return None
+        reach = float(EDGE_STYLES["hit_width"]) / 2.0
+        x, y = scene_pos.x(), scene_pos.y()
+        for index, orientation in interior_segments(route):
+            (x0, y0), (x1, y1) = route.points[index], route.points[index + 1]
+            if orientation == "h":
+                inside = abs(y - y0) <= reach and min(x0, x1) - reach <= x <= max(x0, x1) + reach
+            else:
+                inside = abs(x - x0) <= reach and min(y0, y1) - reach <= y <= max(y0, y1) + reach
+            if inside:
+                return index, orientation
+        return None
+
+    def waypoint_at(self, scene_pos: QPointF) -> int | None:
+        """The index of the break point under ``scene_pos``, or ``None``."""
+        reach = float(EDGE_STYLES["hit_width"]) / 2.0
+        for index, (px, py) in enumerate(self.waypoints()):
+            if abs(scene_pos.x() - px) <= reach and abs(scene_pos.y() - py) <= reach:
+                return index
+        return None
+
+    def set_cut_preview(self, on: bool) -> None:
+        """Tint the edge with the error color while a cut line would
+        remove it."""
+        if on == self._cut_preview:
+            return
+        self._cut_preview = on
+        self._apply_pen()
+        self.update()
+
+    def _apply_pen(self) -> None:
+        if self._cut_preview:
+            pen = QPen(self._base_pen)
+            pen.setColor(QColor(str(FEEDBACK["error"])))
+            self.setPen(pen)
+        elif self._feedback_pen is not None:
+            self.setPen(self._feedback_pen)
+        else:
+            self.setPen(self._base_pen)
+
+    def _handles_visible(self) -> bool:
+        return self._hovered and self._geometry is not None
+
+    def hoverEnterEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self.prepareGeometryChange()
+        self._hovered = True
+        self.update()
+        super().hoverEnterEvent(event)
+
+    def hoverMoveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        hit = self.segment_at(event.scenePos())
+        if hit is None or self.waypoint_at(event.scenePos()) is not None:
+            self.unsetCursor()
+        elif hit[1] == "h":
+            self.setCursor(Qt.CursorShape.SizeVerCursor)
+        else:
+            self.setCursor(Qt.CursorShape.SizeHorCursor)
+        super().hoverMoveEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:  # noqa: N802 (Qt API)
+        self.prepareGeometryChange()
+        self._hovered = False
+        self.unsetCursor()
+        self.update()
+        super().hoverLeaveEvent(event)
 
     # -- evaluation feedback -------------------------------------------------
 
-    def set_feedback(self, offset: float | None) -> None:
-        """Apply (or clear) the traveling feedback dash (the feedback
-        hue, ``FEEDBACK['hue']``).
+    def set_feedback(self, progress: float | None, level: float = 1.0) -> None:
+        """Apply (or clear) the evaluation animation on this edge.
 
         Parameters
         ----------
-        offset : float or None
-            The animated dash offset; ``None`` restores the base pen.
-            The feedback pen itself is built once per animation
-            run -- restarted by a ``None`` clear -- and only its dash
-            offset is updated on every subsequent tick.
+        progress : float or None
+            The animation position along the path (0..1, wrapping);
+            ``None`` restores the base look.
+        level : float, optional
+            The shared pulse level (0..1) the traveling dot's halo
+            follows (``edge_style = "dot"`` only).
+
+        Under ``FEEDBACK["edge_style"] == "dash"`` the pen becomes the
+        dashed feedback pen whose offset travels with ``progress``;
+        under ``"dot"`` the base pen is kept and :meth:`paint` adds a
+        glowing dot at ``progress``.
         """
-        if offset is None:
+        if progress is None:
+            # The glow halo leaves the bounding rect: tell the scene index
+            # before the rect shrinks, never after.
+            if self._progress is not None and self._dot_style():
+                self.prepareGeometryChange()
+            self._progress = None
             self._feedback_pen = None
             self.setPen(self._base_pen)
+            self.update()
             return
+        if self._dot_style():
+            if self._progress is None:
+                self.prepareGeometryChange()
+            self._progress = float(progress) % 1.0
+            self._level = float(level)
+            self.update()
+            return
+        self._progress = float(progress) % 1.0
         if self._feedback_pen is None:
             self._feedback_pen = QPen(
                 QColor(str(FEEDBACK["hue"])),
@@ -323,8 +495,76 @@ class EdgeItem(_GrabbablePathItem):
         # keeps its own copy, so the retained pen's mutated dash offset
         # must still be re-applied via setPen() every tick; only the
         # QColor/QPen construction and dash-pattern parsing are cached.
-        self._feedback_pen.setDashOffset(-offset)
+        self._feedback_pen.setDashOffset(-self._dash_offset(self._progress))
         self.setPen(self._feedback_pen)
+
+    @staticmethod
+    def _dot_style() -> bool:
+        return str(FEEDBACK["edge_style"]) != "dash"
+
+    @staticmethod
+    def _dash_offset(progress: float) -> float:
+        """The dash offset (pen-width units) for ``progress``: the
+        whole number of dash cycles a nominal run of ``1 / dot_speed``
+        ticks would travel at ``dash_step`` per tick, so the wrap at
+        ``progress == 1`` is seamless."""
+        cycle = float(FEEDBACK["dash_on"]) + float(FEEDBACK["dash_off"])  # type: ignore[arg-type]
+        speed = max(float(FEEDBACK["dot_speed"]), 1e-6)  # type: ignore[arg-type]
+        cycles = max(1, round(float(FEEDBACK["dash_step"]) / speed / cycle))  # type: ignore[arg-type]
+        return progress * cycles * cycle
+
+    def boundingRect(self) -> QRectF:  # noqa: N802 (Qt API)
+        rect = super().boundingRect()
+        if self._handles_visible():
+            size = float(EDGE_STYLES["waypoint_size"])
+            rect = rect.adjusted(-size, -size, size, size)
+        if self._progress is not None and self._dot_style():
+            grow = float(FEEDBACK["dot_glow_radius"])  # type: ignore[arg-type]
+            return rect.adjusted(-grow, -grow, grow, grow)
+        return rect
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionGraphicsItem,
+        widget: QWidget | None = None,
+    ) -> None:
+        super().paint(painter, option, widget)
+        if self._handles_visible():
+            self._paint_handles(painter)
+        if self._progress is None or not self._dot_style() or self.path().isEmpty():
+            return
+        center = self.path().pointAtPercent(self._progress)
+        halo = float(FEEDBACK["dot_glow_radius"])  # type: ignore[arg-type]
+        core = float(FEEDBACK["dot_radius"])  # type: ignore[arg-type]
+        color = QColor(str(FEEDBACK["glow"]))
+        edge = QColor(color)
+        edge.setAlpha(0)
+        color.setAlphaF(max(0.0, min(1.0, float(FEEDBACK["glow_alpha"]) * self._level)))  # type: ignore[arg-type]
+        gradient = QRadialGradient(center, halo)
+        gradient.setColorAt(0.0, color)
+        gradient.setColorAt(1.0, edge)
+        painter.save()
+        try:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QBrush(gradient))
+            painter.drawEllipse(center, halo, halo)
+            painter.setBrush(QBrush(QColor(str(FEEDBACK["glow"]))))
+            painter.drawEllipse(center, core, core)
+        finally:
+            painter.restore()
+
+    def _paint_handles(self, painter: QPainter) -> None:
+        """A small square at each break point of a hovered angled link."""
+        size = float(EDGE_STYLES["waypoint_size"])
+        painter.save()
+        try:
+            painter.setPen(QPen(self._base_pen.color(), 1.0))
+            painter.setBrush(QBrush(QColor(str(CANVAS_COLORS["edge_ghost_neutral"]))))
+            for x, y in self.waypoints():
+                painter.drawRect(QRectF(x - size / 2, y - size / 2, size, size))
+        finally:
+            painter.restore()
 
     # -- live style refresh (the Settings window's Style page) --------------
 
@@ -336,7 +576,7 @@ class EdgeItem(_GrabbablePathItem):
         its own, :meth:`set_feedback`)."""
         self._base_pen = edge_pen(self._style)
         if self._feedback_pen is None:
-            self.setPen(self._base_pen)
+            self._apply_pen()
         self.update()
 
 
@@ -401,3 +641,64 @@ class GhostEdge(QGraphicsPathItem):
             -self._source_normal,
             self._edge_style(),
         )
+
+
+class CutLineItem(QGraphicsLineItem):
+    """The Cut Connections line: dashed, in the error color, from the
+    press position to the cursor, with a knife icon riding at its
+    midpoint, turned along the line (``EDGE_STYLES["cut_icon_size"]``;
+    no icon when qtawesome is unavailable)."""
+
+    def __init__(self, start: QPointF) -> None:
+        super().__init__()
+        self._start = QPointF(start)
+        pen = QPen(QColor(str(FEEDBACK["error"])), float(EDGE_STYLES["cut_width"]))  # type: ignore[arg-type]
+        pen.setDashPattern(
+            [float(EDGE_STYLES["cut_dash_on"]), float(EDGE_STYLES["cut_dash_off"])]  # type: ignore[arg-type]
+        )
+        self.setPen(pen)
+        self.setZValue(Z_GHOST)
+        self._icon_size = float(EDGE_STYLES["cut_icon_size"])  # type: ignore[arg-type]
+        size = max(1, int(round(self._icon_size)))
+        self._icon = qta_icon("mdi.knife", color=str(FEEDBACK["error"])).pixmap(QSize(size, size))
+        self.set_end(start)
+
+    @property
+    def start(self) -> QPointF:
+        return QPointF(self._start)
+
+    def set_end(self, point: QPointF) -> None:
+        """Track the cursor's scene position."""
+        self.prepareGeometryChange()
+        self.setLine(
+            self._start.x(), self._start.y(), point.x(), point.y()
+        )
+
+    def boundingRect(self) -> QRectF:  # noqa: N802 (Qt API)
+        # The knife at the midpoint may stick out of a short or thin line.
+        grow = self._icon_size
+        return super().boundingRect().adjusted(-grow, -grow, grow, grow)
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionGraphicsItem,
+        widget: QWidget | None = None,
+    ) -> None:
+        super().paint(painter, option, widget)
+        if self._icon.isNull():
+            return
+        line = self.line()
+        center = line.center()
+        painter.save()
+        try:
+            painter.translate(center)
+            painter.rotate(-line.angle())
+            half = self._icon_size / 2.0
+            painter.drawPixmap(QRectF(-half, -half, self._icon_size, self._icon_size), self._icon, QRectF(self._icon.rect()))
+        finally:
+            painter.restore()
+
+    def end(self) -> QPointF:
+        line = self.line()
+        return QPointF(line.x2(), line.y2())

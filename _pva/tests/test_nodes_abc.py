@@ -355,7 +355,6 @@ class TestKindOf:
             node_id=0,
             position=None,
             focal=None,
-            up=None,
             active=False,
         )
         assert kind_of(spec) == Kind("render", "camera")
@@ -714,6 +713,103 @@ class TestPortExposure:
         (group,) = node.port_groups()
         assert group.label == "Custom Label"  # a declared Port.label wins
         assert group.params == ("a",)  # narrowed to declared names only
+
+
+class _QuietStub(FunctionNode):
+    """A required port plus a quiet optional one, a hand-opted-out
+    optional one, and a relevance hook keyed on ``mode``."""
+
+    __slots__ = ()
+
+    def declare_ports(self):
+        return (
+            Port("x", (Kind("dataset"),)),
+            Port("extra", (Kind("dataset"),), optional=True, doc="Extra data"),
+            Port("loud", (Kind("dataset"),), optional=True, quiet=False),
+        )
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            [Parameter("mode", ParamKind.CHOICE, "a", choices=["a", "b"])]
+        )
+
+    def visible_ports(self):
+        return ("extra",) if self.params["mode"].value == "b" else None
+
+    def output_kind(self) -> Kind:
+        return Kind("dataset")
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return inputs["x"]
+
+
+class TestQuietPorts:
+    """``Port.quiet`` resolution and the pin/unpin API (presentation
+    only: a quiet port never leaves ``Node.inputs``)."""
+
+    def test_resolves_to_optional_without_shadows_or_drives(self):
+        assert Port("p", (Kind("dataset"),), optional=True).quiet is True
+        assert Port("p", (Kind("dataset"),)).quiet is False
+        assert (
+            Port("p", (Kind("dataset"),), optional=True, shadows=("n",)).quiet is False
+        )
+        assert Port("p", (Kind("primitive", "number"),), drives="n").quiet is False
+
+    def test_explicit_false_overrides_the_default(self):
+        assert Port("p", (Kind("dataset"),), optional=True, quiet=False).quiet is False
+
+    def test_quiet_ports_stay_in_inputs_in_declaration_order(self):
+        node = _QuietStub()
+        assert list(node.inputs) == ["x", "extra", "loud"]
+        assert node.quiet_ports() == ("extra",)
+
+    def test_default_visible_ports_hook_is_none(self):
+        assert Unary().visible_ports() is None
+
+    def test_visible_ports_follows_the_hook(self):
+        node = _QuietStub()
+        assert node.visible_ports() is None
+        node.params.set("mode", "b")
+        assert node.visible_ports() == ("extra",)
+
+    def test_expose_and_unexpose_pin_without_touching_inputs(self):
+        node = _QuietStub()
+        assert node.is_exposed("extra") is False
+        assert node.expose_port("extra") is True
+        assert node.expose_port("extra") is False
+        assert node.is_exposed("extra") is True
+        assert list(node.inputs) == ["x", "extra", "loud"]
+        assert node.unexpose_port("extra") is True
+        assert node.unexpose_port("extra") is False
+        assert node.is_exposed("extra") is False
+        assert "extra" in node.inputs
+
+    def test_exposed_ports_include_pinned_quiet_ports(self):
+        node = _QuietStub()
+        assert node.exposed_ports == ()
+        node.expose_port("extra")
+        assert node.exposed_ports == ("extra",)
+
+    def test_a_non_quiet_fixed_port_still_cannot_be_exposed(self):
+        node = _QuietStub()
+        with pytest.raises(ValidationError):
+            node.expose_port("loud")
+
+    def test_quiet_port_groups(self):
+        node = _QuietStub()
+        (group,) = node.quiet_port_groups()
+        assert group.port == "extra"
+        assert group.params == ()
+        assert group.exposed is False
+        assert group.connected is False
+        assert group.label == "Extra"
+        assert group.doc == "Extra data"
+        node.expose_port("extra")
+        assert node.quiet_port_groups()[0].exposed is True
+
+    def test_port_groups_stay_catalog_only(self):
+        node = _QuietStub()
+        assert all(g.port != "extra" for g in node.port_groups())
 
 
 class TestApplyParamPorts:
@@ -1227,3 +1323,106 @@ class TestEngine:
 
     def test_subtype_default_none(self):
         assert Engine.subtype is None
+
+
+# ---------------------------------------------------------------------------
+# Port.resolves_component / Port.admits
+# ---------------------------------------------------------------------------
+
+
+class TestPortAdaptationFlags:
+    def test_resolves_component_defaults_false(self):
+        assert Port("x", (Kind("dataset"),)).resolves_component is False
+
+    def test_resolves_component_rejected_with_multi(self):
+        with pytest.raises(ValidationError, match="multi"):
+            Port("xs", (Kind("dataset"),), multi=True, resolves_component=True)
+
+    def test_admits_is_permissive_accepts_is_strict(self):
+        port = Port("n", (Kind("primitive", "number"),))
+        array = Kind("primitive", "array")
+        assert not port.accepts(array)
+        assert port.admits(array)
+        assert port.admits(Kind("dataset", "grid"))
+        assert not port.admits(Kind("primitive", "time"))
+        assert not port.admits(Kind("generator", "reader"))
+
+
+class TestResolvesComponentRegistry:
+    """Every registered node that interprets a component selection
+    itself flags its dataset-accepting ports."""
+
+    @staticmethod
+    def _nodes():
+        from _pva.base.nodes import (  # noqa: F401
+            constructors,
+            functions,
+            generators,
+            materializers,
+        )
+        from _pva.base.nodes.holders import EventHolderNode
+        from _pva.base.registries import NODE_REGISTRY
+
+        for type_name, spec in NODE_REGISTRY.items():
+            if not spec.menu_path or issubclass(spec.cls, EventHolderNode):
+                continue
+            yield type_name, spec.cls()
+
+    def test_selecting_nodes_flag_dataset_ports(self):
+        checked = 0
+        for type_name, node in self._nodes():
+            selects = False
+            for name in ("target", "component"):
+                if name in node.params:
+                    param = node.params[name]
+                    selects |= param.kind in (
+                        ParamKind.MULTICHOICE,
+                        ParamKind.CHOICE,
+                    )
+            if not selects:
+                continue
+            for port in node.inputs.values():
+                if port.multi:
+                    continue
+                if any(k.currency == "dataset" for k in port.accepted):
+                    checked += 1
+                    assert port.resolves_component, (type_name, port.name)
+        assert checked
+
+    def test_no_port_is_multi_and_resolving(self):
+        for type_name, node in self._nodes():
+            for port in node.inputs.values():
+                assert not (port.multi and port.resolves_component), (
+                    type_name,
+                    port.name,
+                )
+
+    def test_binary_and_conditional_ports_flagged(self):
+        from _pva.base.registries import NODE_REGISTRY
+
+        for type_name, node in self._nodes():
+            family = NODE_REGISTRY.get(type_name).family
+            if family != "functions":
+                continue
+            menu = NODE_REGISTRY.get(type_name).menu_path
+            if "Conditionals" in menu:
+                names = ("x", "operand", "replacement")
+            elif "Binary" in type_name or "Binary" in menu:
+                names = ("a", "b")
+            else:
+                continue
+            for name in names:
+                port = node.inputs.get(name)
+                if port is not None and any(
+                    k.currency == "dataset" for k in port.accepted
+                ):
+                    assert port.resolves_component, (type_name, name)
+
+    def test_resolving_ports_accept_a_dataset_kind(self):
+        for type_name, node in self._nodes():
+            for port in node.inputs.values():
+                if port.resolves_component:
+                    assert any(k.currency == "dataset" for k in port.accepted), (
+                        type_name,
+                        port.name,
+                    )

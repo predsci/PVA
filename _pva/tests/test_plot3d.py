@@ -140,7 +140,6 @@ def _camera_spec(**overrides):
         "node_id": 1,
         "position": None,
         "focal": None,
-        "up": None,
         "active": True,
     }
     fields.update(overrides)
@@ -215,7 +214,6 @@ class TestApplyCameraSpec:
             stub,
             _camera_spec(
                 position=(1.0, 0.0, 0.0),
-                up=(0.0, 1.0, 0.0),
                 focal=(2.0, 3.0, 4.0),
                 focus_mode="los",
                 los_view=(-1.0, 1.0, -1.0, 1.0),
@@ -226,9 +224,37 @@ class TestApplyCameraSpec:
         # Raw: no spherical_to_cartesian conversion -- the (r, t, p)
         # triples land verbatim.
         assert stub.camera.position == pytest.approx((1.0, 0.0, 0.0))
-        assert stub.camera.up == pytest.approx((0.0, 1.0, 0.0))
         assert stub.camera.focal_point == pytest.approx((2.0, 3.0, 4.0))
         assert calls == [None]
+
+    def test_apply_never_writes_camera_up(self):
+        from _pva.base.plot3d import apply_camera_spec
+
+        class _RecordingCamera(_StubCamera):
+            def __init__(self) -> None:
+                self.writes: list[str] = []
+                super().__init__()
+
+            def __setattr__(self, name, value):
+                if name != "writes" and hasattr(self, "writes"):
+                    self.writes.append(name)
+                object.__setattr__(self, name, value)
+
+        for frame in ("cartesian", "spherical"):
+            stub = _StubPlotter()
+            stub.camera = _RecordingCamera()
+            stub.camera.writes.clear()
+            apply_camera_spec(
+                stub,
+                _camera_spec(
+                    position=(2.0, 0.5, 0.5),
+                    focal=(1.0, 0.1, 0.2),
+                    p_angle=10.0,
+                ),
+                frame=frame,
+            )
+            assert "position" in stub.camera.writes
+            assert "up" not in stub.camera.writes
 
     def test_missing_letterbox_callback_still_applies(self):
         from _pva.base.plot3d import apply_camera_spec
@@ -599,7 +625,7 @@ class TestOffscreenViewportEndToEnd:
             "los = (-1.0, 1.0, -2.0, 1.6)\n"
             "viewport.apply_camera(\n"
             "    CameraSpec(\n"
-            "        node_id=1, position=None, focal=None, up=None, active=True,\n"
+            "        node_id=1, position=None, focal=None, active=True,\n"
             "        focus_mode='los', los_view=los,\n"
             "    )\n"
             ")\n"
@@ -611,7 +637,7 @@ class TestOffscreenViewportEndToEnd:
             "\n"
             "viewport.apply_camera(\n"
             "    CameraSpec(\n"
-            "        node_id=1, position=None, focal=None, up=None, active=True,\n"
+            "        node_id=1, position=None, focal=None, active=True,\n"
             "        focus_mode='explicit',\n"
             "    )\n"
             ")\n"
@@ -624,3 +650,332 @@ class TestOffscreenViewportEndToEnd:
         assert result.returncode == 0, result.stderr
         assert "OK" in result.stdout
         assert out_path.exists()
+
+
+# ---------------------------------------------------------------------------
+# scene_export -- glTF + sidecar, in a subprocess
+# ---------------------------------------------------------------------------
+
+
+class TestSceneExportEndToEnd:
+    def test_lines_carry_vertex_colors_and_volumes_are_skipped(self, tmp_path):
+        out_path = tmp_path / "scene.gltf"
+        script = (
+            "import json\n"
+            "import numpy as np\n"
+            "import pyvista as pv\n"
+            "from pathlib import Path\n"
+            "from _pva.base.plot3d import OffscreenPlot3d\n"
+            "from _pva.base.scene_export import export_scene\n"
+            "\n"
+            "pv.OFF_SCREEN = True\n"
+            "plotter = OffscreenPlot3d(frame='cartesian', window_size=(320, 240))\n"
+            "pts = np.column_stack([np.linspace(0, 1, 20)] * 3)\n"
+            "line = pv.lines_from_points(pts)\n"
+            "line['s'] = np.linspace(0.0, 1.0, line.n_points)\n"
+            "lines_actor = plotter.add_mesh(line, scalars='s', cmap='viridis',\n"
+            "                               line_width=3.0, show_scalar_bar=True)\n"
+            "image = pv.ImageData(dimensions=(8, 8, 8))\n"
+            "image['v'] = np.arange(512, dtype=float)\n"
+            "volume_actor = plotter.add_volume(image, scalars='v')\n"
+            "plotter.render()\n"
+            f"result = export_scene(plotter, Path({str(out_path)!r}),\n"
+            "    actors={1: lines_actor, 2: volume_actor}, titles={1: 'Lines', 2: 'Vol'})\n"
+            "assert [a['kind'] for a in result.actors] == ['lines'], result.actors\n"
+            "assert result.actors[0]['line_width'] == 3.0\n"
+            "assert [s['title'] for s in result.skipped] == ['Vol']\n"
+            "assert result.skipped[0]['exported'] is False\n"
+            "gltf = json.loads(Path(result.gltf).read_text())\n"
+            "assert len(gltf['meshes']) == 1, gltf['meshes']\n"
+            "assert 'COLOR_0' in gltf['meshes'][0]['primitives'][0]['attributes']\n"
+            "side = json.loads(result.sidecar.read_text())\n"
+            "assert side['skipped'][0]['kind'] == 'volume'\n"
+            "assert len(side['scalar_bars']) == 1\n"
+            "assert len(result.actors[0]['colormap']['samples']) == 32\n"
+            "assert result.actors[0]['colormap']['name'] == 'viridis'\n"
+            "print('OK')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "OK" in result.stdout
+
+
+    def test_cell_colors_become_vertex_colors(self, tmp_path):
+        out_path = tmp_path / "scene.gltf"
+        script = (
+            "import json\n"
+            "import numpy as np\n"
+            "import pyvista as pv\n"
+            "from pathlib import Path\n"
+            "from _pva.base.plot3d import OffscreenPlot3d\n"
+            "from _pva.base.scene_export import export_scene\n"
+            "\n"
+            "pv.OFF_SCREEN = True\n"
+            "plotter = OffscreenPlot3d(frame='cartesian', window_size=(320, 240))\n"
+            "a = pv.lines_from_points(np.column_stack([np.linspace(0, 1, 20)] * 3))\n"
+            "b = pv.lines_from_points(np.column_stack([np.linspace(1, 2, 20)] * 3))\n"
+            "lines = a.merge(b, merge_points=False)\n"
+            "assert lines.n_cells == 38 and lines.n_points == 40\n"
+            "colors = np.zeros((lines.n_cells, 3), dtype=np.uint8)\n"
+            "colors[:19] = (255, 0, 0)\n"
+            "colors[19:] = (0, 0, 255)\n"
+            "actor = plotter.add_mesh(lines, scalars=colors, rgb=True, preference='cell',\n"
+            "                         line_width=2.0)\n"
+            "assert actor.mapper.scalar_map_mode == 'cell'\n"
+            "plotter.render()\n"
+            f"result = export_scene(plotter, Path({str(out_path)!r}),\n"
+            "    actors={1: actor}, titles={1: 'Lines'})\n"
+            "assert result.actors[0]['kind'] == 'lines'\n"
+            "assert result.actors[0]['colormap'] is None\n"
+            "gltf = json.loads(Path(result.gltf).read_text())\n"
+            "prim = gltf['meshes'][0]['primitives'][0]\n"
+            "pos = gltf['accessors'][prim['attributes']['POSITION']]\n"
+            "col = gltf['accessors'][prim['attributes']['COLOR_0']]\n"
+            "assert col['count'] == pos['count'] == 40, (col, pos)\n"
+            "print('OK')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "OK" in result.stdout
+
+    def test_empty_actor_does_not_consume_an_index(self, tmp_path):
+        out_path = tmp_path / "scene.gltf"
+        script = (
+            "import json\n"
+            "import numpy as np\n"
+            "import pyvista as pv\n"
+            "from pathlib import Path\n"
+            "from _pva.base.plot3d import OffscreenPlot3d\n"
+            "from _pva.base.scene_export import export_scene\n"
+            "\n"
+            "pv.OFF_SCREEN = True\n"
+            "plotter = OffscreenPlot3d(frame='cartesian', window_size=(320, 240))\n"
+            "empty = pv.Actor(mapper=pv.DataSetMapper(dataset=pv.PolyData()))\n"
+            "plotter.add_actor(empty, name='empty')\n"
+            "pts = np.column_stack([np.linspace(0, 1, 20)] * 3)\n"
+            "src = pv.lines_from_points(pts)\n"
+            "src['s'] = np.linspace(0.0, 1.0, src.n_points)\n"
+            "colored = plotter.add_mesh(src, scalars='s', cmap='magma')\n"
+            "from vtkmodules.vtkFiltersCore import vtkCleanPolyData\n"
+            "pipe = vtkCleanPolyData()\n"
+            "pipe.SetInputData(src)\n"
+            "mapper = pv.DataSetMapper()\n"
+            "mapper.SetInputConnection(pipe.GetOutputPort())\n"
+            "connected = pv.Actor(mapper=mapper)\n"
+            "plotter.add_actor(connected, name='connected')\n"
+            "plotter.render()\n"
+            f"result = export_scene(plotter, Path({str(out_path)!r}),\n"
+            "    actors={1: empty, 2: colored, 3: connected},\n"
+            "    titles={1: 'Empty', 2: 'Colored', 3: 'Connected'})\n"
+            "assert [a['title'] for a in result.actors] == ['Colored', 'Connected']\n"
+            "assert [a['index'] for a in result.actors] == [0, 1]\n"
+            "assert result.actors[1]['kind'] == 'lines', result.actors[1]\n"
+            "assert result.actors[1]['n_cells'] > 0\n"
+            "assert [(s['title'], s['kind']) for s in result.skipped] == "
+            "[('Empty', 'empty')]\n"
+            "gltf = json.loads(Path(result.gltf).read_text())\n"
+            "assert len(gltf['meshes']) == 2, gltf['meshes']\n"
+            "assert 'COLOR_0' in gltf['meshes'][0]['primitives'][0]['attributes']\n"
+            "print('OK')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "OK" in result.stdout
+
+
+class TestSolidWithColors:
+    def test_solid_spec_with_colors_ships_uint8_rgba(self):
+        import numpy as np
+        from astropy import units as u
+
+        from _pva.base import GridDataset
+        from _pva.base.plot3d import render_call_arrays, render_call_kwargs
+        from _pva.base.render import RenderSpec
+
+        r = u.Quantity([1.0], u.R_sun)
+        t = u.Quantity([0.1, 0.2, 0.3], u.rad)
+        p = u.Quantity([0.1, 0.2], u.rad)
+        grid = GridDataset(r, t, p, {"v": u.Quantity(np.ones((1, 3, 2)), u.G)})
+        colors = np.tile([1.0, 0.5, 0.0, 0.25], (6, 1))
+        spec = RenderSpec(
+            1, "add_2d_slice", grid, solid=True, colors=colors, colors_on="points"
+        )
+        assert render_call_arrays(spec)[3] is None
+        kwargs = render_call_kwargs(spec, first_actor=False)
+        assert kwargs["scalars"].dtype == np.uint8
+        assert kwargs["scalars"].shape == (6, 4)
+        assert kwargs["rgb"] is True
+        assert kwargs["preference"] == "point"
+
+
+class _RecordingMeshMixin:
+    """A minimal ``PvaPlotMixin`` host: records the mesh every
+    ``add_mesh`` / ``add_composite`` call hands pyvista instead of
+    touching real VTK."""
+
+    def __init__(self, frame: str = "cartesian") -> None:
+        self.PLOTTER_FRAME = frame
+        self.added: list[object] = []
+
+    def add_mesh(self, mesh, *args, **kwargs):
+        self.added.append(mesh)
+        return "actor"
+
+    def add_composite(self, mesh, *args, **kwargs):
+        self.added.append(mesh)
+        return "actor", "mapper"
+
+
+def _rtp_polydata():
+    import numpy as np
+    import pyvista as pv
+
+    poly = pv.PolyData(np.column_stack([np.ones(4), np.linspace(0.2, 1.0, 4), np.linspace(0.5, 2.0, 4)]))
+    poly.user_dict.update(MESH_FRAME="spherical")
+    return poly
+
+
+class TestAddSurfaceDropsNonFinitePoints:
+    """``add_surface`` strips NaN-padded points (and their value samples)
+    before the reconstruction: VTK's Delaunay triangulation never
+    returns on NaN coordinates."""
+
+    def _stub(self):
+        from pyvisual.core.mixins import StackMeshMixin
+
+        from _pva.base.plot3d import PvaPlotMixin
+
+        class Stub(PvaPlotMixin, StackMeshMixin, _RecordingMeshMixin):
+            pass
+
+        return Stub("spherical")
+
+    @staticmethod
+    def _padded_lines():
+        """Four traces of six points, NaN-padded to unequal lengths,
+        in the FieldLines ``(M, N)`` layout (axis = 1)."""
+        import numpy as np
+
+        m, n = 4, 6
+        t = np.tile(np.linspace(0.4, 2.6, n), (m, 1))
+        p = np.tile(np.linspace(0.1, 1.5, m)[:, None], (1, n))
+        r = 1.0 + 0.1 * np.arange(m)[:, None] + 0.02 * np.arange(n)
+        data = np.arange(m * n, dtype=np.float64).reshape(m, n)
+        lengths = (6, 4, 5, 3)
+        for i, length in enumerate(lengths):
+            r[i, length:] = np.nan
+            t[i, length:] = np.nan
+            p[i, length:] = np.nan
+        return r, t, p, data, sum(lengths)
+
+    def test_only_finite_points_reach_the_reconstruction(self):
+        import numpy as np
+
+        r, t, p, data, kept = self._padded_lines()
+        stub = self._stub()
+        stub.add_surface(r, t, p, data, axis=1, dataid="integral", method="delaunay_2d")
+        mesh = stub.added[0]
+        assert mesh.n_points == kept
+        assert np.isfinite(mesh.points).all()
+        assert mesh.n_cells > 0
+        # Each kept point still carries its own sample, in the axis-moved
+        # order pyvisual itself ravels the stack in.
+        expected = np.moveaxis(data, 1, 0).ravel()[np.isfinite(np.moveaxis(r, 1, 0).ravel())]
+        assert np.array_equal(np.asarray(mesh["integral"]), expected)
+
+    def test_solid_color_path_has_no_value_array(self):
+        r, t, p, _data, kept = self._padded_lines()
+        stub = self._stub()
+        stub.add_surface(r, t, p, None, axis=1, method="delaunay_2d")
+        mesh = stub.added[0]
+        assert mesh.n_points == kept
+        assert list(mesh.point_data.keys()) == []
+
+    def test_finite_stack_is_unchanged(self):
+        import numpy as np
+
+        r, t, p, data, _kept = self._padded_lines()
+        r, t, p = (np.nan_to_num(a, nan=1.0) for a in (r, t, p))
+        stub = self._stub()
+        stub.add_surface(r, t, p, data, axis=1, method="delaunay_2d")
+        assert stub.added[0].n_points == r.size
+
+    def test_fewer_than_three_finite_points_is_refused(self):
+        import numpy as np
+        import pytest
+
+        r = np.full((2, 3), np.nan)
+        r[0, :2] = 1.0
+        t = np.where(np.isfinite(r), 0.5, np.nan)
+        p = np.where(np.isfinite(r), 0.5, np.nan)
+        stub = self._stub()
+        with pytest.raises(ValueError, match="three finite points"):
+            stub.add_surface(r, t, p, None, axis=1)
+        assert stub.added == []
+
+
+class TestAddMeshFrameStamp:
+    """A converted copy is re-stamped with the plotter frame, so re-adding
+    the rendered dataset (pyvista's picked-mesh highlight) is a no-op
+    transform rather than a second rtp -> xyz conversion."""
+
+    def _stub(self, frame="cartesian"):
+        from _pva.base.plot3d import PvaPlotMixin
+
+        class Stub(PvaPlotMixin, _RecordingMeshMixin):
+            pass
+
+        return Stub(frame)
+
+    def test_converted_copy_is_stamped_with_the_plotter_frame(self):
+        import numpy as np
+
+        stub = self._stub()
+        source = _rtp_polydata()
+        stub.add_mesh(source)
+        rendered = stub.added[0]
+        assert rendered is not source
+        assert rendered.user_dict["MESH_FRAME"] == "cartesian"
+        assert source.user_dict["MESH_FRAME"] == "spherical"
+        assert not np.allclose(rendered.points, source.points)
+        # Re-adding the rendered dataset (the highlight path) leaves it alone.
+        stub.add_mesh(rendered)
+        assert stub.added[1] is rendered
+
+    def test_no_transform_leaves_the_mesh_untouched(self):
+        stub = self._stub("spherical")
+        source = _rtp_polydata()
+        stub.add_mesh(source)
+        assert stub.added[0] is source
+        assert source.user_dict["MESH_FRAME"] == "spherical"
+
+    def test_composite_blocks_are_stamped(self):
+        import pyvista as pv
+
+        stub = self._stub()
+        blocks = pv.MultiBlock([_rtp_polydata(), _rtp_polydata()])
+        stub.add_composite(blocks)
+        rendered = stub.added[0]
+        assert [b.user_dict["MESH_FRAME"] for b in rendered] == ["cartesian", "cartesian"]
+        assert [b.user_dict["MESH_FRAME"] for b in blocks] == ["spherical", "spherical"]

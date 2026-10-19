@@ -21,10 +21,85 @@ from _pva.views.camera import CameraObserver, ObserverState
 _Orientation = namedtuple("_Orientation", ["p_angle"])
 
 
+class _StubCommand:
+    """A recording stand-in for ``vtkCommand``'s abort flag."""
+
+    def __init__(self) -> None:
+        self.abort = False
+
+    def AbortFlagOn(self) -> None:
+        self.abort = True
+
+
+class _StubRawInteractor:
+    """A recording stand-in for the raw ``vtkRenderWindowInteractor``:
+    ``AddObserver`` with priorities, and an ``InvokeEvent`` that runs
+    matching observers highest priority first (ties keep registration
+    order) and stops after the first whose command set its abort flag --
+    ``vtkObject::InvokeEvent``'s rule."""
+
+    def __init__(self) -> None:
+        self.added: list[tuple[str, float, int]] = []
+        self.removed: list[int] = []
+        self.invoked: list[str] = []
+        self._callbacks: dict[int, tuple[str, float, object]] = {}
+        self._commands: dict[int, _StubCommand] = {}
+        self._next_tag = 1
+
+    def AddObserver(self, event, callback, priority=0.0):
+        tag = self._next_tag
+        self._next_tag += 1
+        self.added.append((event, priority, tag))
+        self._callbacks[tag] = (event, priority, callback)
+        self._commands[tag] = _StubCommand()
+        return tag
+
+    def RemoveObserver(self, tag):
+        self.removed.append(tag)
+        self._callbacks.pop(tag, None)
+
+    def GetCommand(self, tag):
+        return self._commands[tag]
+
+    def InvokeEvent(self, event):
+        self.invoked.append(event)
+        matching = sorted(
+            (
+                (tag, priority, callback)
+                for tag, (name, priority, callback) in self._callbacks.items()
+                if name == event
+            ),
+            key=lambda item: -item[1],
+        )
+        for tag, _priority, callback in matching:
+            command = self._commands[tag]
+            command.abort = False
+            callback(self, event)
+            if command.abort:
+                break
+
+
+class _VtkIren:
+    """A real, windowless ``vtkRenderWindowInteractor`` behind the
+    ``add_observer``/``remove_observer`` wrapper surface."""
+
+    def __init__(self) -> None:
+        import vtk
+
+        self.interactor = vtk.vtkRenderWindowInteractor()
+
+    def add_observer(self, name, callback):
+        return self.interactor.AddObserver(name, lambda obj, event: callback(obj, event))
+
+    def remove_observer(self, tag):
+        self.interactor.RemoveObserver(tag)
+
+
 class _StubIren:
     """A recording stand-in for the plotter's VTK interactor."""
 
     def __init__(self) -> None:
+        self.interactor = _StubRawInteractor()
         self.added: list[tuple[str, object, int]] = []
         self.removed: list[int] = []
         self._next_id = 1
@@ -151,6 +226,9 @@ class _StubCamera:
         #: :func:`~_pva.base.observer.set_orientation`'s fallback target
         #: when the stub's ``p_angle`` reads as non-finite.
         self.roll = 0.0
+        self.view_angle = 30.0
+        self.parallel_projection = False
+        self.parallel_scale = 5.0
 
 
 class _NoMethodsStub:
@@ -177,6 +255,7 @@ class TestRead:
             p_angle=10.0,
             los_view=(1.0, 2.0, 3.0, 4.0),
             fov_rmin=los_to_rmin((1.0, 2.0, 3.0, 4.0), 1.0),
+            view_angle=30.0,
         )
 
     def test_fov_rmin_is_derived_via_los_to_rmin(self):
@@ -188,6 +267,17 @@ class TestRead:
 
     def test_none_with_no_plotter(self):
         assert CameraObserver().read() is None
+
+    def test_reads_view_angle(self):
+        stub = _StubPlotter()
+        stub.camera.view_angle = 42.5
+        assert CameraObserver(stub).read().view_angle == 42.5
+
+    def test_raises_when_view_angle_is_nan(self):
+        stub = _StubPlotter()
+        stub.camera.view_angle = math.nan
+        with pytest.raises(ValueError, match="degenerate"):
+            CameraObserver(stub).read()
 
     def test_raises_when_p_angle_is_nan(self):
         stub = _StubPlotter()
@@ -215,6 +305,7 @@ class TestApplyPose:
             p_angle=45.0,
             los_view=(-1.0, 1.0, -1.0, 1.0),
             fov_rmin=2.0,
+            view_angle=30.0,
         )
         observer.apply_pose(state)
         assert stub.calls == ["position", "viewup", "focus", "orientation", "render"]
@@ -226,7 +317,7 @@ class TestApplyPose:
 
     def test_no_plotter_returns_false(self):
         state = ObserverState(
-            (1, 0, 0), (0, 0, 0), (0, 0, 1), 0.0, (-1, 1, -1, 1), 2.0
+            (1, 0, 0), (0, 0, 0), (0, 0, 1), 0.0, (-1, 1, -1, 1), 2.0, 30.0
         )
         assert CameraObserver().apply_pose(state) is False
 
@@ -240,6 +331,7 @@ class TestApplyPose:
             p_angle=0.0,
             los_view=(-1.0, 1.0, -1.0, 1.0),
             fov_rmin=2.0,
+            view_angle=30.0,
         )
         with pytest.raises(ValueError, match="polar axis"):
             observer.apply_pose(state)
@@ -283,6 +375,7 @@ class TestApplyState:
             "p_angle": 45.0,
             "los_view": (-1.0, 1.0, -1.0, 1.0),
             "fov_rmin": 2.0,
+            "view_angle": 30.0,
         }
         fields.update(overrides)
         return ObserverState(**fields)
@@ -295,6 +388,34 @@ class TestApplyState:
         assert stub.observer_focus == (0.0, 0.0, 0.0)
         assert stub.fixed_solar_north_added == 0
         assert stub.trackball_style_calls == 1  # set_solar_north(False), always called
+
+    def test_explicit_sets_view_angle(self):
+        stub = _StubPlotter()
+        CameraObserver(stub).apply_state(
+            self._state(view_angle=12.5), focus_mode="explicit", solar_north=False
+        )
+        assert stub.camera.view_angle == 12.5
+        assert stub.calls == ["position", "viewup", "focus", "orientation", "render"]
+
+    def test_los_mode_does_not_write_view_angle_directly(self):
+        stub = _StubPlotter()
+        CameraObserver(stub).apply_state(
+            self._state(view_angle=12.5, los_view=(-2.0, 2.0, -3.0, 3.0)),
+            focus_mode="los",
+            solar_north=False,
+        )
+        # The stub's LOS setter leaves it; a live plotter writes |y1 - y0|.
+        assert stub.camera.view_angle == 30.0
+
+    def test_fov_mode_does_not_write_view_angle_directly(self):
+        stub = _StubPlotter()
+        stub._position = (10.0, 0.5, 0.0)
+        CameraObserver(stub).apply_state(
+            self._state(view_angle=12.5, position=(10.0, 0.5, 0.0), fov_rmin=4.0),
+            focus_mode="fov",
+            solar_north=False,
+        )
+        assert stub.camera.view_angle == 30.0
 
     def test_los_mode_call_order_and_value(self):
         stub = _StubPlotter()
@@ -445,6 +566,7 @@ class TestSphericalFrame:
             p_angle=0.0,
             los_view=(-1.0, 1.0, -1.0, 1.0),
             fov_rmin=2.0,
+            view_angle=30.0,
         )
         observer.apply_pose(state)
         assert stub.camera.position == (1.0, 2.0, 3.0)
@@ -466,6 +588,7 @@ class TestSphericalFrame:
             p_angle=0.0,
             los_view=(-1.0, 1.0, -1.0, 1.0),
             fov_rmin=2.0,
+            view_angle=30.0,
         )
         # "los" would normally need real solar-frame LOS math -- on a
         # spherical viewport it is silently ignored (no exception), and
@@ -490,10 +613,28 @@ class TestSphericalFrame:
             p_angle=0.0,
             los_view=(-1.0, 1.0, -1.0, 1.0),
             fov_rmin=2.0,
+            view_angle=30.0,
         )
         observer.apply_state(state, focus_mode="explicit", solar_north=False)
         assert stub.camera.position == (1.0, 2.0, 3.0)
         assert stub.camera.focal_point == (1.0, 2.0, 3.0)
+
+    def test_apply_state_writes_the_raw_view_angle(self):
+        stub = _StubPlotter()
+        observer = CameraObserver()
+        observer.set_plotter(stub, frame="spherical")
+        state = ObserverState(
+            position=(1.0, 2.0, 3.0),
+            focus=(4.0, 5.0, 6.0),
+            viewup=(0.0, 0.0, 1.0),
+            p_angle=0.0,
+            los_view=(-1.0, 1.0, -1.0, 1.0),
+            fov_rmin=2.0,
+            view_angle=12.5,
+        )
+        observer.apply_state(state, focus_mode="explicit", solar_north=False)
+        assert stub.camera.view_angle == 12.5
+        assert stub.calls == ["render"]
 
     def test_default_frame_is_still_cartesian(self):
         """Regression guard: omitting ``frame=`` on ``set_plotter``
@@ -562,6 +703,7 @@ class TestLetterbox:
             "p_angle": 45.0,
             "los_view": (-1.0, 1.0, -1.0, 1.0),
             "fov_rmin": 2.0,
+            "view_angle": 30.0,
         }
         fields.update(overrides)
         return ObserverState(**fields)
@@ -720,9 +862,237 @@ class TestOverlayRemoved:
         assert not hasattr(observer, "_detach_overlay")
 
 
+class TestWheelMode:
+    @staticmethod
+    def _bound():
+        stub = _StubPlotter()
+        observer = CameraObserver(stub)
+        return stub, observer, stub.iren.interactor
+
+    @staticmethod
+    def _wheel(raw):
+        # The priority-1.0 registrations only (the relay pair is 0.0).
+        return [(e, p) for e, p, _t in raw.added if p == 1.0]
+
+    def test_default_is_dolly_with_no_priority_one_observers(self):
+        _s, observer, raw = self._bound()
+        assert observer.wheel_mode == "dolly"
+        assert self._wheel(raw) == []
+
+    def test_view_angle_installs_two_priority_one_observers(self):
+        _s, observer, raw = self._bound()
+        assert observer.set_wheel_mode("view_angle") is True
+        assert observer.wheel_mode == "view_angle"
+        assert self._wheel(raw) == [
+            ("MouseWheelForwardEvent", 1.0),
+            ("MouseWheelBackwardEvent", 1.0),
+        ]
+
+    def test_setting_view_angle_twice_installs_once(self):
+        _s, observer, raw = self._bound()
+        observer.set_wheel_mode("view_angle")
+        observer.set_wheel_mode("view_angle")
+        assert len(self._wheel(raw)) == 2
+
+    def test_forward_narrows_aborts_renders_and_ends_the_interaction(self):
+        stub, observer, raw = self._bound()
+        observer.set_wheel_mode("view_angle")
+        low: list[str] = []
+        raw.AddObserver("MouseWheelForwardEvent", lambda o, e: low.append(e), 0.0)
+        raw.InvokeEvent("MouseWheelForwardEvent")
+        assert stub.camera.view_angle == pytest.approx(30.0 / 1.1)
+        assert stub.camera.position == (11.0, 12.0, 13.0)
+        assert low == []
+        assert stub.render_calls == 1
+        assert raw.invoked == ["MouseWheelForwardEvent", "EndInteractionEvent"]
+
+    def test_backward_widens(self):
+        stub, observer, raw = self._bound()
+        observer.set_wheel_mode("view_angle")
+        raw.InvokeEvent("MouseWheelBackwardEvent")
+        assert stub.camera.view_angle == pytest.approx(33.0)
+
+    def test_clamps_to_the_limits(self):
+        stub, observer, raw = self._bound()
+        observer.set_wheel_mode("view_angle")
+        stub.camera.view_angle = 169.0
+        raw.InvokeEvent("MouseWheelBackwardEvent")
+        assert stub.camera.view_angle == 170.0
+        stub.camera.view_angle = 1.05
+        raw.InvokeEvent("MouseWheelForwardEvent")
+        assert stub.camera.view_angle == 1.0
+
+    def test_parallel_projection_scales_parallel_scale_instead(self):
+        stub, observer, raw = self._bound()
+        observer.set_wheel_mode("view_angle")
+        stub.camera.parallel_projection = True
+        raw.InvokeEvent("MouseWheelForwardEvent")
+        assert stub.camera.parallel_scale == pytest.approx(5.0 / 1.1)
+        assert stub.camera.view_angle == 30.0
+
+    def test_dolly_removes_both_and_restores_the_default_path(self):
+        stub, observer, raw = self._bound()
+        observer.set_wheel_mode("view_angle")
+        tags = [t for _e, p, t in raw.added if p == 1.0]
+        assert observer.set_wheel_mode("dolly") is True
+        assert raw.removed == tags
+        assert observer.wheel_mode == "dolly"
+        raw.InvokeEvent("MouseWheelForwardEvent")
+        assert stub.camera.view_angle == 30.0
+
+    def test_dolly_when_already_dolly_returns_false(self):
+        assert CameraObserver(_StubPlotter()).set_wheel_mode("dolly") is False
+
+    def test_unknown_mode_raises(self):
+        with pytest.raises(ValueError, match="wheel mode"):
+            CameraObserver(_StubPlotter()).set_wheel_mode("zoom")
+
+    def test_set_plotter_detaches_from_the_old_plotter_and_resets_to_dolly(self):
+        old, new = _StubPlotter(), _StubPlotter()
+        observer = CameraObserver(old)
+        observer.set_wheel_mode("view_angle")
+        tags = [t for _e, p, t in old.iren.interactor.added if p == 1.0]
+        observer.set_plotter(new)
+        assert old.iren.interactor.removed[:2] == tags
+        assert observer.wheel_mode == "dolly"
+        assert self._wheel(new.iren.interactor) == []
+
+    def test_missing_raw_interactor_degrades_to_false_but_remembers(self):
+        stub = _StubPlotter()
+        del stub.iren.interactor
+        observer = CameraObserver(stub)
+        assert observer.set_wheel_mode("view_angle") is False
+        assert observer.wheel_mode == "view_angle"
+
+    def test_no_plotter_degrades_to_false(self):
+        assert CameraObserver().set_wheel_mode("view_angle") is False
+        assert CameraObserver().zoom_view_angle(1.1) is False
+
+
+class TestWheelRelay:
+    def test_relay_pair_installed_at_priority_minus_one_on_bind(self):
+        stub = _StubPlotter()
+        CameraObserver(stub)
+        assert [(e, p) for e, p, _t in stub.iren.interactor.added] == [
+            ("MouseWheelForwardEvent", -1.0),
+            ("MouseWheelBackwardEvent", -1.0),
+        ]
+
+    def test_wheel_with_solar_north_on_ends_the_interaction(self):
+        stub = _StubPlotter()
+        observer = CameraObserver(stub)
+        raw = stub.iren.interactor
+        observer.set_solar_north(True)
+        raw.InvokeEvent("MouseWheelBackwardEvent")
+        assert raw.invoked == ["MouseWheelBackwardEvent", "EndInteractionEvent"]
+
+    def test_wheel_with_solar_north_off_is_passive(self):
+        stub = _StubPlotter()
+        CameraObserver(stub)
+        raw = stub.iren.interactor
+        raw.InvokeEvent("MouseWheelForwardEvent")
+        assert raw.invoked == ["MouseWheelForwardEvent"]
+
+    def test_view_angle_mode_with_solar_north_ends_the_interaction_once(self):
+        stub = _StubPlotter()
+        observer = CameraObserver(stub)
+        raw = stub.iren.interactor
+        observer.set_solar_north(True)
+        observer.set_wheel_mode("view_angle")
+        raw.InvokeEvent("MouseWheelForwardEvent")
+        assert raw.invoked.count("EndInteractionEvent") == 1
+
+    def test_set_plotter_moves_the_relay(self):
+        old, new = _StubPlotter(), _StubPlotter()
+        observer = CameraObserver(old)
+        relay = [t for _e, p, t in old.iren.interactor.added if p == -1.0]
+        observer.set_plotter(new)
+        assert old.iren.interactor.removed == relay
+        assert [(e, p) for e, p, _t in new.iren.interactor.added] == [
+            ("MouseWheelForwardEvent", -1.0),
+            ("MouseWheelBackwardEvent", -1.0),
+        ]
+
+
+class TestWheelModeRealVtk:
+    """A real, windowless ``vtkRenderWindowInteractor``
+    (``test_viewport.py::TestSuppressCharEvents``' pattern)."""
+
+    @staticmethod
+    def _bound():
+        pytest.importorskip("vtk")
+        stub = _StubPlotter()
+        stub.iren = _VtkIren()
+        observer = CameraObserver(stub)
+        return stub, observer, stub.iren.interactor
+
+    def test_priority_one_abort_swallows_a_lower_observer_and_follow_fires_once(self):
+        _stub, observer, raw = self._bound()
+        seen: list[ObserverState] = []
+        observer.set_follow(True, seen.append)
+        observer.set_wheel_mode("view_angle")
+        low: list[str] = []
+        raw.AddObserver("MouseWheelForwardEvent", lambda o, e: low.append(e), 0.0)
+        raw.InvokeEvent("MouseWheelForwardEvent")
+        assert low == []
+        assert len(seen) == 1
+        assert seen[0].view_angle == pytest.approx(30.0 / 1.1)
+
+    def test_survives_an_interactor_style_swap(self):
+        import vtk
+
+        stub, observer, raw = self._bound()
+        observer.set_wheel_mode("view_angle")
+        raw.SetInteractorStyle(vtk.vtkInteractorStyleTerrain())
+        raw.InvokeEvent("MouseWheelForwardEvent")
+        assert stub.camera.view_angle == pytest.approx(30.0 / 1.1)
+
+    def test_dolly_mode_leaves_the_angle_alone(self):
+        stub, observer, raw = self._bound()
+        observer.set_wheel_mode("view_angle")
+        observer.set_wheel_mode("dolly")
+        raw.InvokeEvent("MouseWheelForwardEvent")
+        assert stub.camera.view_angle == 30.0
+
+    def test_terrain_relay_fires_after_the_style_dolly(self):
+        import vtk
+
+        stub, observer, raw = self._bound()
+
+        def _install_terrain(_p_angle=0):
+            style = vtk.vtkInteractorStyleTerrain()
+            raw.SetInteractorStyle(style)
+
+            def _dolly(_obj, _event):
+                stub._position = tuple(2 * c for c in stub._position)
+
+            style.AddObserver("MouseWheelBackwardEvent", _dolly)
+
+        stub.add_fixed_solar_north_observer = _install_terrain
+        seen: list[ObserverState] = []
+        observer.set_follow(True, seen.append)
+        observer.set_solar_north(True)
+        raw.InvokeEvent("MouseWheelBackwardEvent")
+        assert len(seen) == 1
+        assert seen[0].position == (2.0, 4.0, 6.0)  # the post-dolly pose
+
+    def test_terrain_relay_fires_follow_with_solar_north_on(self):
+        _stub, observer, raw = self._bound()
+        seen: list[ObserverState] = []
+        observer.set_follow(True, seen.append)
+        observer.set_solar_north(True)
+        raw.InvokeEvent("MouseWheelBackwardEvent")
+        assert len(seen) == 1
+        observer.set_solar_north(False)
+        raw.InvokeEvent("MouseWheelBackwardEvent")
+        assert len(seen) == 1
+
+
 class TestMissingMethodsDegradeGracefully:
     def test_calls_return_false_without_raising(self):
         observer = CameraObserver(_NoMethodsStub())
         assert observer.set_solar_north(True) is False
         assert observer.set_solar_north(False) is False
         assert observer.set_follow(True, lambda *_args: None) is False
+        assert observer.set_wheel_mode("view_angle") is False
+        assert observer.zoom_view_angle(1.1) is False

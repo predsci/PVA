@@ -8,11 +8,10 @@ import numpy as np
 import pytest
 
 from _pva.base import Array, Graph, SessionError, ValidationError
-from _pva.base.datafiles import DATASET_LABELS
+from _pva.base.datafiles import DATASET_LABELS, catalog
+from _pva.base.fileversion import compatible
 from _pva.base.nodes.generators import TracerNode
 from _pva.base.nodes.readers import (
-    Custom3DFileNode,
-    HDF1DFileNode,
     MASFileNode,
     POT3DFileNode,
 )
@@ -132,7 +131,6 @@ class TestStockGroups:
         tree = stock_groups()
         assert [name for name, _ in tree.entries] == []
         assert [name for name, _ in tree.folders] == [
-            "Fields",
             "Interactivity",
             "Maps",
             "Readers",
@@ -141,65 +139,44 @@ class TestStockGroups:
             "Surfaces",
             "Tracing",
         ]
-        fields = tree.folders[0][1]
-        assert [name for name, _ in fields.entries] == [
-            "Dipole Null Points",
-            "J over B",
-            "Null Points",
-        ]
-        interactivity = tree.folders[1][1]
+        interactivity = tree.folders[0][1]
         assert [name for name, _ in interactivity.entries] == [
+            "Pick Line",
             "Pick to Trace",
-            "Pick to Volume",
-            "Spline Builder",
         ]
-        maps = tree.folders[2][1]
+        maps = tree.folders[1][1]
         assert [name for name, _ in maps.entries] == ["Coronal Hole Map"]
-        readers = tree.folders[3][1]
+        readers = tree.folders[2][1]
         assert [name for name, _ in readers.entries] == [
-            "Custom Reader",
-            "Geometry File Reader",
-            "HDF 1D Reader",
             "MAS Reader",
             "POT3D Reader",
-            "Table DAT Reader",
         ]
-        slices = tree.folders[4][1]
+        slices = tree.folders[3][1]
         assert [name for name, _ in slices.entries] == [
             "Phi Slice (Scaled)",
-            "Phi Slice (Value)",
             "Radial Slice",
             "Radial Slice (Value)",
             "Theta Slice (Scaled)",
-            "Theta Slice (Value)",
         ]
-        spacecraft = tree.folders[5][1]
-        assert [name for name, _ in spacecraft.entries] == [
-            "Ephemeris",
-            "In Situ Data",
-        ]
-        surfaces = tree.folders[6][1]
+        spacecraft = tree.folders[4][1]
+        assert [name for name, _ in spacecraft.entries] == ["Ephemeris"]
+        surfaces = tree.folders[5][1]
         assert [name for name, _ in surfaces.entries] == [
             "Current Sheet",
             "Isosurfaces",
-            "Null Points (Isosurfaces)",
-            "Sampled Current Sheet",
-            "Thomson Sphere",
         ]
-        tracing = tree.folders[7][1]
+        tracing = tree.folders[6][1]
         assert [name for name, _ in tracing.entries] == [
             "Inter-Domain Trace",
-            "Trace Backward",
             "Trace Forward",
             "Trace Forward & Backward",
         ]
+        assert len(tree.flat()) == 15
         for path in tree.flat().values():
             assert path.suffix == TEMPLATE_EXTENSION
 
     def test_every_stock_template_is_current_version(self):
         import yaml
-
-        import _pva
 
         tree = stock_groups()
         paths = tree.flat().values()
@@ -210,20 +187,22 @@ class TestStockGroups:
             # would raise SessionError before this line.
             load_template(path)
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-            assert doc["version"] == _pva.__version__
+            assert compatible(doc["version"])
 
     #: Stock groups whose reader is deliberately left pointed at a blank
     #: ``path`` for the user to fill in (SCHEMA, "bring your own file") --
     #: exempted from the psi-data-utils pin below, on the strength of the
     #: group's own name/note text documenting the expected columns.
-    _BYO_STOCK_GROUPS: tuple[str, ...] = ("Readers / Table DAT Reader",)
+    _BYO_STOCK_GROUPS: tuple[str, ...] = ()
 
     def test_every_stock_group_reader_is_psi_pinned(self):
         """Every stock group's Reader node(s) are pinned to a
         psi-data-utils dataset/file pair (the former File primitive's
         source/dataset/file surface is folded directly into each
         Reader) -- ``dataset`` is one of :data:`DATASET_LABELS`'s
-        values, and neither ``dataset`` nor ``file`` is blank -- except
+        values, and neither ``dataset`` nor ``file`` is blank (a
+        ``psi-data-utils-run`` reader instead pins ``dataset`` and a
+        non-empty ``quantities`` with no path) -- except
         a bring-your-own-file group (:attr:`_BYO_STOCK_GROUPS`), whose
         reader instead ships ``source: path`` with a blank ``path`` and
         the word "path" in its own name or note text."""
@@ -247,6 +226,16 @@ class TestStockGroups:
                         f"{path}: bring-your-own-file group needs the word "
                         "'path' in its name or note text"
                     )
+                    continue
+                if params.get("source") == "psi-data-utils-run":
+                    assert params.get("dataset") in catalog().run_datasets(
+                        "{var}{seq:03d}.h5"
+                    ), path
+                    assert params.get("quantities"), (
+                        f"{path}: {node.type} has no quantities"
+                    )
+                    assert not params.get("path"), path
+                    assert not params.get("directory"), path
                     continue
                 assert params.get("source") == "psi-data-utils", path
                 dataset = params.get("dataset")
@@ -282,10 +271,8 @@ class TestStockGroups:
     @pytest.mark.parametrize(
         "label, node_cls",
         [
-            ("Readers / HDF 1D Reader", HDF1DFileNode),
             ("Readers / MAS Reader", MASFileNode),
             ("Readers / POT3D Reader", POT3DFileNode),
-            ("Readers / Custom Reader", Custom3DFileNode),
         ],
     )
     def test_reader_template_loads_and_instantiates(self, label, node_cls):
@@ -308,8 +295,8 @@ class TestStockGroups:
         assert all(n.input_side == "left" for n in tmpl.nodes)
         assert all(n.output_side == "right" for n in tmpl.nodes)
 
-    @pytest.mark.parametrize("direction", ["Forward", "Backward"])
-    def test_trace_loads_and_instantiates(self, direction):
+    def test_trace_loads_and_instantiates(self):
+        direction = "Forward"
         # A tracer-only File (no other consumer) converts in
         # place to `type: MAS File` (the stock rewrite script) -- the
         # three field sources are MASFileNode directly, no separate
@@ -331,13 +318,14 @@ class TestStockGroups:
         ]
         # The coronal trace ships polarity line values and the Plot's
         # matching polarity coloring (PlotNode.evaluate requires both).
-        # Forward launches at the inner boundary, backward at the outer.
-        assert (
-            nodes[4].params["r"].value == {"Forward": 1.0, "Backward": 30.0}[direction]
-        )
+        # Forward launches at the inner boundary.
+        assert nodes[4].params["r"].value == 1.0
         assert nodes[4].params["values"].value == "polarity"
-        assert nodes[4].params["r0"].value == 1.0
-        assert nodes[4].params["r1"].value == 30.0
+        # The polarity boundaries are never pinned: they derive from the
+        # wired Tracer's main mesh (PSI_rsun) at refresh time.
+        assert nodes[4].params["r0"].value is None
+        assert nodes[4].params["r1"].value is None
+        assert nodes[4].params["r0"].unit == "PSI_rsun"
         assert nodes[5].params["form"].value == "splines"
         assert nodes[5].params["fieldlines"].value is True
         assert nodes[5].params["polarity"].value is True
@@ -362,11 +350,13 @@ class TestStockGroups:
         plot = next(n for n in nodes if n.type_name == "Plot")
         assert trace.params["r"].value == 1.0
         assert trace.params["values"].value == "polarity"
-        # r0 = coronal inner radius, r1 = the heliospheric outer radius
-        # of the standard MAS runs (~1.1 AU); atol 1 R_sun at those shells.
-        assert trace.params["r0"].value == 1.0
-        assert trace.params["r1"].value == 236.0
+        # r0/r1 are never pinned (derived from the coronal inner / the
+        # heliospheric outer main-mesh radius, PSI_rsun); atol 1 PSI_rsun
+        # at those shells.
+        assert trace.params["r0"].value is None
+        assert trace.params["r1"].value is None
         assert trace.params["atol"].value == 1.0
+        assert trace.params["atol"].unit == "PSI_rsun"
         assert trace.params["r_interface"].value == 30.0
         assert plot.params["form"].value == "splines"
         assert plot.params["fieldlines"].value is True
@@ -395,6 +385,50 @@ class TestTemplateFromGraph:
         graph.add_node(a)
         graph.add_node(b)
         return graph, a, b
+
+    def test_pinned_quiet_port_survives_a_template_round_trip(self):
+        from _pva.base.nodes.leaves import PlotNode
+
+        graph = Graph()
+        plot = PlotNode()
+        graph.add_node(plot)
+        graph.expose_port(plot.id, "colors")
+        tmpl = template_from_graph(graph, [plot.id], "Pinned")
+        assert tmpl.nodes[0].exposed == ("colors",)
+        nodes, _edges, _groups = instantiate_template(tmpl)
+        (clone,) = nodes
+        assert clone.is_exposed("colors")
+
+    def test_per_port_sides_survive_a_template_round_trip(self, tmp_path: Path):
+        from _pva.base.nodes.functions.conditionals import ApplyNode
+
+        graph = Graph()
+        node = ApplyNode()
+        node.set_port_side("operand", "top")
+        graph.add_node(node)
+        tmpl = template_from_graph(graph, [node.id], "Sides")
+        assert tmpl.nodes[0].port_sides == {"operand": "top"}
+
+        doc = template_to_doc(tmpl)
+        assert doc["nodes"][0]["port_sides"] == {"operand": "top"}
+        assert doc["nodes"][0]["ports"] == {"inputs": "left", "outputs": "right"}
+
+        path = save_template(tmpl, tmp_path)
+        loaded = load_template(path)
+        assert loaded.nodes[0].port_sides == {"operand": "top"}
+        (clone,), _edges, _groups = instantiate_template(loaded)
+        assert clone.effective_input_side("operand") == "top"
+        assert clone.effective_input_side("x") == "left"
+
+    def test_template_without_overrides_has_no_port_sides_key(self):
+        graph = Graph()
+        from _pva.base.nodes.functions.conditionals import ApplyNode
+
+        node = ApplyNode()
+        graph.add_node(node)
+        tmpl = template_from_graph(graph, [node.id], "Plain")
+        assert tmpl.nodes[0].port_sides is None
+        assert "port_sides" not in template_to_doc(tmpl)["nodes"][0]
 
     def test_relative_positions(self):
         graph, a, b = self._wired_pair()
@@ -827,6 +861,51 @@ class TestSymmetricTemplates:
 
 
 # ---------------------------------------------------------------------------
+# Framed position VECTORs
+# ---------------------------------------------------------------------------
+
+
+class TestFrameTemplates:
+    def test_template_round_trips_frames_and_display_units(self):
+        import yaml
+
+        from _pva.base.nodes.shapes import SphereNode
+
+        graph = Graph()
+        node = SphereNode()
+        node.params["center"].set_frame("latlon")
+        node.params["center"].set_display_units((None, "rad", None))
+        graph.add_node(node)
+        tmpl = template_from_graph(graph, [node.id], "Framed")
+        assert tmpl.nodes[0].frames == {"center": "latlon"}
+        assert tmpl.nodes[0].display_units == {"center": [None, "rad", None]}
+
+        doc = template_to_doc(tmpl)
+        assert doc["nodes"][0]["frames"] == {"center": "latlon"}
+        text = yaml.safe_dump(
+            doc, sort_keys=False, default_flow_style=False, allow_unicode=True
+        )
+        restored = template_from_doc(yaml.safe_load(text))
+        assert restored == tmpl
+
+        nodes, _, _ = instantiate_template(restored)
+        center = nodes[0].params["center"]
+        assert center.frame == "latlon"
+        assert center.display_units == (None, "rad", None)
+
+    def test_template_omits_default_frame_keys(self):
+        from _pva.base.nodes.shapes import SphereNode
+
+        graph = Graph()
+        node = SphereNode()
+        graph.add_node(node)
+        tmpl = template_from_graph(graph, [node.id], "Plain")
+        doc = template_to_doc(tmpl)
+        assert "frames" not in doc["nodes"][0]
+        assert "display_units" not in doc["nodes"][0]
+
+
+# ---------------------------------------------------------------------------
 # Document (de)serialization: version / malformed -> SessionError
 # ---------------------------------------------------------------------------
 
@@ -857,14 +936,27 @@ class TestTemplateFromDoc:
         with pytest.raises(SessionError, match="top level must be a mapping"):
             template_from_doc([1, 2, 3])
 
-    def test_wrong_minor_version_refused(self):
+    def test_newer_minor_version_refused(self):
         doc = self._valid_doc()
-        doc["version"] = "0.2.0"
+        doc["version"] = "1.99.0"
         with pytest.raises(SessionError) as excinfo:
             template_from_doc(doc)
         message = str(excinfo.value)
-        assert "0.2.0" in message
+        assert "1.99.0" in message
         assert TEMPLATE_VERSION in message
+
+    def test_template_without_route_keys_loads(self):
+        doc = self._valid_doc()
+        assert all("route" not in edge for edge in doc["edges"])
+        assert template_from_doc(doc).name == "T"
+
+    def test_older_minor_version_loads(self):
+        doc = self._valid_doc()
+        major, minor, _ = TEMPLATE_VERSION.split(".")
+        if int(minor) == 0:
+            pytest.skip("format minor is 0; no older minor exists")
+        doc["version"] = f"{major}.{int(minor) - 1}.0"
+        assert template_from_doc(doc).name == "T"
 
     def test_integer_version_refused(self):
         doc = self._valid_doc()
@@ -1258,6 +1350,20 @@ class TestSaveLoad:
         loaded = load_template(path)
         assert loaded == tmpl
 
+    def test_integer_vector_round_trip(self, tmp_path: Path):
+        import yaml
+        from _pva.base.nodes.primitives import IntegerVectorNode
+
+        graph = Graph()
+        node = IntegerVectorNode()
+        graph.add_node(node)
+        tmpl = template_from_graph(graph, [node.id], name="IV")
+        assert tmpl.nodes[0].type == "Integer Vector"
+        path = save_template(tmpl, tmp_path)
+        entry = yaml.safe_load(path.read_text(encoding="utf-8"))["nodes"][0]
+        assert (entry["type"], entry["dtype"]) == ("Vector", "integer")
+        assert load_template(path) == tmpl
+
     def test_load_missing_file(self, tmp_path: Path):
         with pytest.raises(SessionError, match="cannot read"):
             load_template(tmp_path / "absent.pyvt")
@@ -1506,3 +1612,60 @@ class TestDeleteTemplate:
         path = _saved(directory)
         delete_template(path)
         assert not path.exists()
+
+
+class TestOpacityFunctionTemplates:
+    @staticmethod
+    def _ramp(name: str = "ramp"):
+        from _pva.base.opacity_functions import OpacityFunction
+
+        return OpacityFunction(name, ((0.0, 0.0), (1.0, 1.0)), "step")
+
+    @staticmethod
+    def _graph():
+        from _pva.base.nodes.leaves import PlotNode
+
+        graph = Graph()
+        plot = PlotNode()
+        plot.params.set("opacity", "@ramp")
+        graph.add_node(plot)
+        return graph, plot
+
+    def test_snapshot_embeds_the_referenced_function(self):
+        from _pva.base.opacity_functions import OpacityFunctions, set_library
+
+        set_library(OpacityFunctions([self._ramp()], autosave=False))
+        graph, plot = self._graph()
+        tmpl = template_from_graph(graph, [plot.id], "T")
+        assert tmpl.opacity_functions == (self._ramp(),)
+        doc = template_to_doc(tmpl)
+        assert [e["name"] for e in doc["opacity_functions"]] == ["ramp"]
+        assert template_from_doc(doc) == tmpl
+
+    def test_missing_key_is_tolerated_and_empty(self):
+        doc = TestTemplateFromDoc()._valid_doc()
+        assert template_from_doc(doc).opacity_functions == ()
+
+    def test_bad_entry_is_refused(self):
+        doc = TestTemplateFromDoc()._valid_doc()
+        doc["opacity_functions"] = [{"name": "x"}]
+        with pytest.raises(SessionError, match=r"opacity_functions\[0\]"):
+            template_from_doc(doc)
+
+    def test_instantiation_registers_the_overlay_only(self, pva_home: Path):
+        from _pva.base.opacity_functions import (
+            OpacityFunctions,
+            clear_overlay,
+            opacity_functions_path,
+            resolve,
+            set_library,
+        )
+
+        set_library(OpacityFunctions([self._ramp()], autosave=False))
+        graph, plot = self._graph()
+        tmpl = template_from_graph(graph, [plot.id], "T")
+        set_library(OpacityFunctions([], autosave=False))
+        clear_overlay()
+        instantiate_template(tmpl)
+        assert resolve("ramp") == self._ramp()
+        assert not opacity_functions_path().exists()

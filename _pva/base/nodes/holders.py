@@ -79,12 +79,28 @@ __all__ = [
     "PICKER_CHOICES",
     "MESH_PICKER_CHOICES",
     "CHORD_CHOICES",
+    "MESH_EVENT_KIND",
+    "MESH_EVENT_KINDS",
 ]
 
 #: The event payload kind every holder's ``event`` port accepts and
 #: passes through -- matches every one of the Plotter's declared events
 #: (``base/nodes/plotter.py``).
 _EVENT_KIND = Kind("dataset", "stack")
+
+#: Pick Mesh's event/output kind: generic ``dataset``, since a firing
+#: is whatever dataset was wired into the picked Plot.
+MESH_EVENT_KIND = Kind("dataset")
+
+#: Every kind a Pick Mesh firing may take -- the polymorphic candidate
+#: list (Rule 1) so edges into ``dataset(stack)``-only ports still pass.
+MESH_EVENT_KINDS: tuple[Kind, ...] = (
+    Kind("dataset"),
+    Kind("dataset", "stack"),
+    Kind("dataset", "grid"),
+    Kind("dataset", "surface"),
+    Kind("dataset", "mesh"),
+)
 
 #: Pick Point's ``picker`` choices -- pyvista's ``enable_point_picking``
 #: ``picker=`` values that make sense as a user-facing choice ("point"
@@ -123,7 +139,9 @@ def _target_parameter() -> Parameter:
 
 class EventHolderNode(Node):
     """``[event: dataset(stack)] -> dataset(stack)`` -- a passthrough
-    for one Plotter event, with an ``active`` arming toggle.
+    for one Plotter event, with an ``active`` arming toggle.  (Pick
+    Mesh is the exception: its event and output are the generic
+    ``dataset`` of the picked Plot's source.)
 
     Class attributes
     ----------------
@@ -351,14 +369,33 @@ class PickPointHolder(EventHolderNode):
     name="Pick Mesh",
 )
 class PickMeshHolder(EventHolderNode):
-    """Holds a Plotter's ``pick_mesh`` firings -- with ``pick_through``
-    on, a firing carries every mesh crossed along the pick ray (nearest
-    first), all of that mesh's points sharing one ``hit`` index."""
+    """``[event: dataset] -> dataset`` -- holds a Plotter's
+    ``pick_mesh`` firings.  A firing is the picked Plot's resolved
+    ``in`` dataset, unconverted (pipeline frame, faces and value arrays
+    intact), so a downstream Plot draws it as is.  With ``pick_through``
+    on, the ray is still walked nearest first and filtered by
+    ``target``, but the firing is the nearest surviving Plot's dataset;
+    there is no ``hit`` array."""
 
     __slots__ = ()
 
     event_name: ClassVar[str] = "pick_mesh"
     pick_kind: ClassVar[str | None] = "mesh"
+
+    def declare_ports(self) -> Iterable[Port]:
+        return (
+            Port(
+                "event",
+                (MESH_EVENT_KIND,),
+                doc="Fired event payload from a Plotter",
+            ),
+        )
+
+    def output_kind(self) -> Kind:
+        return MESH_EVENT_KIND
+
+    def output_kinds(self) -> tuple[Kind, ...]:
+        return MESH_EVENT_KINDS
 
     def declare_params(self) -> ParameterSet:
         return ParameterSet(

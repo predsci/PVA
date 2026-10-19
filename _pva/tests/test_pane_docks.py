@@ -59,6 +59,39 @@ def _close(window, qapp) -> None:
     qapp.processEvents()
 
 
+class TestCameraTabKwargs:
+    """``camera_views`` / ``make_camera_node`` reach the Camera tab."""
+
+    def test_saved_views_kwargs_are_forwarded(self, offscreen_qapp) -> None:
+        from PySide6.QtWidgets import QGraphicsScene, QMainWindow, QWidget
+
+        from _pva.base.camera_views import CameraViews
+        from _pva.views.canvas.scene import GraphView
+        from _pva.views.pane_docks import PaneDocks
+
+        graph = Graph()
+        window = QMainWindow()
+        window.setCentralWidget(QWidget())
+        store = CameraViews(autosave=False)
+
+        def make(_plotter_id):
+            return None
+
+        docks = PaneDocks(
+            GraphModel(graph),
+            GraphView(QGraphicsScene()),
+            lambda _plotter_id: None,
+            TerminalModel(),
+            MetricsModel(graph),
+            window,
+            camera_views=store,
+            make_camera_node=make,
+        )
+        assert docks.camera_tab._camera_views is store
+        assert docks.camera_tab._make_camera_node is make
+        _close(window, offscreen_qapp)
+
+
 class TestDefaultLayout:
     """Parameters | Terminal | one tab group [Metrics, Canvas, Camera]
     (Metrics current) -- the default arrangement (plan "Verified
@@ -772,6 +805,89 @@ class TestTabbedHeaders:
         _close(window, offscreen_qapp)
 
 
+class _StubLayout:
+    def __init__(self, rect) -> None:
+        self._rect = rect
+        self.set_calls: list = []
+
+    def geometry(self):
+        return self._rect
+
+    def setGeometry(self, rect) -> None:  # noqa: N802 (Qt API)
+        self.set_calls.append(rect)
+
+
+class _StubWindow:
+    state = object()
+
+    def __init__(self) -> None:
+        from PySide6.QtCore import QRect
+
+        self.rect = QRect(0, 0, 100, 80)
+        self.stub_layout = _StubLayout(self.rect)
+        self.restore_calls: list = []
+
+    def saveState(self):  # noqa: N802 (Qt API)
+        return self.state
+
+    def restoreState(self, state) -> None:  # noqa: N802 (Qt API)
+        self.restore_calls.append(state)
+
+    def layout(self):
+        return self.stub_layout
+
+
+class _StubDock:
+    def __init__(self, floating: bool) -> None:
+        self._floating = floating
+
+    def isFloating(self) -> bool:  # noqa: N802 (Qt API)
+        return self._floating
+
+    def isWindow(self) -> bool:  # noqa: N802 (Qt API)
+        return False
+
+    def parentWidget(self) -> None:  # noqa: N802 (Qt API)
+        return None
+
+
+class TestRelayoutAfterDragGate:
+    """The ``restoreState(saveState())`` reset runs only on a Qt that arms
+    the stale drag state; the one-pixel nudge pair runs on every Qt."""
+
+    def _run(self, monkeypatch, armed: bool, floating: bool):
+        from _pva.views import dock_polish
+
+        monkeypatch.setattr(dock_polish, "_QT_ARMS_DRAG_STATE", armed)
+        window = _StubWindow()
+        result = dock_polish.relayout_after_drag(window, {"a": _StubDock(floating)})
+        return window, result
+
+    def test_armed_resets_state_and_nudges(self, monkeypatch) -> None:
+        window, result = self._run(monkeypatch, armed=True, floating=True)
+        assert result is True
+        assert window.restore_calls == [_StubWindow.state]
+        assert window.stub_layout.set_calls == [
+            window.rect.adjusted(0, 0, 0, 1),
+            window.rect,
+        ]
+
+    def test_unarmed_skips_reset_but_still_nudges(self, monkeypatch) -> None:
+        window, result = self._run(monkeypatch, armed=False, floating=True)
+        assert result is True
+        assert window.restore_calls == []
+        assert window.stub_layout.set_calls == [
+            window.rect.adjusted(0, 0, 0, 1),
+            window.rect,
+        ]
+
+    def test_nothing_floating_does_nothing(self, monkeypatch) -> None:
+        window, result = self._run(monkeypatch, armed=True, floating=False)
+        assert result is False
+        assert window.restore_calls == []
+        assert window.stub_layout.set_calls == []
+
+
 class TestTabDragOut:
     """A pane tab dragged out of the bottom group leaves the window
     laying out normally (the central widget still follows a resize)."""
@@ -900,9 +1016,11 @@ def test_refresh_style_delegates_to_panes(offscreen_qapp) -> None:
     calls: list[str] = []
     docks.parameter_pane.refresh_style = lambda: calls.append("parameter")
     docks.terminal_pane.refresh_style = lambda: calls.append("terminal")
+    docks.canvas_tab.refresh_style = lambda: calls.append("canvas")
     docks.refresh_style()
     assert "parameter" in calls
     assert "terminal" in calls
+    assert "canvas" in calls
     _close(window, offscreen_qapp)
 
 
@@ -971,3 +1089,311 @@ def test_queued_polish_after_the_window_is_gone_is_clean(offscreen_qapp) -> None
     shiboken6.delete(window)
     for _ in range(3):
         offscreen_qapp.processEvents()  # must not raise
+
+
+class TestTerminalUnreadBadges:
+    """The Terminal pane's unread counts mirror onto its header pills
+    and its dock's window title, and clear on focus / tab activation /
+    ``raise_pane``."""
+
+    @staticmethod
+    def _append(docks, severity: str, n: int = 1) -> None:
+        from _pva.models.terminal import LogRecord
+
+        model = docks.terminal_pane._model
+        for _ in range(n):
+            model.append(LogRecord(severity, None, "app", "msg"))
+
+    def test_badge_title_cases(self) -> None:
+        from _pva.views.pane_docks import badge_title
+
+        assert badge_title("Terminal", {}) == "Terminal"
+        assert badge_title("Terminal", {"error": 0, "warning": 0, "info": 0}) == "Terminal"
+        assert (
+            badge_title("Terminal", {"error": 2, "warning": 1, "info": 3})
+            == "Terminal ✗2 ⚠1 •3"
+        )
+        assert badge_title("Terminal", {"warning": 1}) == "Terminal ⚠1"
+
+    def test_records_update_the_header_badges_and_dock_title(
+        self, offscreen_qapp
+    ) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        dock = docks.docks["terminal"]
+        assert dock.windowTitle() == "Terminal"
+        self._append(docks, "error", 2)
+        self._append(docks, "warning")
+        self._append(docks, "info", 3)
+        assert dock.windowTitle() == "Terminal ✗2 ⚠1 •3"
+        assert dock.header._badges["error"].text() == "2"
+        assert not dock.header._badges["error"].isHidden()
+        assert dock.header._badges["warning"].text() == "1"
+        assert dock.header._badges["info"].text() == "3"
+        _close(window, offscreen_qapp)
+
+    def test_terminal_header_label_stays_plain_and_parameters_still_mirrors(
+        self, offscreen_qapp
+    ) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        self._append(docks, "error")
+        assert docks.docks["terminal"].header._label.text() == "Terminal"
+        docks.docks["parameters"].setWindowTitle("Parameters: Foo")
+        assert docks.docks["parameters"].header._label.text() == "Parameters: Foo"
+        _close(window, offscreen_qapp)
+
+    def test_focus_inside_the_terminal_dock_clears(self, offscreen_qapp) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        self._append(docks, "warning")
+        docks._on_focus_changed(None, docks.terminal_pane._text)
+        assert docks.terminal_pane.unread["warning"] == 0
+        assert docks.docks["terminal"].windowTitle() == "Terminal"
+        _close(window, offscreen_qapp)
+
+    def test_focus_in_another_dock_does_not_clear(self, offscreen_qapp) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        self._append(docks, "warning")
+        docks._on_focus_changed(None, docks.metrics_pane)
+        docks._on_focus_changed(docks.terminal_pane, None)
+        assert docks.terminal_pane.unread["warning"] == 1
+        _close(window, offscreen_qapp)
+
+    def test_focus_changed_signal_is_connected(self, offscreen_qapp) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        docks, window, _view = _build(offscreen_qapp)
+        self._append(docks, "info")
+        QApplication.instance().focusChanged.emit(None, docks.terminal_pane._text)
+        assert docks.terminal_pane.unread["info"] == 0
+        _close(window, offscreen_qapp)
+
+    def test_tabified_activation_of_the_terminal_clears(self, offscreen_qapp) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        self._append(docks, "warning")
+        window.tabifiedDockWidgetActivated.emit(docks.docks["metrics"])
+        assert docks.terminal_pane.unread["warning"] == 1
+        window.tabifiedDockWidgetActivated.emit(docks.docks["terminal"])
+        assert docks.terminal_pane.unread["warning"] == 0
+        _close(window, offscreen_qapp)
+
+    def test_raise_pane_terminal_clears_but_other_panes_do_not(
+        self, offscreen_qapp
+    ) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        self._append(docks, "error")
+        docks.raise_pane("metrics")
+        assert docks.terminal_pane.unread["error"] == 1
+        docks.raise_pane("terminal")
+        assert docks.terminal_pane.unread["error"] == 0
+        _close(window, offscreen_qapp)
+
+    def test_record_arriving_while_the_terminal_has_focus_is_not_counted(
+        self, offscreen_qapp, monkeypatch
+    ) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        docks, window, _view = _build(offscreen_qapp)
+        text = docks.terminal_pane._text
+        monkeypatch.setattr(QApplication, "focusWidget", staticmethod(lambda: text))
+        self._append(docks, "error")
+        assert not any(docks.terminal_pane.unread.values())
+        assert docks.docks["terminal"].windowTitle() == "Terminal"
+        assert all(b.isHidden() for b in docks.docks["terminal"].header._badges.values())
+        monkeypatch.setattr(
+            QApplication, "focusWidget", staticmethod(lambda: docks.metrics_pane)
+        )
+        self._append(docks, "error")
+        assert docks.terminal_pane.unread["error"] == 1
+        _close(window, offscreen_qapp)
+
+
+class TestIndependentFloating:
+    """A floating pane is an ordinary top-level window (so it can go
+    behind the main window), re-applied after every Qt re-creation."""
+
+    def _floating(self, qapp):
+        docks, window, _view = _build(qapp)
+        window.show()
+        qapp.processEvents()
+        qapp.processEvents()
+        return docks, window
+
+    def test_floating_dock_is_a_window_without_the_tool_flag(
+        self, offscreen_qapp
+    ) -> None:
+        from PySide6.QtCore import Qt
+
+        docks, window = self._floating(offscreen_qapp)
+        terminal = docks.docks["terminal"]
+        terminal.setFloating(True)
+        docks._polish_tab_bars()
+        offscreen_qapp.processEvents()
+        flags = terminal.windowFlags()
+        assert flags & Qt.WindowType.Window
+        assert (flags & Qt.WindowType.WindowType_Mask) != Qt.WindowType.Tool
+        assert terminal.isFloating()
+        _close(window, offscreen_qapp)
+
+    def test_docking_back_leaves_a_plain_child(self, offscreen_qapp) -> None:
+        docks, window = self._floating(offscreen_qapp)
+        terminal = docks.docks["terminal"]
+        terminal.setFloating(True)
+        docks._polish_tab_bars()
+        terminal.setFloating(False)
+        offscreen_qapp.processEvents()
+        assert not terminal.isFloating()
+        assert not terminal.isWindow()
+        assert terminal.parent() is window
+        _close(window, offscreen_qapp)
+
+    def test_restore_layout_reapplies(self, offscreen_qapp, tmp_path) -> None:
+        from PySide6.QtCore import Qt
+
+        docks, window = self._floating(offscreen_qapp)
+        docks.docks["terminal"].setFloating(True)
+        docks._polish_tab_bars()
+        path = tmp_path / "layout.yaml"
+        docks.save_layout(path)
+        _close(window, offscreen_qapp)
+
+        docks, window = self._floating(offscreen_qapp)
+        assert docks.restore_layout(path) is True
+        terminal = docks.docks["terminal"]
+        assert terminal.isFloating()
+        kind = terminal.windowFlags() & Qt.WindowType.WindowType_Mask
+        assert kind != Qt.WindowType.Tool
+        _close(window, offscreen_qapp)
+
+    def test_relayout_after_drag_reapplies(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import Qt
+
+        from _pva.views.dock_polish import relayout_after_drag
+
+        docks, window = self._floating(offscreen_qapp)
+        terminal = docks.docks["terminal"]
+        terminal.setFloating(True)
+        # Put Qt's flags back, as a state restore does.
+        terminal.setWindowFlags(Qt.WindowType.Tool)
+        terminal.show()
+        assert relayout_after_drag(window, docks.docks) is True
+        kind = terminal.windowFlags() & Qt.WindowType.WindowType_Mask
+        assert kind != Qt.WindowType.Tool
+        _close(window, offscreen_qapp)
+
+
+class TestMakeIndependent:
+    def test_noop_for_a_non_window_and_a_non_tool_window(self, offscreen_qapp) -> None:
+        from PySide6.QtWidgets import QWidget
+
+        from _pva.views.floating import make_independent
+
+        parent = QWidget()
+        child = QWidget(parent)
+        assert make_independent(child) is False
+        plain = QWidget()
+        assert make_independent(plain) is False
+
+    def test_tool_window_changes_once_and_keeps_visibility(
+        self, offscreen_qapp
+    ) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QWidget
+
+        from _pva.views.floating import is_tool_window, make_independent
+
+        widget = QWidget(None, Qt.WindowType.Tool)
+        widget.show()
+        assert is_tool_window(widget)
+        calls: list[str] = []
+        assert (
+            make_independent(
+                widget,
+                before=lambda: calls.append("before"),
+                after=lambda: calls.append("after"),
+            )
+            is True
+        )
+        assert calls == ["before", "after"]
+        assert not is_tool_window(widget)
+        assert widget.isVisible()
+        assert make_independent(widget) is False
+        widget.close()
+
+
+class TestFreeFloatingDocksGroupWindow:
+    def test_a_tool_group_window_around_floating_docks_is_freed(
+        self, offscreen_qapp
+    ) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QDockWidget, QMainWindow, QWidget
+
+        from _pva.views.dock_polish import free_floating_docks
+        from _pva.views.floating import is_tool_window
+
+        main = QMainWindow()
+        main.show()
+        # A nested QMainWindow parent (a viewport host) is never freed
+        # by the group rule even when it carries the Tool flag.
+        group = QMainWindow(main, Qt.WindowType.Tool)
+        first, second = QDockWidget("a", group), QDockWidget("b", group)
+        group.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, first)
+        group.tabifyDockWidget(first, second)
+        group.show()
+        assert is_tool_window(group)
+        # Qt's private group window is a bare Tool QWidget hosting the
+        # docks dropped onto each other.
+        bare = QWidget(main, Qt.WindowType.Tool)
+        dock = QDockWidget("c", bare)
+        bare.show()
+        assert is_tool_window(bare)
+        free_floating_docks({"c": dock})
+        assert not is_tool_window(bare)
+        assert bare.isVisible()
+        free_floating_docks({"a": first, "b": second})
+        assert is_tool_window(group)
+        bare.close()
+        group.close()
+        main.close()
+
+    def test_group_window_change_is_bracketed_by_detach_and_reattach(
+        self, offscreen_qapp
+    ) -> None:
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QDockWidget, QMainWindow, QWidget
+
+        from _pva.views.dock_polish import free_floating_docks
+        from _pva.views.floating import is_tool_window
+
+        log: list[tuple[str, str, bool]] = []
+        holder: dict[str, QWidget] = {}
+
+        class _LoggingDock(QDockWidget):
+            def detach_widget(self) -> None:
+                log.append(("detach", self.windowTitle(), is_tool_window(holder["bare"])))
+
+            def reattach_widget(self) -> None:
+                log.append(
+                    ("reattach", self.windowTitle(), is_tool_window(holder["bare"]))
+                )
+
+        main = QMainWindow()
+        main.show()
+        bare = QWidget(main, Qt.WindowType.Tool)
+        holder["bare"] = bare
+        first, second = _LoggingDock("a", bare), _LoggingDock("b", bare)
+        bare.show()
+        assert is_tool_window(bare)
+        docks = {"a": first, "b": second}
+        free_floating_docks(docks)
+        assert [(op, name) for op, name, _ in log] == [
+            ("detach", "a"),
+            ("detach", "b"),
+            ("reattach", "a"),
+            ("reattach", "b"),
+        ]
+        assert [tool for op, _, tool in log if op == "detach"] == [True, True]
+        assert [tool for op, _, tool in log if op == "reattach"] == [False, False]
+        assert not is_tool_window(bare)
+        free_floating_docks(docks)
+        assert len(log) == 4
+        bare.close()
+        main.close()

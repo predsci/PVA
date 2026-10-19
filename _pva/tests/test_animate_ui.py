@@ -63,6 +63,7 @@ def _editor_over(
     window_size: tuple[int, int] = (640, 480),
     *,
     clock=None,
+    camera_views=None,
 ):
     """Build a model/controller/editor triple over an already-populated
     ``graph`` -- the shared tail of :func:`_build`."""
@@ -78,6 +79,8 @@ def _editor_over(
         spawn=lambda: None,
     )
     editor_kwargs = {} if clock is None else {"clock": clock}
+    if camera_views is not None:
+        editor_kwargs["camera_views"] = camera_views
     editor = AnimateEditor(
         model,
         controller,
@@ -88,12 +91,14 @@ def _editor_over(
     return model, controller, editor
 
 
-def _build(window_size: tuple[int, int] = (640, 480), *, clock=None):
+def _build(window_size: tuple[int, int] = (640, 480), *, clock=None, camera_views=None):
     graph = Graph()
     sid = graph.add_node(SphereNode())
     ptid = graph.add_node(XYZPlotterNode())
     graph.main_plotter_id = ptid
-    model, controller, editor = _editor_over(graph, window_size, clock=clock)
+    model, controller, editor = _editor_over(
+        graph, window_size, clock=clock, camera_views=camera_views
+    )
     return graph, model, controller, editor, sid, ptid
 
 
@@ -119,6 +124,13 @@ class TestAnimationList:
         editor._rebuild_list()
         names = [editor._list.item(i).text() for i in range(editor._list.count())]
         assert names == ["orbit"]
+
+
+class TestWindowKind:
+    def test_window_is_not_a_tool_window(self, offscreen_qapp):
+        _graph, _model, _controller, editor, _sid, _ptid = _build()
+        kind = editor.windowFlags() & Qt.WindowType.WindowType_Mask
+        assert kind == Qt.WindowType.Window
 
 
 class TestNewAnimation:
@@ -606,7 +618,7 @@ class TestDeltaDriverForm:
     and the mode combo's Range -> Delta -> List fallback."""
 
     @staticmethod
-    def _delta_node():
+    def _delta_node(choice_labels=None):
         from _pva.base.nodes.abc import FunctionNode, Kind
         from _pva.base.params import ParamKind, Parameter, ParameterSet
 
@@ -631,7 +643,11 @@ class TestDeltaDriverForm:
                             maximum=20,
                         ),
                         Parameter(
-                            "choice", ParamKind.CHOICE, "b", choices=["a", "b", "c"]
+                            "choice",
+                            ParamKind.CHOICE,
+                            "b",
+                            choices=["a", "b", "c"],
+                            choice_labels=choice_labels,
                         ),
                         Parameter("flag", ParamKind.BOOL, True),
                     ]
@@ -799,6 +815,24 @@ class TestDeltaDriverForm:
         assert editor._delta_wint_start_hi.value() == 2
         assert editor._delta_wint_delta_lo.value() == 1
         assert editor._delta_wint_delta_hi.value() == 1
+
+    def test_choice_delta_start_combo_uses_choice_labels(self, offscreen_qapp):
+        graph, model, controller, editor, sid, ptid = _build()
+        node_id = graph.add_node(self._delta_node({"a": "Alpha", "c": "Gamma"}))
+        anim_id = _add_animation(graph, sid, "orbit")
+        editor._load_animation(anim_id)
+        editor._rebuild_driver_node_combo()
+
+        idx = editor._driver_node_combo.findData(node_id)
+        editor._driver_node_combo.setCurrentIndex(idx)
+        pidx = editor._driver_param_combo.findData("choice")
+        editor._driver_param_combo.setCurrentIndex(pidx)
+
+        combo = editor._delta_choice_start
+        items = [combo.itemText(i) for i in range(combo.count())]
+        assert items == ["Alpha", "b", "Gamma"]
+        assert combo.currentData() == "b"
+        assert [combo.itemData(i) for i in range(combo.count())] == ["a", "b", "c"]
 
     def test_choice_delta_start_combo_populated_from_choices(self, offscreen_qapp):
         graph, model, controller, editor, sid, ptid = _build()
@@ -977,12 +1011,61 @@ class TestTabs:
 
         assert rendering_page.isAncestorOf(editor._width_spin)
 
-    def test_encoding_page_holds_codec_and_keep_frames(self, offscreen_qapp):
+    def test_rendering_page_holds_the_camera_combo_with_live_viewport_first(
+        self, offscreen_qapp
+    ):
+        graph, model, controller, editor, sid, ptid = _build()
+        rendering_page = editor._tabs.widget(2)
+
+        assert rendering_page.isAncestorOf(editor._camera_combo)
+        assert editor._camera_combo.itemText(0) == "Live viewport"
+        assert editor._camera_combo.itemData(0) is None
+
+    def test_encoding_page_holds_codec_and_output_combo(self, offscreen_qapp):
         graph, model, controller, editor, sid, ptid = _build()
         encoding_page = editor._tabs.widget(3)
 
         assert encoding_page.isAncestorOf(editor._codec_combo)
-        assert encoding_page.isAncestorOf(editor._keep_frames_check)
+        assert encoding_page.isAncestorOf(editor._output_combo)
+        assert not hasattr(editor, "_keep_frames_check")
+        combo = editor._output_combo
+        assert [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())] == [
+            ("Movie", "movie"),
+            ("Movie and frames", "movie+frames"),
+            ("Frames only", "frames"),
+        ]
+
+    def test_output_choices_commit_the_encode_keep_pair(self, offscreen_qapp):
+        graph, model, controller, editor, sid, ptid = _build()
+        anim_id = _add_animation(graph, sid, "orbit")
+        editor._load_animation(anim_id)
+        for data, pair in (
+            ("movie+frames", (True, True)),
+            ("frames", (False, True)),
+            ("movie", (True, False)),
+        ):
+            editor._output_combo.setCurrentIndex(editor._output_combo.findData(data))
+            anim = graph.animation(anim_id)
+            assert (anim.encode, anim.keep_frames) == pair
+
+    def test_frames_only_disables_the_codec_rows(self, offscreen_qapp):
+        graph, model, controller, editor, sid, ptid = _build()
+        anim_id = _add_animation(graph, sid, "orbit")
+        model.update_animation(anim_id, encode=False, keep_frames=True)
+        editor._load_animation(anim_id)
+
+        assert editor._output_combo.currentData() == "frames"
+        rows = (
+            editor._codec_combo,
+            editor._quality_stack,
+            editor._quality_label,
+            editor._pixfmt_combo,
+            editor._extra_args_edit,
+        )
+        assert not any(w.isEnabled() for w in rows)
+
+        editor._output_combo.setCurrentIndex(editor._output_combo.findData("movie"))
+        assert all(w.isEnabled() for w in rows)
 
     def test_left_column_widgets_are_not_descendants_of_the_tabs(
         self, offscreen_qapp
@@ -1118,3 +1201,113 @@ class TestEta:
         assert editor._progress_bar.maximum() == 1
         assert editor._render_started is None
         assert editor._eta_label.text() == ""
+
+
+def _saved_view(name: str):
+    from _pva.base.camera_views import CameraView
+
+    pose = {
+        "position": [1.0, 0.0, 0.0],
+        "focal": [0.0, 0.0, 0.0],
+        "up": [0.0, 0.0, 1.0],
+        "view_angle": 30.0,
+        "parallel": False,
+    }
+    return CameraView(name, pose, "explicit", False, None)
+
+
+class TestCameraCombo:
+    def _items(self, editor):
+        combo = editor._camera_combo
+        return [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]
+
+    def test_lists_saved_views_after_live_viewport(self, offscreen_qapp):
+        from _pva.base.camera_views import CameraViews
+
+        store = CameraViews([_saved_view("Wide"), _saved_view("Tight")], autosave=False)
+        *_, editor, _sid, _ptid = _build(camera_views=store)
+        assert self._items(editor) == [
+            ("Live viewport", None),
+            ("Wide", "Wide"),
+            ("Tight", "Tight"),
+        ]
+
+    def test_selecting_a_view_commits_camera_view(self, offscreen_qapp):
+        from _pva.base.camera_views import CameraViews
+
+        store = CameraViews([_saved_view("Wide")], autosave=False)
+        graph, _model, _controller, editor, sid, _ptid = _build(camera_views=store)
+        anim_id = _add_animation(graph, sid)
+        editor._rebuild_list()
+        editor._load_animation(anim_id)
+
+        editor._camera_combo.setCurrentIndex(editor._camera_combo.findData("Wide"))
+        assert graph.animation(anim_id).camera_view == "Wide"
+        editor._camera_combo.setCurrentIndex(0)
+        assert graph.animation(anim_id).camera_view is None
+
+    def test_loading_shows_the_stored_name(self, offscreen_qapp):
+        from _pva.base.camera_views import CameraViews
+
+        store = CameraViews([_saved_view("Wide")], autosave=False)
+        graph, _model, _controller, editor, sid, _ptid = _build(camera_views=store)
+        anim_id = _add_animation(graph, sid)
+        graph.update_animation(anim_id, camera_view="Wide")
+        editor._load_animation(anim_id)
+        assert editor._camera_combo.currentData() == "Wide"
+        assert editor._camera_combo.currentText() == "Wide"
+
+    def test_missing_name_shows_suffix_and_keeps_data(self, offscreen_qapp):
+        from _pva.base.camera_views import CameraViews
+
+        store = CameraViews([_saved_view("Wide")], autosave=False)
+        graph, _model, _controller, editor, sid, _ptid = _build(camera_views=store)
+        anim_id = _add_animation(graph, sid)
+        graph.update_animation(anim_id, camera_view="Gone")
+        editor._load_animation(anim_id)
+        assert editor._camera_combo.currentText() == "Gone (missing)"
+        assert editor._camera_combo.currentData() == "Gone"
+        assert graph.animation(anim_id).camera_view == "Gone"
+
+    def test_store_change_rebuilds_keeping_selection(self, offscreen_qapp):
+        from _pva.base.camera_views import CameraViews
+
+        store = CameraViews([_saved_view("Wide")], autosave=False)
+        graph, _model, _controller, editor, sid, _ptid = _build(camera_views=store)
+        anim_id = _add_animation(graph, sid)
+        editor._load_animation(anim_id)
+        editor._camera_combo.setCurrentIndex(editor._camera_combo.findData("Wide"))
+
+        store.add(_saved_view("New"))
+        assert [name for name, _ in self._items(editor)] == [
+            "Live viewport",
+            "Wide",
+            "New",
+        ]
+        assert editor._camera_combo.currentData() == "Wide"
+        assert graph.animation(anim_id).camera_view == "Wide"
+
+    def test_close_unsubscribes(self, offscreen_qapp):
+        from _pva.base.camera_views import CameraViews
+
+        store = CameraViews([_saved_view("Wide")], autosave=False)
+        *_, editor, _sid, _ptid = _build(camera_views=store)
+        assert len(store._subscribers) == 1
+        editor.close()
+        assert store._subscribers == []
+
+
+class TestEncodingQualityRow:
+    def test_quality_stack_stays_at_its_spin_size_hint(self, offscreen_qapp):
+        from PySide6.QtWidgets import QSizePolicy
+
+        _graph, _model, _controller, editor, _sid, _ptid = _build()
+        policy = editor._quality_stack.sizePolicy()
+        assert policy.horizontalPolicy() == QSizePolicy.Policy.Fixed
+        assert policy.verticalPolicy() == QSizePolicy.Policy.Fixed
+        editor.resize(900, 700)
+        editor.show()
+        editor._tabs.setCurrentIndex(3)
+        offscreen_qapp.processEvents()
+        assert editor._quality_stack.height() == editor._quality_stack.sizeHint().height()
+        editor.close()

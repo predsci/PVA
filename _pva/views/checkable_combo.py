@@ -72,17 +72,34 @@ class _CheckablePopup(QFrame):
     def set_rows(
         self, names: Sequence[str], checked: set[str], *, not_found: set[str]
     ) -> None:
+        """Show ``names`` with the given check states.  When the row
+        labels are unchanged only the check states are rewritten in
+        place -- a check commits through the parameter model and comes
+        straight back here while the popup is open (and while Qt is
+        still inside the click that toggled the item), so the list
+        keeps its items, scroll position, and filter rather than being
+        cleared under the pointer."""
+        labels = [
+            f"{name}{_NOT_FOUND_SUFFIX}" if name in not_found else name
+            for name in names
+        ]
+        current = [self.list_widget.item(i).text() for i in range(self.list_widget.count())]
         self.list_widget.blockSignals(True)
-        self.list_widget.clear()
-        for name in names:
-            label = f"{name}{_NOT_FOUND_SUFFIX}" if name in not_found else name
-            item = QListWidgetItem(label, self.list_widget)
-            item.setData(Qt.ItemDataRole.UserRole, name)
-            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(
-                Qt.CheckState.Checked if name in checked else Qt.CheckState.Unchecked
-            )
-        self.list_widget.blockSignals(False)
+        try:
+            if current != labels:
+                self.list_widget.clear()
+                for name, label in zip(names, labels, strict=True):
+                    item = QListWidgetItem(label, self.list_widget)
+                    item.setData(Qt.ItemDataRole.UserRole, name)
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            for i in range(self.list_widget.count()):
+                item = self.list_widget.item(i)
+                name = item.data(Qt.ItemDataRole.UserRole)
+                item.setCheckState(
+                    Qt.CheckState.Checked if name in checked else Qt.CheckState.Unchecked
+                )
+        finally:
+            self.list_widget.blockSignals(False)
         self._apply_filter(self.filter_edit.text())
 
     def _apply_filter(self, text: str) -> None:

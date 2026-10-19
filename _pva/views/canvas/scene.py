@@ -54,7 +54,10 @@ Cmd-click or a fully-contained rubber band -- round-trips as
   keeps the whole selection (:func:`~.grouping.context_selection`),
   so the menu -- Group included -- applies to all of it; a
   right-click elsewhere replaces the selection with the hit, as a
-  left-click would.
+  left-click would.  With a favorites store the menu also ends in the
+  favorites entry: a node's Add to / Remove from Favorites toggle for
+  its type, or a group's "Add to Favorites…" (emitting the
+  ``"favorite_group"`` action key, handled by the window).
 - **Groups** (SCHEMA, "Groups"): a group renders as a collapsed
   :class:`~.group_item.GroupCardItem` (a black-box card exposing the
   subgraph's boundary ports, over its full transitive member set) or
@@ -118,9 +121,9 @@ macOS, flips it to zoom instead -- ``APP["scroll_pans"]`` flips the
 default), a pinch zooms about the cursor, and a plain mouse wheel
 always zooms, proportionally to the number of notches.  It also
 installs its own live ``QShortcut``\\ s (:func:`install_view_
-shortcuts`: stacking order, copy/deep_copy, select_all, view.reset),
-which read ``self.scene()`` at fire time so they survive a session
-load's scene swap.
+shortcuts`: stacking order, copy/deep_copy, select_all, view.reset,
+and the Cmd+arrow nudge), which read ``self.scene()`` at fire time so
+they survive a session load's scene swap.
 """
 
 from __future__ import annotations
@@ -130,16 +133,19 @@ import warnings
 from collections.abc import Callable, Iterable
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
     QCursor,
+    QKeyEvent,
     QMouseEvent,
     QNativeGestureEvent,
     QPainter,
+    QPainterPath,
+    QPainterPathStroker,
     QPen,
     QPolygonF,
     QShortcut,
@@ -155,12 +161,14 @@ from PySide6.QtWidgets import (
 )
 
 from ...base.acceptors import acceptors_for, source_kinds
+from ...base.favorites import Favorites
 from ...base.graph import DataEdge
 from ...base.groups import boundary_ports, whole_groups
 from ...base.nodes.holders import HOLDER_TYPES
 from ...base.registries import NODE_REGISTRY
 from ...base.templates import TemplateTree
 from ...models.graph import GraphModel
+from ..favorites_ui import GROUP_FAVORITE_LABEL, favorite_rows, node_favorite_option
 from ..keymap import key_sequences
 from ..menus import (
     ORDER_ACTIONS,
@@ -173,8 +181,18 @@ from ..menus import (
     load_template_or_report,
 )
 from ..style import APP, CANVAS_COLORS, METRICS, Z_EDGE, Z_NODE, Z_NOTE
+from .card_layout import (
+    grid_snap,
+    insert_waypoint,
+    polyline_crosses,
+    remove_waypoint,
+    shift_segment,
+    snap_point,
+    snap_value,
+)
 from .edge_item import (
     EDGE_STYLE_CHOICES,
+    CutLineItem,
     EdgeAnchor,
     EdgeItem,
     EventAnchorItem,
@@ -270,6 +288,12 @@ class GraphScene(QGraphicsScene):
         behavior on empty canvas.
     parent : QObject, optional
         The usual Qt ownership parent.
+    favorites : Favorites, optional
+        The favorites store: when given, a node's context menu offers
+        its type's Add to / Remove from Favorites toggle, a group's
+        offers "Add to Favorites…" (emitting the ``"favorite_group"``
+        action key through ``graphActionRequested``), and the
+        empty-canvas menu grows a Favorites ▸ submenu.
 
     Attributes
     ----------
@@ -284,6 +308,9 @@ class GraphScene(QGraphicsScene):
     #: on ghost drop -- ``src_port`` names an event port for a drag
     #: started from an event dot (SCHEMA, Plotter).
     connectRequested = Signal(int, int, str, object, object)
+    #: The selected port changed: ``(node id, role, name)`` or ``None``
+    #: (:attr:`selected_port`).
+    portSelectionChanged = Signal(object)
     #: (src id, dst id, port name, component or None) from an edge's
     #: context-menu Disconnect -- ``src`` disambiguates a ``multi``
     #: port's several connections into the same ``(port, component)``.
@@ -303,6 +330,11 @@ class GraphScene(QGraphicsScene):
     #: / deep_copy / delete / group / ungroup / save_group) -- the same
     #: vocabulary as the parameter pane's Actions dropdown.
     graphActionRequested = Signal(str)
+    #: The canvas's Cmd+arrow nudge: (dx, dy) in scene units.
+    nudgeRequested = Signal(float, float)
+    #: ``portSideRequested(node_id, role, name, side)`` -- the ⌘⌥+arrow
+    #: chord: put the selected port on ``side``.
+    portSideRequested = Signal(int, str, str, str)
     #: A Nodes-tree entry was picked from the empty-canvas menu:
     #: (type name, scene x, scene y) -- the click position.
     addRequested = Signal(str, float, float)
@@ -352,6 +384,21 @@ class GraphScene(QGraphicsScene):
     dragStarted = Signal(object)  # tuple[int, ...]
     dragMoved = Signal()
     dragEnded = Signal()
+    #: Cut Connections released over edges: the crossed edges' scene
+    #: keys ``(src, dst, port, component, src_port)``, as a tuple.
+    cutRequested = Signal(object)
+    #: An angled link's segment drag started / first moved / ended
+    #: (``GraphEditingController.begin_route_drag`` and friends); the
+    #: started signal carries the :class:`~_pva.base.graph.DataEdge`.
+    routeDragStarted = Signal(object)
+    routeDragMoved = Signal()
+    routeDragEnded = Signal()
+    #: A double-click added or removed a break point: ``(edge, new
+    #: waypoints)`` -- an empty tuple returns the link to its
+    #: automatic route.
+    routeEditRequested = Signal(object, object)
+    #: An edge menu's "Reset path" was picked.
+    resetRouteRequested = Signal(object)
 
     def __init__(
         self,
@@ -360,9 +407,11 @@ class GraphScene(QGraphicsScene):
         can_deep_copy: CanDeepCopy | None = None,
         templates_provider: TemplatesProvider | None = None,
         parent: QWidget | None = None,
+        favorites: Favorites | None = None,
     ) -> None:
         super().__init__(parent)
         self.graph_model = graph_model
+        self._favorites = favorites
         self._validator = validator
         self._can_deep_copy: CanDeepCopy = (
             can_deep_copy if can_deep_copy is not None else (lambda _id: True)
@@ -389,8 +438,24 @@ class GraphScene(QGraphicsScene):
         #: every drag frame.
         self._edges_by_node: dict[int, set[EdgeItem]] = {}
         self._ghost: GhostEdge | None = None
+        #: The Cut Connections line while Alt + right-drag is active.
+        self._cut: CutLineItem | None = None
+        #: An angled link's segment drag in progress: the edge item,
+        #: the dragged segment, the route geometry and press position
+        #: it started from, and whether it has moved yet.
+        self._route_drag: _RouteDrag | None = None
         self._drag_src: tuple[int, str | None, str | None] | None = None
+        #: The port picked for the Canvas tab's Port card: ``(node id,
+        #: role, name)`` with role ``'input'`` or ``'output'``, or
+        #: ``None``.  View-only; never saved.
+        self.selected_port: tuple[int, str, str] | None = None
+        #: An output dot under the left button and where it went down:
+        #: a release over it without movement selects it.
+        self._port_press: tuple[PortDot, QPointF] | None = None
         self._sel_guard = False
+        #: A title-band group drag in progress (start positions and the
+        #: accumulated delta), used for grid snapping.
+        self._group_drag: _GroupDrag | None = None
         #: The ids of the interactive drag currently in progress,
         #: or ``None`` outside one; and
         #: whether ``dragMoved`` has already fired for it once (further
@@ -413,17 +478,26 @@ class GraphScene(QGraphicsScene):
             warnings.warn(str(exc), stacklevel=2)
         extent = float(APP["scene_extent"])
         self.setSceneRect(-extent, -extent, 2 * extent, 2 * extent)
+        # A node graph is a small, highly dynamic scene: cards resize as
+        # ports come and go, edges grow a glow halo while a pass runs,
+        # groups are torn down and rebuilt.  Qt's spatial index gains
+        # nothing at this item count and depends on every item
+        # announcing a bounding-rect change before it happens; a plain
+        # linear scan has no such contract to break.
+        self.setItemIndexMethod(QGraphicsScene.ItemIndexMethod.NoIndex)
 
         graph_model.nodeAdded.connect(self._on_node_added)
         graph_model.nodeRemoved.connect(self._on_node_removed)
         graph_model.nodeDirtied.connect(self._on_node_dirtied)
         graph_model.edgeAdded.connect(self._on_edge_added)
         graph_model.edgeRemoved.connect(self._on_edge_removed)
+        graph_model.edgeRouteChanged.connect(self._on_edge_route_changed)
         graph_model.groupAdded.connect(self._on_group_added)
         graph_model.groupRemoved.connect(self._on_group_removed)
         graph_model.noteAdded.connect(self._on_note_added)
         graph_model.noteRemoved.connect(self._on_note_removed)
         graph_model.selectionChanged.connect(self._on_model_selection)
+        graph_model.selectionChanged.connect(lambda _ids: self._set_selected_port(None))
         self.selectionChanged.connect(self._on_qt_selection)
 
         # Build items for a pre-populated graph (a loaded session).
@@ -670,6 +744,7 @@ class GraphScene(QGraphicsScene):
         item = self._node_items.pop(node_id, None)
         if item is not None:
             self.removeItem(item)
+        self._check_selected_port()
         self._order.remove(node_entry(node_id))
         self.apply_stacking()
 
@@ -755,7 +830,12 @@ class GraphScene(QGraphicsScene):
                 item.reanchor()
 
     def _on_edge_added(self, edge: DataEdge) -> None:
-        item = EdgeItem(edge, self.display_item, edge_style=self._current_edge_style)
+        item = EdgeItem(
+            edge,
+            self.display_item,
+            edge_style=self._current_edge_style,
+            route=partial(self.graph_model.edge_route, edge),
+        )
         self._edge_items[item.key] = item
         self._edges_by_node.setdefault(edge.src, set()).add(item)
         self._edges_by_node.setdefault(edge.dst, set()).add(item)
@@ -769,14 +849,23 @@ class GraphScene(QGraphicsScene):
             (edge.src, edge.dst, edge.port, edge.component, edge.src_port)
         )
 
+    def _on_edge_route_changed(self, edge: DataEdge) -> None:
+        item = self._edge_items.get(
+            (edge.src, edge.dst, edge.port, edge.component, edge.src_port)
+        )
+        if item is not None:
+            item.update_path()
+
     def _on_node_ports_changed(self, node_id: int) -> None:
-        """A catalog port was exposed or unexposed on ``node_id``'s
-        node (SCHEMA § parameter ports): the node's own
+        """A catalog port was exposed or unexposed (or a quiet port
+        shown or hidden) on ``node_id``'s node (SCHEMA § parameter
+        ports): the node's own
         ``NodeItem`` already rebuilds its dots (subscribed directly to
         ``NodeModel.portsChanged``, ``views/canvas/node_item.py``) --
         this only refits an enclosing group's collapsed boundary dots,
-        which also derive from ``Node.inputs`` (``base/groups.py``'s
+        which also derive from ``Graph.visible_inputs`` (``base/groups.py``'s
         ``boundary_ports``); a no-op for a free (ungrouped) node."""
+        self._check_selected_port()
         if self.graph_model.base.group_of(node_id) is not None:
             self._rebuild_all_groups()
 
@@ -902,8 +991,13 @@ class GraphScene(QGraphicsScene):
             card.moved.connect(self._on_group_card_moved)
             card.dragStarted.connect(self._on_group_card_drag_started)
             card.dragEnded.connect(self._end_drag)
+            # Deferred: the toggle rebuilds every group item, destroying
+            # the very card whose mouse handler emitted the click -- Qt
+            # must finish dispatching that press before the card goes.
             card.expandClicked.connect(
-                lambda gid=group_id: self.groupCollapseToggled.emit(gid, False)
+                lambda gid=group_id: QTimer.singleShot(
+                    0, lambda: self.groupCollapseToggled.emit(gid, False)
+                )
             )
         else:
             members = [
@@ -920,7 +1014,9 @@ class GraphScene(QGraphicsScene):
             self._group_boxes[group_id] = box
             self.addItem(box)
             box.collapseClicked.connect(
-                lambda gid=group_id: self.groupCollapseToggled.emit(gid, True)
+                lambda gid=group_id: QTimer.singleShot(
+                    0, lambda: self.groupCollapseToggled.emit(gid, True)
+                )
             )
 
     def _member_rects(
@@ -985,18 +1081,56 @@ class GraphScene(QGraphicsScene):
         select every member (:meth:`_select_group`), then arm move-
         coalescing over the whole group."""
         self._select_group(group_id)
-        self._begin_drag(self.graph_model.base.all_members(group_id))
+        members = self.graph_model.base.all_members(group_id)
+        self._begin_drag(members)
+        self._group_drag = self._group_drag_state(members)
+
+    def _group_drag_state(self, members: Iterable[int]) -> _GroupDrag:
+        """The members' start positions for a title-band drag, with an
+        empty accumulated delta."""
+        origin = {
+            member_id: tuple(self.graph_model.node_model(member_id).position)
+            for member_id in members
+        }
+        return _GroupDrag(origin, 0.0, 0.0)
 
     def _drag_group(self, group_id: int, dx: float, dy: float) -> None:
         """A ``GroupBoxItem`` title-band drag delta: shift every
         transitive member's position -- their own ``NodeItem.moved``
         signals do the edge re-path and box refit
         (:meth:`_on_node_item_moved`), and a nested collapsed card
-        re-syncs its own position from its members the same way."""
-        for member_id in self.graph_model.base.all_members(group_id):
+        re-syncs its own position from its members the same way.
+
+        With node snapping active the deltas accumulate from the
+        drag's start positions and each member lands on
+        ``origin + accumulated``, snapped to the grid."""
+        members = self.graph_model.base.all_members(group_id)
+        spacing = grid_snap("nodes")
+        if spacing is None:
+            for member_id in members:
+                model = self.graph_model.node_model(member_id)
+                mx, my = model.position
+                model.set_position(mx + dx, my + dy)
+            if self._group_drag is not None:
+                self._group_drag.dx += dx
+                self._group_drag.dy += dy
+            return
+        drag = self._group_drag
+        if drag is None:
+            drag = self._group_drag = self._group_drag_state(members)
+        drag.dx += dx
+        drag.dy += dy
+        for member_id, (ox, oy) in drag.origin.items():
             model = self.graph_model.node_model(member_id)
-            mx, my = model.position
-            model.set_position(mx + dx, my + dy)
+            model.set_position(*snap_point(ox + drag.dx, oy + drag.dy, spacing))
+
+    def drop_point(self, pos: QPointF) -> QPointF:
+        """``pos`` snapped to the grid when node snapping is active (the
+        add-at-cursor placement), else unchanged."""
+        spacing = grid_snap("nodes")
+        if spacing is None:
+            return pos
+        return QPointF(*snap_point(pos.x(), pos.y(), spacing))
 
     # -- interactive drag move-coalescing -------------------------------------
 
@@ -1030,6 +1164,7 @@ class GraphScene(QGraphicsScene):
         """The drag's release -- accepts (and ignores) an optional
         group id, so it doubles as ``GroupBoxItem``'s ``on_drag_end``
         callback and as a bare-signal ``dragEnded`` slot."""
+        self._group_drag = None
         if self._dragging_ids is not None:
             self._dragging_ids = None
             self._drag_recorded = False
@@ -1189,6 +1324,15 @@ class GraphScene(QGraphicsScene):
                 return item
         return None
 
+    def _edge_menu(self, item: EdgeItem) -> QMenu:
+        """The edge's right-click menu: Disconnect, and Reset path
+        (enabled only while the edge carries a route)."""
+        menu = QMenu()
+        menu.addAction("Disconnect")
+        reset = menu.addAction("Reset path")
+        reset.setEnabled(self.graph_model.edge_route(item.edge) is not None)
+        return menu
+
     def _context_ids(self, item: _ContextTarget) -> tuple[int, ...]:
         if isinstance(item, NodeItem):
             return (item.node_id,)
@@ -1210,6 +1354,11 @@ class GraphScene(QGraphicsScene):
     def contextMenuEvent(  # noqa: N802 (Qt API)
         self, event: QGraphicsSceneContextMenuEvent
     ) -> None:
+        if event.modifiers() & Qt.KeyboardModifier.AltModifier:
+            # Alt + right press starts a Cut Connections drag; macOS
+            # opens the context menu on the press itself.
+            event.accept()
+            return
         port = self._port_at(event.scenePos())
         if port is not None:
             menu = self._acceptor_menu_for(port)
@@ -1257,6 +1406,17 @@ class GraphScene(QGraphicsScene):
             # card, or a group's own card/box, may each host at most
             # one note.
             on_note, note_present = self._host_note_option(node)
+            favorite_kwargs: dict[str, Any] = {}
+            if self._favorites is not None:
+                if isinstance(node, NodeItem):
+                    type_name = type(
+                        self.graph_model.node_model(node.node_id).base
+                    ).type_name
+                    label, callback = node_favorite_option(self._favorites, type_name)
+                else:
+                    label = GROUP_FAVORITE_LABEL
+                    callback = partial(self.graphActionRequested.emit, "favorite_group")
+                favorite_kwargs = {"on_favorite": callback, "favorite_label": label}
             # Parentless, like the edge Disconnect menu below: a scene
             # is not a QWidget, and exec() blocks while the local ref
             # keeps the menu alive.
@@ -1268,19 +1428,22 @@ class GraphScene(QGraphicsScene):
                 on_holder=on_holder,
                 on_note=on_note,
                 note_present=note_present,
+                **favorite_kwargs,
             )
             menu.exec(event.screenPos())
             event.accept()
             return
         item = self._edge_at(event.scenePos())
         if item is not None:
-            menu = QMenu()
-            action = menu.addAction("Disconnect")
-            if menu.exec(event.screenPos()) is action:
-                edge = item.edge
+            menu = self._edge_menu(item)
+            chosen = menu.exec(event.screenPos())
+            edge = item.edge
+            if chosen is not None and chosen.text() == "Disconnect":
                 self.disconnectRequested.emit(
                     edge.src, edge.dst, edge.port, edge.component
                 )
+            elif chosen is not None and chosen.text() == "Reset path":
+                self.resetRouteRequested.emit(edge)
             event.accept()
             return
         # Empty canvas: the Nodes tree + Stock ▸ / Saved ▸, plus
@@ -1293,6 +1456,16 @@ class GraphScene(QGraphicsScene):
             return
         pos = event.scenePos()
         stock, user = self._templates_provider()
+        favorite_kwargs = {}
+        if self._favorites is not None:
+            favorite_nodes, favorite_groups = favorite_rows(
+                self._favorites, NODE_REGISTRY, stock, user
+            )
+            favorite_kwargs = {
+                "favorite_nodes": favorite_nodes,
+                "favorite_groups": [(label, path) for _k, label, path in favorite_groups],
+                "favorites_shown": True,
+            }
         menu = build_canvas_menu(
             NODE_REGISTRY,
             lambda type_name: self._on_canvas_add(type_name, pos.x(), pos.y()),
@@ -1302,6 +1475,7 @@ class GraphScene(QGraphicsScene):
             None,
             on_note=lambda: self.noteAddRequested.emit(None, pos.x(), pos.y()),
             on_layout=lambda: self.graphActionRequested.emit("optimize_layout"),
+            **favorite_kwargs,
         )
         menu.exec(event.screenPos())
         event.accept()
@@ -1352,6 +1526,59 @@ class GraphScene(QGraphicsScene):
                 return item
         return None
 
+    def _selected_dot(self) -> PortDot | None:
+        """The dot :attr:`selected_port` names, if it is still drawn."""
+        if self.selected_port is None:
+            return None
+        node_id, role, name = self.selected_port
+        item = self._node_items.get(node_id)
+        if item is None or not item.isVisible():
+            return None
+        if role == "input":
+            return item.in_ports.get(name)
+        return item.out_port
+
+    def _set_selected_port(self, selection: tuple[int, str, str] | None) -> None:
+        """Select ``selection`` (``None`` clears), moving the ring and
+        emitting :attr:`portSelectionChanged` on a change."""
+        if selection == self.selected_port:
+            return
+        old = self._selected_dot()
+        if old is not None:
+            old.set_selected(False)
+        self.selected_port = selection
+        new = self._selected_dot()
+        if new is not None:
+            new.set_selected(True)
+        self.portSelectionChanged.emit(selection)
+
+    def _check_selected_port(self) -> None:
+        """Clear the selection when its node left the graph or its dot is
+        no longer drawn; otherwise redraw the ring on the (possibly
+        rebuilt) dot."""
+        if self.selected_port is None:
+            return
+        dot = self._selected_dot()
+        if dot is None:
+            self._set_selected_port(None)
+        else:
+            dot.set_selected(True)
+
+    def _selectable_port(self, port: PortDot) -> bool:
+        """Whether ``port`` can be picked for the Port card: an input
+        or the ordinary output of a node whose card honors port sides."""
+        if port.role not in ("input", "output") or self._event_name(port) is not None:
+            return False
+        if port.node_id not in self._node_items:
+            return False
+        return self.graph_model.node_model(port.node_id).supports_port_sides
+
+    def _pick_port(self, port: PortDot) -> None:
+        """Select ``port`` (and its node, which the Port card follows)."""
+        if self.graph_model.selection != (port.node_id,):
+            self.graph_model.select_many([port.node_id])
+        self._set_selected_port((port.node_id, port.role, port.name))
+
     def _event_name(self, port: PortDot) -> str | None:
         """``port.name`` if it names a declared event of its owning
         node (an event dot, not the ordinary single output dot -- both
@@ -1379,12 +1606,12 @@ class GraphScene(QGraphicsScene):
         graph = self.graph_model.base
         if port.node_id not in graph:
             return None
-        kinds = source_kinds(graph.node(port.node_id))
+        node_id = port.node_id
+        component = port.name if port.role == "component" else None
+        kinds = source_kinds(graph.node(node_id), component)
         matches = acceptors_for(kinds, NODE_REGISTRY)
         if not matches:
             return None
-        node_id = port.node_id
-        component = port.name if port.role == "component" else None
 
         def _on_pick(type_name: str, port_name: str) -> None:
             self.acceptorRequested.emit(node_id, type_name, port_name, component)
@@ -1482,6 +1709,15 @@ class GraphScene(QGraphicsScene):
         self, event: QGraphicsSceneMouseEvent
     ) -> None:
         port = self._port_at(event.scenePos())
+        self._port_press = None
+        if event.button() == Qt.MouseButton.LeftButton:
+            if port is not None and port.role == "input" and self._selectable_port(port):
+                self._pick_port(port)
+                event.accept()
+                return
+            if port is not None and port.role == "output" and self._selectable_port(port):
+                self._port_press = (port, QPointF(event.scenePos()))
+            self._set_selected_port(None)
         if (
             port is not None
             and port.role in ("output", "component")
@@ -1506,7 +1742,47 @@ class GraphScene(QGraphicsScene):
                     dot.set_highlight(self._verdict(dot))
             event.accept()
             return
+        alt = bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+        if (
+            port is None
+            and alt
+            and event.button() == Qt.MouseButton.RightButton
+            and self._target_at(event.scenePos()) is None
+        ):
+            self._cut = CutLineItem(event.scenePos())
+            self.addItem(self._cut)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton and port is None and not alt:
+            hit = self._segment_hit(event.scenePos())
+            if hit is not None:
+                item, (seg_index, _orientation) = hit
+                geometry = item.geometry
+                assert geometry is not None
+                self._route_drag = _RouteDrag(
+                    item, seg_index, geometry, QPointF(event.scenePos())
+                )
+                self.routeDragStarted.emit(item.edge)
+                event.accept()
+                return
         super().mousePressEvent(event)
+
+    def _segment_hit(
+        self, scene_pos: QPointF
+    ) -> tuple[EdgeItem, tuple[int, str]] | None:
+        """The angled edge and draggable segment under ``scene_pos``
+        (nothing but the canvas or an edge there), else ``None``."""
+        if self._target_at(scene_pos) is not None:
+            return None
+        item = self._edge_at(scene_pos)
+        return None if item is None else self._segment_pair(item, scene_pos)
+
+    @staticmethod
+    def _segment_pair(
+        item: EdgeItem, scene_pos: QPointF
+    ) -> tuple[EdgeItem, tuple[int, str]] | None:
+        segment = item.segment_at(scene_pos)
+        return None if segment is None else (item, segment)
 
     def mouseMoveEvent(  # noqa: N802 (Qt API)
         self, event: QGraphicsSceneMouseEvent
@@ -1518,6 +1794,29 @@ class GraphScene(QGraphicsScene):
                 self._ghost.set_verdict(self._verdict(dst))
             else:
                 self._ghost.set_verdict(None)
+            event.accept()
+            return
+        if self._cut is not None:
+            self._cut.set_end(event.scenePos())
+            self._update_cut_preview()
+            event.accept()
+            return
+        if self._route_drag is not None:
+            drag = self._route_drag
+            delta = event.scenePos() - drag.press
+            dx, dy = delta.x(), delta.y()
+            spacing = grid_snap("links")
+            if spacing is not None:
+                x0, y0 = drag.geometry.points[drag.segment]
+                dx = snap_value(x0 + dx, spacing) - x0
+                dy = snap_value(y0 + dy, spacing) - y0
+            shifted = shift_segment(
+                drag.item.waypoints(), drag.geometry, drag.segment, dx, dy
+            )
+            if not drag.moved:
+                drag.moved = True
+                self.routeDragMoved.emit()
+            self.graph_model.set_edge_route(drag.item.edge, shifted)
             event.accept()
             return
         super().mouseMoveEvent(event)
@@ -1532,14 +1831,159 @@ class GraphScene(QGraphicsScene):
             self._drag_src = None
             self._clear_highlights()
             dst = self._port_at(event.scenePos())
-            if drag_src is not None and dst is not None and dst.role == "input":
+            press, self._port_press = self._port_press, None
+            if (
+                press is not None
+                and dst is press[0]
+                and (event.scenePos() - press[1]).manhattanLength() < 4.0
+            ):
+                self._pick_port(dst)
+            elif drag_src is not None and dst is not None and dst.role == "input":
                 src_id, component, src_port = drag_src
                 self.connectRequested.emit(
                     src_id, dst.node_id, dst.name, component, src_port
                 )
             event.accept()
             return
+        if self._cut is not None:
+            self._cut.set_end(event.scenePos())
+            keys = tuple(item.key for item in self._crossed_edges())
+            self._end_cut()
+            if keys:
+                self.cutRequested.emit(keys)
+            event.accept()
+            return
+        if self._route_drag is not None:
+            self._route_drag = None
+            self.routeDragEnded.emit()
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(  # noqa: N802 (Qt API)
+        self, event: QGraphicsSceneMouseEvent
+    ) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.scenePos()
+            item = (
+                self._edge_at(pos) if self._target_at(pos) is None else None
+            )
+            if item is not None and item.geometry is not None:
+                waypoints = item.waypoints()
+                index = item.waypoint_at(pos)
+                if index is not None:
+                    edited = remove_waypoint(waypoints, index)
+                else:
+                    segment = item.segment_at(pos)
+                    point = (pos.x(), pos.y())
+                    spacing = grid_snap("links")
+                    if spacing is not None:
+                        point = snap_point(*point, spacing)
+                    edited = (
+                        None
+                        if segment is None
+                        else insert_waypoint(waypoints, item.geometry, segment[0], point)
+                    )
+                if edited is not None:
+                    self.routeEditRequested.emit(item.edge, tuple(edited))
+                    event.accept()
+                    return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 (Qt API)
+        if event.key() == Qt.Key.Key_Escape and self._cancel_gestures():
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    # -- cut connections / route drags -----------------------------------------
+
+    def _visible_edges(self) -> list[EdgeItem]:
+        return [item for item in self._edge_items.values() if item.isVisible()]
+
+    def _crossed_edges(self) -> list[EdgeItem]:
+        """The visible edges the cut line currently crosses."""
+        cut = self._cut
+        if cut is None:
+            return []
+        line = cut.line()
+        c0, c1 = (line.x1(), line.y1()), (line.x2(), line.y2())
+        thin = QPainterPathStroker()
+        thin.setWidth(1.0)
+        cut_path = QPainterPath(QPointF(*c0))
+        cut_path.lineTo(QPointF(*c1))
+        cut_shape = thin.createStroke(cut_path)
+        crossed: list[EdgeItem] = []
+        for item in self._visible_edges():
+            polyline = item.cut_polyline
+            if polyline is not None:
+                hit = polyline_crosses(polyline, c0, c1)
+            else:
+                hit = thin.createStroke(item.path()).intersects(cut_shape)
+            if hit:
+                crossed.append(item)
+        return crossed
+
+    def _update_cut_preview(self) -> None:
+        crossed = {id(item) for item in self._crossed_edges()}
+        for item in self._edge_items.values():
+            item.set_cut_preview(id(item) in crossed)
+
+    def _end_cut(self) -> None:
+        if self._cut is not None:
+            self.removeItem(self._cut)
+            self._cut = None
+        for item in self._edge_items.values():
+            item.set_cut_preview(False)
+
+    def _cancel_gestures(self) -> bool:
+        """Abort an active cut or segment drag (Escape); True if one
+        was active."""
+        if self._cut is not None:
+            self._end_cut()
+            return True
+        if self._route_drag is not None:
+            drag = self._route_drag
+            self._route_drag = None
+            edge = drag.item.edge
+            if edge in self.graph_model.base.data_edges():
+                self.graph_model.set_edge_route(edge, drag.start_waypoints)
+            self.routeDragEnded.emit()
+            return True
+        return False
+
+
+class _GroupDrag:
+    """State of one title-band group drag: each member's start position
+    and the delta accumulated since the press."""
+
+    __slots__ = ("origin", "dx", "dy")
+
+    def __init__(
+        self, origin: dict[int, tuple[float, float]], dx: float, dy: float
+    ) -> None:
+        self.origin = origin
+        self.dx = dx
+        self.dy = dy
+
+
+class _RouteDrag:
+    """State of one angled-link segment drag (see
+    :attr:`GraphScene._route_drag`)."""
+
+    __slots__ = ("item", "segment", "geometry", "press", "moved", "start_waypoints")
+
+    def __init__(
+        self, item: EdgeItem, segment: int, geometry: Any, press: QPointF
+    ) -> None:
+        self.item = item
+        self.segment = segment
+        self.geometry = geometry
+        self.press = press
+        self.moved = False
+        #: The route the drag began from (``None`` = automatic), for
+        #: Escape to restore.
+        self.start_waypoints = item.waypoints() or None
 
 
 def _is_trackpad_scroll(event: QWheelEvent) -> bool:
@@ -1571,6 +2015,28 @@ def _fire_graph_action(view: GraphView, action: str) -> None:
         scene.graphActionRequested.emit(action)
 
 
+def _fire_nudge(view: GraphView, ux: float, uy: float, far: bool) -> None:
+    """Emit a nudge along the unit direction ``(ux, uy)``: one grid cell
+    (``NUDGE_FAR_CELLS`` with ``far``) while node snapping is active,
+    else :data:`NUDGE_STEP` (:data:`NUDGE_FAR_STEP`)."""
+    scene = view.scene()
+    if isinstance(scene, GraphScene):
+        spacing = grid_snap("nodes")
+        if spacing is None:
+            step = NUDGE_FAR_STEP if far else NUDGE_STEP
+        else:
+            step = spacing * (NUDGE_FAR_CELLS if far else 1)
+        scene.nudgeRequested.emit(ux * step, uy * step)
+
+
+def _fire_port_side(view: GraphView, side: str) -> None:
+    """Request the selected port's side; a silent no-op with no port
+    selected or a non-:class:`GraphScene` scene."""
+    scene = view.scene()
+    if isinstance(scene, GraphScene) and scene.selected_port is not None:
+        scene.portSideRequested.emit(*scene.selected_port, side)
+
+
 def _fire_select_all(view: GraphView) -> None:
     scene = view.scene()
     if isinstance(scene, GraphScene):
@@ -1588,11 +2054,43 @@ _GRAPH_ACTION_SHORTCUTS: tuple[str, ...] = (
 )
 
 
+#: Nudge step in scene units (the Canvas tab's X/Y unit) and its
+#: Shift-held multiple.
+NUDGE_STEP = 1.0
+NUDGE_FAR_STEP = 10.0
+#: The Shift-held nudge in grid cells while node snapping is active.
+NUDGE_FAR_CELLS = 5
+
+#: Nudge command id -> (unit dx, unit dy, far); canvas y grows downward.
+_NUDGE_DELTAS: tuple[tuple[str, float, float, bool], ...] = (
+    ("graph.nudge_left", -1.0, 0.0, False),
+    ("graph.nudge_right", 1.0, 0.0, False),
+    ("graph.nudge_up", 0.0, -1.0, False),
+    ("graph.nudge_down", 0.0, 1.0, False),
+    ("graph.nudge_left_far", -1.0, 0.0, True),
+    ("graph.nudge_right_far", 1.0, 0.0, True),
+    ("graph.nudge_up_far", 0.0, -1.0, True),
+    ("graph.nudge_down_far", 0.0, 1.0, True),
+)
+
+#: Port-side command id -> the side it selects.
+_PORT_SIDE_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("graph.port_left", "left"),
+    ("graph.port_right", "right"),
+    ("graph.port_up", "top"),
+    ("graph.port_down", "bottom"),
+)
+
+
 def install_view_shortcuts(view: GraphView) -> tuple[QShortcut, ...]:
     """Install every live ``QShortcut`` :class:`GraphView` owns
     directly: the stacking-order commands plus copy / deep_copy /
     optimize_layout (:data:`_GRAPH_ACTION_SHORTCUTS`, SCHEMA "Groups"
-    -- Stacking order), ``graph.select_all``, and ``view.reset``.
+    -- Stacking order), ``graph.select_all``, ``view.reset``, and the
+    eight ``graph.nudge_*`` arrow chords (:data:`_NUDGE_DELTAS`) and
+    the four ``graph.port_*`` port-side chords
+    (:data:`_PORT_SIDE_COMMANDS`), which use widget-with-children
+    context so they fire only with the canvas focused.
 
     ``view.zoom_in``/``view.zoom_out``/``view.fit_selection``/
     ``view.fit_all`` moved to ``QAction``s on the View menu
@@ -1606,9 +2104,9 @@ def install_view_shortcuts(view: GraphView) -> tuple[QShortcut, ...]:
     ``view.reset``) at fire time rather than closing over a scene
     reference, so the bindings keep working across a session load's
     scene swap (``GraphView.setScene`` -- :class:`PvaMainWindow` builds
-    a fresh :class:`GraphScene` on every load); the graph-action and
-    select-all slots are a silent no-op when the current scene is not
-    (yet) a :class:`GraphScene`.  Called once, from
+    a fresh :class:`GraphScene` on every load); the graph-action,
+    select-all, nudge, and port-side slots are a silent no-op when the current
+    scene is not (yet) a :class:`GraphScene`.  Called once, from
     :meth:`GraphView.__init__`.
     """
     shortcuts: list[QShortcut] = []
@@ -1616,6 +2114,18 @@ def install_view_shortcuts(view: GraphView) -> tuple[QShortcut, ...]:
         for sequence in key_sequences(f"graph.{action}"):
             shortcut = QShortcut(sequence, view)
             shortcut.activated.connect(partial(_fire_graph_action, view, action))
+            shortcuts.append(shortcut)
+    for command, ux, uy, far in _NUDGE_DELTAS:
+        for sequence in key_sequences(command):
+            shortcut = QShortcut(sequence, view)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(partial(_fire_nudge, view, ux, uy, far))
+            shortcuts.append(shortcut)
+    for command, side in _PORT_SIDE_COMMANDS:
+        for sequence in key_sequences(command):
+            shortcut = QShortcut(sequence, view)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(partial(_fire_port_side, view, side))
             shortcuts.append(shortcut)
     for sequence in key_sequences("graph.select_all"):
         shortcut = QShortcut(sequence, view)
@@ -1776,6 +2286,9 @@ class GraphView(QGraphicsView):
         """The scene position under the mouse cursor, or ``None`` when
         the cursor sits outside this view's viewport.
 
+        The point is grid-snapped while node snapping is active
+        (:meth:`GraphScene.drop_point`).
+
         Used by ``app.py``'s ``_open_palette`` / ``_on_add_node`` so a
         keyboard-triggered add lands under the cursor when it is over
         the canvas, and cascades otherwise.  Deliberately does **not**
@@ -1792,6 +2305,9 @@ class GraphView(QGraphicsView):
         if not viewport.rect().contains(local):
             return None
         scene_pos = self.mapToScene(local)
+        scene = self.scene()
+        if isinstance(scene, GraphScene):
+            scene_pos = scene.drop_point(scene_pos)
         return (scene_pos.x(), scene_pos.y())
 
     def reset_view(self) -> None:

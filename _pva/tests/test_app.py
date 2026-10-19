@@ -74,7 +74,7 @@ class TestImports:
         assert callable(_pva.views.settings.SettingsDialog)
         assert callable(_pva.views.session_ui.SessionFiles)
         assert callable(_pva.controllers.feedback.FeedbackRelay)
-        assert callable(_pva.views.capture_ui.CaptureMenu)
+        assert callable(_pva.views.capture_ui.ExportMenu)
 
     def test_dataset_table_module_smoke(self) -> None:
         """Import smoke of the dataset value table modules (SCHEMA §
@@ -153,7 +153,7 @@ class TestBuildCoreSettings:
         import _pva.base.settings as settings_mod
         from _pva.base.settings import get_settings
 
-        cfg = pva_home / "settings.yaml"
+        cfg = pva_home / "user-settings" / "settings.yaml"
         cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text(yaml.safe_dump({"tracer.n": -1}))
         settings_mod._SettingsSingleton.instance = None
@@ -190,7 +190,7 @@ class TestBuildCoreSettings:
         # let that escape uncaught.
         import _pva.base.settings as settings_mod
 
-        cfg = pva_home / "settings.yaml"
+        cfg = pva_home / "user-settings" / "settings.yaml"
         cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text("tracer.n: [unclosed")
         settings_mod._SettingsSingleton.instance = None
@@ -215,7 +215,7 @@ class TestBuildCorePlotterTheme:
     def test_bad_plotter_theme_file_reported_and_build_core_still_builds(
         self, pva_home, restore_plotter_theme
     ) -> None:
-        cfg = pva_home / "plotter.toml"
+        cfg = pva_home / "user-settings" / "plotter.toml"
         cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text("not valid toml [[[")
 
@@ -242,7 +242,7 @@ class TestBuildCorePlotterTheme:
     def test_type_mismatch_key_reported_and_build_core_still_builds(
         self, pva_home, restore_plotter_theme
     ) -> None:
-        cfg = pva_home / "plotter.toml"
+        cfg = pva_home / "user-settings" / "plotter.toml"
         cfg.parent.mkdir(parents=True, exist_ok=True)
         cfg.write_text('[theme]\n"font.size" = "big"\n')
 
@@ -401,7 +401,7 @@ class TestRenderOnlyRedraw:
         core.viewport_ctrl.auto_evaluate = True
         src_id, plot_id = self._chain(core)
         fake: RecordingViewport = core.viewport_ctrl.viewport
-        core.dispatch.request_pass()
+        # Wiring the Plot into the Plotter already rendered it.
         assert len(fake.executed) == 1
         assert fake.executed[0].visible
 
@@ -417,7 +417,6 @@ class TestRenderOnlyRedraw:
         core.viewport_ctrl.auto_evaluate = True
         _, plot_id = self._chain(core)
         fake: RecordingViewport = core.viewport_ctrl.viewport
-        core.dispatch.request_pass()
         plot = core.graph_model.base.node(plot_id)
         plot.params.set("show", False)
         assert len(fake.executed) == 2
@@ -662,6 +661,44 @@ class TestGraphActionRouting:
         app_module.PvaMainWindow._on_graph_action(fake_window, "save_group")
         assert calls == []
 
+    def test_scene_nudge_reaches_editing_move_selection(
+        self, core: PvaCore, qapp
+    ) -> None:
+        """``PvaMainWindow._make_scene`` connects ``nudgeRequested`` to
+        ``editing.move_selection`` -- called unbound on a bare
+        stand-in so no full window is built."""
+        from unittest.mock import MagicMock
+
+        import _pva.app as app_module
+
+        fake_window = MagicMock()
+        fake_window.core = core
+        scene = app_module.PvaMainWindow._make_scene(fake_window, core.graph_model)
+        node_id = core.graph_model.add_node(ArraySource())
+        core.graph_model.node_model(node_id).set_position(0.0, 0.0)
+        core.graph_model.select_many([node_id])
+        scene.nudgeRequested.emit(1.0, -10.0)
+        assert core.graph_model.node_model(node_id).position == (1.0, -10.0)
+
+    def test_scene_port_side_reaches_editing_place_port(
+        self, core: PvaCore, qapp, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``_make_scene`` connects ``portSideRequested`` to
+        ``editing.place_port``."""
+        from unittest.mock import MagicMock
+
+        import _pva.app as app_module
+
+        calls: list[tuple] = []
+        monkeypatch.setattr(
+            core.editing, "place_port", lambda *args: calls.append(args) or True
+        )
+        fake_window = MagicMock()
+        fake_window.core = core
+        scene = app_module.PvaMainWindow._make_scene(fake_window, core.graph_model)
+        scene.portSideRequested.emit(7, "input", "x", "top")
+        assert calls == [(7, "input", "x", "top")]
+
     def test_order_action_routes_to_scene_restack(
         self, core: PvaCore, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -825,6 +862,33 @@ class TestSessionRoundTrip:
             fresh.base.node(reader_id).params["path"].value
             == "/tmp/nonexistent_rho002.h5"
         )
+
+    def test_viewport_hooks_round_trip_through_save_and_load(
+        self, core: PvaCore, tmp_path
+    ) -> None:
+        from _pva.base.session import ViewportCamera
+
+        pid = core.session.ensure_main_plotter()
+        vc = ViewportCamera(
+            pid,
+            {
+                "position": [1.0, 2.0, 3.0],
+                "focal": [0.0, 0.0, 0.0],
+                "up": [0.0, 0.0, 1.0],
+                "view_angle": 30.0,
+                "parallel": False,
+            },
+            "los",
+            True,
+            None,
+        )
+        core.session.collect_viewports = lambda: [vc]
+        restored: list[tuple] = []
+        core.session.restore_viewports = lambda entries: restored.append(tuple(entries))
+        path = core.session.save(tmp_path / "views.pyv")
+        assert path is not None
+        assert core.session.load(path) is not None
+        assert restored == [(vc,)]
 
     def test_edits_on_the_loaded_graph_reach_the_dispatch(
         self, core: PvaCore, tmp_path, monkeypatch: pytest.MonkeyPatch
@@ -1267,6 +1331,56 @@ class TestEmitPlotterEvent:
         )  # must not raise
 
 
+class TestInitialGeometry:
+    """``PvaMainWindow._apply_initial_geometry`` -- the deferred resize
+    and layout restore; the window itself cannot be built offscreen, so
+    the method is called unbound on a stand-in and the constructor is
+    checked at source level."""
+
+    def test_resizes_then_restores_layout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        import _pva.app as app_module
+
+        monkeypatch.setattr(app_module.shiboken6, "isValid", lambda obj: True)
+        window = MagicMock()
+        app_module.PvaMainWindow._apply_initial_geometry(window)
+        assert window.mock_calls[0] == (
+            "resize",
+            (
+                int(app_module.APP["window_width"]),
+                int(app_module.APP["window_height"]),
+            ),
+            {},
+        )
+        assert window.mock_calls[1:] == [("pane_docks.restore_layout", (), {})]
+        window.pane_docks.restore_layout.assert_called_once_with()
+
+    def test_constructor_defers_the_geometry_step(self) -> None:
+        import inspect
+
+        import _pva.app as app_module
+
+        source = inspect.getsource(app_module.PvaMainWindow.__init__)
+        assert "QTimer.singleShot(0, self._apply_initial_geometry)" in source
+        assert "self.pane_docks.restore_layout()" not in source
+        assert "self.resize(" not in source
+
+    def test_invalid_window_is_left_untouched(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import MagicMock
+
+        import _pva.app as app_module
+
+        monkeypatch.setattr(app_module.shiboken6, "isValid", lambda obj: False)
+        window = MagicMock()
+        app_module.PvaMainWindow._apply_initial_geometry(window)
+        assert window.mock_calls == []
+
+
 # ---------------------------------------------------------------------------
 # Full-window smoke (QApplication-gated; expected to skip headless)
 # ---------------------------------------------------------------------------
@@ -1286,6 +1400,20 @@ class TestWindowSmoke:
             assert window.terminal_pane is not None
             assert window.metrics_pane is not None
             assert core.viewport_ctrl.auto_evaluate is True
+        finally:
+            window.close()
+
+    def test_first_show_starts_the_worker_then_runs_the_callbacks(self, qapp) -> None:
+        from _pva.app import build_app
+
+        window, core = build_app(show=False)
+        seen: list[bool] = []
+        window.on_first_shown.append(lambda: seen.append(window._worker_started))
+        try:
+            window.show()
+            window.hide()
+            window.show()  # callbacks run on the first show only
+            assert seen == [True]
         finally:
             window.close()
 
@@ -1358,8 +1486,42 @@ class TestWindowSmoke:
         finally:
             window.close()
 
+    def test_help_menu_opens_docs_and_logs(self, qapp, monkeypatch) -> None:
+        """Help is the last menu; PyVisual Help opens ``DOCS_URL``, Report
+        an Issue… opens ``FEEDBACK_URL`` and File ▸ Browse Templates… opens
+        ``TEMPLATES_URL`` through the ``open_external_url`` seam, logging a
+        ``help`` line."""
+        from _pva.app import build_app
+        from _pva.views import menus
+        from _pva.views.branding import DOCS_URL, FEEDBACK_URL, TEMPLATES_URL
+
+        opened: list[str] = []
+        monkeypatch.setattr(menus, "open_external_url", lambda url: opened.append(url) or True)
+        window, core = build_app(show=False)
+        try:
+            assert window.menuBar().actions()[-1].menu() is window.help_menu
+            help_actions = [a for a in window.help_menu.actions() if not a.isSeparator()]
+            assert [a.text() for a in help_actions] == ["PyVisual Help", "Report an Issue…"]
+            help_actions[0].trigger()
+            help_actions[1].trigger()
+            browse = next(
+                a for a in window.file_menu.actions() if a.text() == "Browse Templates…"
+            )
+            browse.trigger()
+            assert opened == [DOCS_URL, FEEDBACK_URL, TEMPLATES_URL]
+            records = list(core.terminal_model.records())
+            assert any(
+                r.source == "help" and r.message == f"opened {DOCS_URL}" for r in records
+            )
+            assert any(
+                r.source == "help" and r.message == f"opened {FEEDBACK_URL}" for r in records
+            )
+        finally:
+            window.close()
+
     def test_view_menu_present(self, qapp) -> None:
-        """The View menu sits between Groups and Capture in the menu bar."""
+        """The Favorites menu follows Groups and the View menu sits
+        between Favorites and Macros in the menu bar."""
         from _pva.app import build_app
 
         window, _core = build_app(show=False)
@@ -1370,11 +1532,31 @@ class TestWindowSmoke:
                 "Edit",
                 "Nodes",
                 "Groups",
+                "Favorites",
                 "View",
-                "Capture",
                 "Macros",
+                "Help",
             ]
             assert window.view_menu.title() == "View"
+            assert window.favorites_menu.title() == "Favorites"
+            assert window.favorites is window.quick_add._favorites
+        finally:
+            window.close()
+
+    def test_saved_camera_views_are_shared(self, qapp, pva_home) -> None:
+        """One ``CameraViews`` store reaches the Camera tab, the Animate
+        controller, and the Export submenu; the tab's → Node button is the
+        editing controller's ``add_camera_node``."""
+        from _pva.app import build_app
+        from _pva.base.camera_views import CameraViews
+
+        window, core = build_app(show=False)
+        try:
+            assert isinstance(window.camera_views, CameraViews)
+            assert window.camera_tab._camera_views is window.camera_views
+            assert core.animate._camera_views is window.camera_views
+            assert window.export_menu._camera_views is window.camera_views
+            assert window.camera_tab._make_camera_node == core.editing.add_camera_node
         finally:
             window.close()
 

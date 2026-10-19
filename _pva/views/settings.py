@@ -72,6 +72,7 @@ from superqt import QSearchableComboBox
 
 from ..base.colormaps import colormap_names
 from ..base.errors import PvaError, SessionError, ValidationError
+from ..base.favorites import Favorites, template_key
 from ..base.settings import (
     NAMESPACE_LABELS,
     SETTING_SPECS,
@@ -100,6 +101,7 @@ from .style import (
     apply_form_spacing,
     apply_pane_margins,
     color_swatch_icon,
+    qta_icon,
 )
 
 __all__ = [
@@ -478,7 +480,7 @@ def _make_directory_setting_editor(
 ) -> tuple[QWidget, Callable[[Any], None]]:
     """The STR editor plus a Browse… button opening the system folder
     picker (``QFileDialog.getExistingDirectory``, the same native
-    dialog the session/capture menus use).  A pick sets the line edit
+    dialog the session/export menus use).  A pick sets the line edit
     and commits through the STR editor's own path, so a canceled
     dialog (empty result) commits nothing; typing still commits on
     ``editingFinished`` exactly as before.  The picker starts in the
@@ -576,6 +578,10 @@ class _GroupsTab(QWidget):
     rebuilds on its own ``aboutToShow``, so no separate invalidation
     hook is needed there).
 
+    With a favorites store, every saved and stock row carries a
+    checkable star toggling that template's favorite; a rename carries
+    the favorite to the new file, a delete drops it.
+
     Signals
     -------
     changed()
@@ -589,10 +595,12 @@ class _GroupsTab(QWidget):
         groups_directory: PathLike | None = None,
         *,
         log: Callable[[str, bool], None] | None = None,
+        favorites: Favorites | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._directory = groups_directory
+        self._favorites = favorites
         self._log = log if log is not None else (lambda message, ok: None)
         self._error_labels: dict[Path, QLabel] = {}
 
@@ -637,11 +645,40 @@ class _GroupsTab(QWidget):
                 self._build_user_row(load_template(path).name, path)
             )
 
+    def _star_button(self, path: Path, parent: QWidget) -> QToolButton | None:
+        """The checkable favorite star for the template at ``path``, or
+        None without a favorites store or a favorite key for the
+        path."""
+        if self._favorites is None:
+            return None
+        key = template_key(path)
+        if key is None:
+            return None
+        entry = ("group", key)
+        button = QToolButton(parent)
+        button.setAutoRaise(True)
+        button.setCheckable(True)
+        button.setToolTip("Favorite")
+        button.setChecked(entry in self._favorites)
+
+        def sync(checked: bool) -> None:
+            button.setIcon(qta_icon("mdi.star" if checked else "mdi.star-outline"))
+
+        sync(button.isChecked())
+        button.toggled.connect(sync)
+        button.clicked.connect(
+            lambda _checked=False, e=entry: self._favorites.toggle(e)
+        )
+        return button
+
     def _build_user_row(self, name: str, path: Path) -> QWidget:
         row = QWidget(self._user_box)
         outer = QVBoxLayout(row)
         outer.setContentsMargins(0, 0, 0, 0)
         line = QHBoxLayout()
+        star = self._star_button(path, row)
+        if star is not None:
+            line.addWidget(star)
         name_edit = QLineEdit(name, row)
         name_edit.editingFinished.connect(
             partial(self._on_rename, name_edit, path, name)
@@ -665,15 +702,26 @@ class _GroupsTab(QWidget):
 
     def _rebuild_stock(self) -> None:
         self._clear_layout(self._stock_layout)
-        for label in sorted(stock_groups().flat()):
-            self._stock_layout.addWidget(QLabel(label, self._stock_box))
+        stock = stock_groups().flat()
+        for label in sorted(stock):
+            if self._favorites is None:
+                self._stock_layout.addWidget(QLabel(label, self._stock_box))
+                continue
+            row = QWidget(self._stock_box)
+            line = QHBoxLayout(row)
+            line.setContentsMargins(0, 0, 0, 0)
+            star = self._star_button(stock[label], row)
+            if star is not None:
+                line.addWidget(star)
+            line.addWidget(QLabel(label, row), 1)
+            self._stock_layout.addWidget(row)
 
     def _on_rename(self, name_edit: QLineEdit, path: Path, current_name: str) -> None:
         new_name = name_edit.text()
         if new_name == current_name:
             return
         try:
-            rename_template(path, new_name, self._directory)
+            new_path = rename_template(path, new_name, self._directory)
         except (SessionError, ValidationError) as exc:
             name_edit.blockSignals(True)
             name_edit.setText(current_name)
@@ -684,6 +732,10 @@ class _GroupsTab(QWidget):
                 error.setVisible(True)
             self._log(str(exc), False)
             return
+        if self._favorites is not None:
+            old_key, new_key = template_key(path), template_key(new_path)
+            if old_key is not None and new_key is not None:
+                self._favorites.rename(("group", old_key), ("group", new_key))
         self._log(f"group renamed to {new_name!r}", True)
         self.changed.emit()
         self._refresh_soon()
@@ -698,6 +750,10 @@ class _GroupsTab(QWidget):
                 error.setVisible(True)
             self._log(str(exc), False)
             return
+        if self._favorites is not None:
+            key = template_key(path)
+            if key is not None:
+                self._favorites.remove(("group", key))
         self._log(f"group {path.name!r} deleted", True)
         self.changed.emit()
         self._refresh_soon()
@@ -819,6 +875,9 @@ class SettingsDialog(QDialog):
     groups_directory : path-like, optional
         Override :func:`~_pva.base.paths.groups_dir` for the Groups
         tab (tests).
+    favorites : Favorites, optional
+        The favorites store behind the Groups tab's stars; without one
+        the tab shows no stars.
     on_style_applied : callable, optional
         Forwarded to :class:`~_pva.views.style_page.StylePage` -- called
         from :meth:`save_changes` after a live (non-``restart``)
@@ -841,7 +900,7 @@ class SettingsDialog(QDialog):
         A Groups-tab rename or delete succeeded (immediate filesystem
         semantics -- the Groups tab never counts as pending).
 
-    ``Qt.WindowType.Tool`` + ``WA_DeleteOnClose``, non-modal (SCHEMA
+    ``Qt.WindowType.Window`` + ``WA_DeleteOnClose``, non-modal (SCHEMA
     "GUI surfaces": no blocking dialogs except the app's three
     sanctioned modals, one of which -- :func:`ask_settings_discard` --
     this window's own close can show) -- ``SessionFiles.
@@ -859,11 +918,13 @@ class SettingsDialog(QDialog):
         *,
         log: Callable[[str, bool], None] | None = None,
         groups_directory: PathLike | None = None,
+        favorites: Favorites | None = None,
         on_style_applied: Callable[[], None] | None = None,
         on_plotter_applied: Callable[[], None] | None = None,
         parent: QWidget | None = None,
     ) -> None:
-        super().__init__(parent, Qt.WindowType.Tool)
+        super().__init__(parent, Qt.WindowType.Window)
+        self._favorites = favorites
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setWindowTitle("Settings")
         self.setModal(False)
@@ -975,7 +1036,10 @@ class SettingsDialog(QDialog):
             self._tabs.addTab(self._build_namespace_tab(namespace_specs), label)
 
         self._groups_tab = _GroupsTab(
-            groups_directory, log=self._log_fn, parent=self
+            groups_directory,
+            log=self._log_fn,
+            favorites=self._favorites,
+            parent=self,
         )
         self._groups_tab.changed.connect(self.templatesChanged.emit)
         self._tabs.addTab(self._groups_tab, "Groups")

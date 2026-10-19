@@ -9,19 +9,17 @@ import numpy as np
 import pytest
 from astropy import units as u
 
-from _pva.base.dataset import FieldLines, GridDataset, StackDataset, SurfaceDataset
 from _pva.base.engines.fileset import (
     DirectorySpec,
     FileSetEngine,
     QuantityView,
-    blend,
     scan_directory,
     scan_quantities,
 )
 from _pva.base.engines.reader import ReaderEngine
 from _pva.base.engines.table import TableEngine
 from _pva.base.errors import EngineError
-from _pva.base.primitives import Array, FileRef
+from _pva.base.primitives import FileRef
 from _pva.base.timeaxis import TimeSpec
 from _pva.tests.helpers import write_mas_file
 
@@ -65,7 +63,6 @@ def _spec(
         directory=str(directory),
         pattern=pattern,
         quantities=quantities,
-        first_sequence=1,
         time=time,
     )
 
@@ -166,6 +163,8 @@ class TestFileSetEngineBuild:
         assert engine.sequences == (1, 2, 3)
         assert engine.n_sequences == 3
         assert engine.time_axis.n == 3
+        assert not hasattr(spec, "first_sequence")
+        assert engine.summary().caption == "files \u00b7 1\u20133 (3 steps) \u00b7 1 quantities"
 
     def test_idempotent(self, tmp_path):
         _write_sequence(tmp_path, "br", 1)
@@ -326,7 +325,7 @@ class TestSummary:
         engine.build()
         summary = engine.summary()
         assert summary.kind == "fileset"
-        assert summary.caption == "files · 2 steps · 2 quantities"
+        assert summary.caption == "files · 1–2 (2 steps) · 2 quantities"
         names = {c.name for c in summary.components}
         assert names == {"br", "bt"}
         for comp in summary.components:
@@ -337,133 +336,36 @@ class TestSummary:
             assert comp.caption == spec.pattern.replace("{var}", comp.name)
 
 
-class TestBlend:
-    def test_nearest_picks_a_or_b(self):
-        a = Array(np.array([1.0, 2.0]) * u.G)
-        b = Array(np.array([3.0, 4.0]) * u.G)
-        assert blend(a, b, 0.4, mode="nearest") is a
-        assert blend(a, b, 0.6, mode="nearest") is b
-        assert blend(a, b, 0.5, mode="nearest") is a  # tie -> a
+class TestSelectedSequence:
+    def _engine(self, tmp_path) -> FileSetEngine:
+        for seq in (1, 2, 4):
+            _write_sequence(tmp_path, "br", seq, scale=float(seq))
+        return FileSetEngine(_spec(tmp_path), reader_factory=_reader_factory)
 
-    def test_unknown_mode_raises(self):
-        a = Array(np.array([1.0]) * u.G)
-        with pytest.raises(EngineError):
-            blend(a, a, 0.5, mode="bogus")
+    def test_sequence_defaults_to_the_first_before_any_select(self, tmp_path):
+        engine = self._engine(tmp_path)
+        assert engine.sequence == 1
+        assert engine.sub("br").sequence == 1
 
-    def test_array_linear_blend(self):
-        a = Array(np.array([0.0, 10.0]) * u.G)
-        b = Array(np.array([10.0, 20.0]) * u.G)
-        out = blend(a, b, 0.5, mode="linear")
-        assert isinstance(out, Array)
-        np.testing.assert_allclose(out.quantity.value, [5.0, 15.0])
+    def test_select_rejects_a_sequence_not_on_disk(self, tmp_path):
+        engine = self._engine(tmp_path)
+        with pytest.raises(EngineError, match="sequence 3 is not on disk"):
+            engine.select(3)
+        assert engine.sequence == 1
 
-    def test_array_shape_mismatch_raises(self):
-        a = Array(np.array([1.0]) * u.G)
-        b = Array(np.array([1.0, 2.0]) * u.G)
-        with pytest.raises(EngineError):
-            blend(a, b, 0.5, mode="linear")
+    def test_reader_and_call_default_to_the_selected_sequence(self, tmp_path):
+        engine = self._engine(tmp_path)
+        engine.select(4)
+        assert engine.sequence == 4
+        assert engine.reader("br") is engine.reader("br", 4)
+        assert engine.sub("br").reader() is engine.reader("br", 4)
+        out = engine.call("readall", quantity="br")
+        expected = engine.reader("br", 4).call("readall")
+        (name,) = out.values
+        np.testing.assert_allclose(out.values[name].value, expected.values[name].value)
 
-    def test_grid_linear_blend(self):
-        r = np.array([1.0, 2.0]) * u.R_sun
-        t = np.array([0.0, 1.0]) * u.rad
-        p = np.array([0.0, 1.0]) * u.rad
-        a = GridDataset(r, t, p, {"values": np.zeros((2, 2, 2)) * u.G})
-        b = GridDataset(r, t, p, {"values": (np.ones((2, 2, 2)) * 2.0) * u.G})
-        out = blend(a, b, 0.5, mode="linear")
-        np.testing.assert_allclose(out.values["values"].value, 1.0)
-
-    def test_grid_linear_blend_cross_unit(self):
-        # a in Gauss, b in Tesla (1 T = 1e4 G) -- blend converts b to
-        # a's unit before averaging.
-        r = np.array([1.0, 2.0]) * u.R_sun
-        t = np.array([0.0, 1.0]) * u.rad
-        p = np.array([0.0, 1.0]) * u.rad
-        a = GridDataset(r, t, p, {"values": np.zeros((2, 2, 2)) * u.G})
-        b = GridDataset(r, t, p, {"values": (np.ones((2, 2, 2)) * 0.001) * u.T})
-        out = blend(a, b, 0.5, mode="linear")
-        assert out.values["values"].unit == u.G
-        np.testing.assert_allclose(out.values["values"].value, 5.0)  # (0 + 10 G) / 2
-
-    def test_grid_scale_mismatch_raises(self):
-        r = np.array([1.0, 2.0]) * u.R_sun
-        t = np.array([0.0, 1.0]) * u.rad
-        p = np.array([0.0, 1.0]) * u.rad
-        a = GridDataset(r, t, p, {"values": np.zeros((2, 2, 2)) * u.G})
-        r2 = np.array([1.0, 3.0]) * u.R_sun
-        b = GridDataset(r2, t, p, {"values": np.ones((2, 2, 2)) * u.G})
-        with pytest.raises(EngineError):
-            blend(a, b, 0.5, mode="linear")
-
-    def test_type_mismatch_raises(self):
-        a = Array(np.array([1.0]) * u.G)
-        r = np.array([1.0]) * u.R_sun
-        b = GridDataset(r, r, r, {})
-        with pytest.raises(EngineError):
-            blend(a, b, 0.5, mode="linear")
-
-    def test_stack_linear_blend_keeps_points_from_a_blends_values(self):
-        r = np.array([1.0, 2.0]) * u.R_sun
-        t = np.array([0.1, 0.2]) * u.rad
-        p = np.array([0.3, 0.4]) * u.rad
-        a = StackDataset(r, t, p, {"v": np.array([0.0, 10.0]) * u.G})
-        b = StackDataset(r, t, p, {"v": np.array([10.0, 20.0]) * u.G})
-        out = blend(a, b, 0.5, mode="linear")
-        assert type(out) is StackDataset
-        np.testing.assert_allclose(out.r.value, a.r.value)
-        np.testing.assert_allclose(out.t.value, a.t.value)
-        np.testing.assert_allclose(out.p.value, a.p.value)
-        np.testing.assert_allclose(out.values["v"].value, [5.0, 15.0])
-
-    def test_stack_point_count_mismatch_raises(self):
-        r1 = np.array([1.0, 2.0]) * u.R_sun
-        t1 = np.array([0.1, 0.2]) * u.rad
-        p1 = np.array([0.3, 0.4]) * u.rad
-        a = StackDataset(r1, t1, p1, {"v": np.array([0.0, 10.0]) * u.G})
-        r2 = np.array([1.0, 2.0, 3.0]) * u.R_sun
-        t2 = np.array([0.1, 0.2, 0.3]) * u.rad
-        p2 = np.array([0.3, 0.4, 0.5]) * u.rad
-        b = StackDataset(r2, t2, p2, {"v": np.array([10.0, 20.0, 30.0]) * u.G})
-        with pytest.raises(EngineError, match="point count"):
-            blend(a, b, 0.5, mode="linear")
-
-    def test_fieldlines_linear_blend_preserves_subclass(self):
-        # (M, N) point arrays -- FieldLines' own 2-D bundle convention.
-        r = np.array([[1.0, 2.0], [3.0, 4.0]]) * u.R_sun
-        t = np.array([[0.1, 0.2], [0.3, 0.4]]) * u.rad
-        p = np.array([[0.5, 0.6], [0.7, 0.8]]) * u.rad
-        a = FieldLines(r, t, p, {"integral": np.zeros((2, 2)) * u.G})
-        b = FieldLines(r, t, p, {"integral": np.ones((2, 2)) * 2.0 * u.G})
-        out = blend(a, b, 0.5, mode="linear")
-        assert isinstance(out, FieldLines)
-        np.testing.assert_allclose(out.values["integral"].value, 1.0)
-        np.testing.assert_allclose(out.r.value, a.r.value)
-
-    def test_surface_linear_blend_preserves_subclass_and_faces(self):
-        r = np.array([1.0, 2.0, 3.0]) * u.R_sun
-        t = np.array([0.1, 0.2, 0.3]) * u.rad
-        p = np.array([0.4, 0.5, 0.6]) * u.rad
-        faces = np.array([3, 0, 1, 2], dtype=np.int64)
-        a = SurfaceDataset(
-            r, t, p, {"v": np.array([0.0, 10.0, 20.0]) * u.G}, faces=faces
-        )
-        b = SurfaceDataset(
-            r, t, p, {"v": np.array([10.0, 20.0, 30.0]) * u.G}, faces=faces
-        )
-        out = blend(a, b, 0.5, mode="linear")
-        assert isinstance(out, SurfaceDataset)
-        np.testing.assert_array_equal(out.faces, faces)
-        np.testing.assert_allclose(out.values["v"].value, [5.0, 15.0, 25.0])
-
-    def test_real_reader_blend_end_to_end(self, tmp_path):
-        _write_sequence(tmp_path, "br", 1, scale=1.0)
-        _write_sequence(tmp_path, "br", 2, scale=3.0)
-        spec = _spec(tmp_path)
-        engine = FileSetEngine(spec, reader_factory=_reader_factory)
-        engine.build()
-        a = engine.reader("br", 1).call("readall")
-        b = engine.reader("br", 2).call("readall")
-        out = blend(a, b, 0.5, mode="linear")
-        (name,) = a.values
-        np.testing.assert_allclose(
-            out.values[name].value, a.values[name].value * 2.0, rtol=1e-6
-        )
+    def test_dispose_clears_the_selection(self, tmp_path):
+        engine = self._engine(tmp_path)
+        engine.select(4)
+        engine.dispose()
+        assert engine.sequence == 1
