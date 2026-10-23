@@ -66,6 +66,7 @@ __all__ = [
     "from_mesh",
     "to_cartesian",
     "to_spherical",
+    "is_lines_only",
 ]
 
 
@@ -102,6 +103,18 @@ def vector_groups(names: Iterable[str]) -> tuple[str, ...]:
         ):
             groups.append(base)
     return tuple(groups)
+
+
+def is_lines_only(mesh: Any) -> bool:
+    """Whether ``mesh`` is a :class:`pyvista.PolyData` made only of
+    polylines -- at least one line and no faces, vertices or strips --
+    so a Plot has no surface to shade and only the line look applies.
+    ``False`` for every other dataset type."""
+    import pyvista as pv
+
+    if not isinstance(mesh, pv.PolyData):
+        return False
+    return int(mesh.n_lines) > 0 and int(mesh.n_cells) == int(mesh.n_lines)
 
 
 def _ncomp(arr: np.ndarray) -> int:

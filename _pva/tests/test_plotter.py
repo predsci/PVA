@@ -102,6 +102,15 @@ class TestParams:
             "background",
             "show_axes",
             "show_sun",
+            "show_grid",
+            "grid_r",
+            "grid_r_lines",
+            "grid_t",
+            "grid_t_lines",
+            "grid_p",
+            "grid_p_lines",
+            "grid_color",
+            "grid_line_width",
             "depth_peeling",
             "peels",
             "occlusion_ratio",
@@ -124,6 +133,81 @@ class TestParams:
             "occlusion_ratio",
         ]
         assert "show_sun" not in node.params
+        assert "show_grid" not in node.params
+
+
+_GRID_ROWS = {
+    "grid_r",
+    "grid_r_lines",
+    "grid_t",
+    "grid_t_lines",
+    "grid_p",
+    "grid_p_lines",
+    "grid_color",
+    "grid_line_width",
+}
+
+
+class TestGridLines:
+    """``show_grid`` and its ``grid_*`` rows (XYZ Plotter only), hidden
+    while off."""
+
+    def test_rows_hidden_while_off_and_shown_when_on(self):
+        node = XYZPlotterNode()
+        rows = node.visible_params()
+        assert rows is not None
+        assert "show_grid" in rows
+        assert not _GRID_ROWS & set(rows)
+        node.params.set("show_grid", True)
+        rows = node.visible_params()
+        assert rows is None or _GRID_ROWS <= set(rows)
+
+    def test_depth_peeling_hiding_still_holds_in_both_states(self):
+        node = XYZPlotterNode()
+        for show_grid in (False, True):
+            node.params.set("show_grid", show_grid)
+            rows = node.visible_params()
+            assert rows is not None
+            assert "depth_peeling" in rows
+            assert "peels" not in rows
+            assert "occlusion_ratio" not in rows
+            assert ("grid_r" in rows) is show_grid
+        node.params.set("depth_peeling", True)
+        rows = node.visible_params()
+        assert rows is None or {"peels", "occlusion_ratio", "grid_r"} <= set(rows)
+        node.params.set("show_grid", False)
+        rows = node.visible_params()
+        assert {"peels", "occlusion_ratio"} <= set(rows)
+        assert "grid_r" not in rows
+
+    def test_spec_is_none_when_off_and_for_rtp(self):
+        node = XYZPlotterNode()
+        assert node.grid_lines_spec() is None
+        assert RTPPlotterNode().grid_lines_spec() is None
+
+    def test_spec_when_on(self):
+        import math
+
+        node = XYZPlotterNode()
+        node.params.set("show_grid", True)
+        spec = node.grid_lines_spec()
+        assert spec is not None
+        assert spec.r == (1.0, 5.0, 5, 2)
+        assert spec.t[0] == 0.0 and math.isclose(spec.t[1], math.pi)
+        assert spec.t[2:] == (7, 60)
+        assert spec.p[0] == 0.0 and math.isclose(spec.p[1], 2 * math.pi)
+        assert spec.p[2:] == (13, 120)
+        assert spec.color is None
+        assert spec.line_width == 1.0
+
+    def test_color_and_line_width_carry_into_the_spec(self):
+        node = XYZPlotterNode()
+        node.params.set("show_grid", True)
+        node.params.set("grid_color", "#ff0000")
+        node.params.set("grid_line_width", 0.0)
+        spec = node.grid_lines_spec()
+        assert spec.color == "#ff0000"
+        assert spec.line_width is None
 
 
 class TestDepthPeeling:

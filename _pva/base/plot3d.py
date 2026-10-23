@@ -46,6 +46,7 @@ from pyvisual.core.parsers import (
 from pyvisual.utils.geometry import cartesian_to_spherical, clip_angle, thompson_sphere
 
 from .dataset import GridDataset, StackDataset, VolumeDataset
+from .gridlines import GridLinesSpec
 from .camera_pose import (  # noqa: F401
     CameraPose,
     apply_pose,
@@ -862,8 +863,9 @@ def apply_camera_spec(
 
 def apply_plotter_params(viewport: Any, node: PlotterNode) -> None:
     """Apply a Plotter node's plain viewport-appearance params --
-    background, axes, sun glyph, depth peeling -- to ``viewport``, the
-    render-only tail of ``ViewportController.apply_plotter_settings``
+    background, axes, sun glyph, grid lines, depth peeling -- to
+    ``viewport``, the render-only tail of
+    ``ViewportController.apply_plotter_settings``
     factored out so a headless runner can apply exactly these without
     the rest of that method's live-arming/camera-event machinery
     (pick chords, camera events -- meaningless without a GUI).
@@ -872,20 +874,23 @@ def apply_plotter_params(viewport: Any, node: PlotterNode) -> None:
     ----------
     viewport : object
         Anything exposing ``set_background(str | None)``,
-        ``set_show_axes(bool)``, ``set_show_sun(bool)``, and
+        ``set_show_axes(bool)``, ``set_show_sun(bool)``,
+        ``set_grid_lines(GridLinesSpec | None)``, and
         ``set_depth_peeling(bool, int, float)`` -- both
         ``views.viewport.PlotViewport`` and :class:`OffscreenViewport`
         satisfy this duck.
     node : PlotterNode
-        The Plotter node whose params drive the call; ``show_sun`` is
-        applied only when present (an ``RTPPlotterNode`` has no such
-        param).
+        The Plotter node whose params drive the call; ``show_sun`` and
+        ``show_grid`` are applied only when present (an
+        ``RTPPlotterNode`` has neither param).
     """
     params = node.params
     viewport.set_background(params["background"].value or None)
     viewport.set_show_axes(bool(params["show_axes"].value))
     if "show_sun" in params:
         viewport.set_show_sun(bool(params["show_sun"].value))
+    if "show_grid" in params:
+        viewport.set_grid_lines(node.grid_lines_spec())
     viewport.set_depth_peeling(
         bool(params["depth_peeling"].value),
         int(params["peels"].value or 0),
@@ -903,8 +908,8 @@ class OffscreenViewport:
     actor-lifecycle duck names a controller/headless runner uses
     (``execute_spec``/``remove_actor``/``apply_camera``/
     ``set_background``/``set_show_axes``/``set_show_sun``/
-    ``set_depth_peeling``), over an :class:`OffscreenPlot3d` instead of
-    a Qt-embedded one.
+    ``set_grid_lines``/``set_depth_peeling``), over an
+    :class:`OffscreenPlot3d` instead of a Qt-embedded one.
 
     No pending/opacity bookkeeping -- that concept (a recomputing
     node's actor staying visible, optionally dimmed while pending)
@@ -936,6 +941,7 @@ class OffscreenViewport:
         self._actors: dict[int, pv.Actor] = {}
         self._has_fit = False
         self._sun_actor: pv.Actor | None = None
+        self._grid_actor: pv.Actor | None = None
 
     # -- frame -------------------------------------------------------------
 
@@ -947,7 +953,7 @@ class OffscreenViewport:
 
     def set_frame(self, frame: str) -> None:
         """Switch this viewport's coordinate frame: clears every
-        tracked actor and the sun glyph/letterbox, and resets the
+        tracked actor and the sun glyph/grid lines/letterbox, and resets the
         one-shot camera-fit flag, mirroring ``PlotViewport.set_frame``
         minus its Qt-widget bookkeeping.  A no-op when ``frame``
         already matches."""
@@ -959,6 +965,7 @@ class OffscreenViewport:
             self.remove_actor(node_id)
         self._has_fit = False
         self.set_show_sun(False)
+        self.set_grid_lines(None)
         self._apply_letterbox(None)
 
     # -- actor lifecycle -----------------------------------------------------
@@ -1062,6 +1069,23 @@ class OffscreenViewport:
         elif self._sun_actor is not None:
             self.plotter.remove_actor(self._sun_actor)
             self._sun_actor = None
+
+    def set_grid_lines(self, spec: GridLinesSpec | None) -> None:
+        """Show (``spec``) or remove (``None``) the structured spherical
+        grid lines (``pyvisual`` ``add_grid``), replacing any grid
+        already drawn; a ``None`` color / line width keeps pyvisual's
+        default."""
+        if self._grid_actor is not None:
+            self.plotter.remove_actor(self._grid_actor)
+            self._grid_actor = None
+        if spec is None:
+            return
+        kwargs: dict[str, Any] = {}
+        if spec.color is not None:
+            kwargs["color"] = spec.color
+        if spec.line_width is not None:
+            kwargs["line_width"] = spec.line_width
+        self._grid_actor = self.plotter.add_grid(spec.r, spec.t, spec.p, **kwargs)
 
     def set_depth_peeling(
         self, enabled: bool, peels: int, occlusion_ratio: float

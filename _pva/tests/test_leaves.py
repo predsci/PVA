@@ -1194,6 +1194,15 @@ class TestPlotRenderOptionForwarding:
             assert "render_points_as_spheres" not in spec.passthrough, form
             assert "point_size" not in spec.passthrough, form
 
+    def test_lines_only_mesh_shows_line_look_not_show_edges(self):
+        rows = plot_relevant_rows("add_mesh_dataset", lines_only=True)
+        assert "line_width" in rows
+        assert "render_lines_as_tubes" in rows
+        assert "show_edges" not in rows
+        default = plot_relevant_rows("add_mesh_dataset")
+        assert "show_edges" in default
+        assert "line_width" not in default
+
     def test_relevance_table_is_pure(self):
         assert plot_relevant_rows(None) == tuple(
             p.name for p in PlotNode().params.declared

@@ -347,6 +347,7 @@ class RecordingViewport:
         self.background: str | None = None
         self.show_axes = False
         self.show_sun = False
+        self.grid_lines: list[object] = []
         self.depth_peeling: list[tuple[bool, int, float]] = []
         self.mode_hints: list[str | None] = []
         self.letterbox: list[float | None] = []
@@ -440,6 +441,9 @@ class RecordingViewport:
 
     def set_show_sun(self, show: bool) -> None:
         self.show_sun = bool(show)
+
+    def set_grid_lines(self, spec) -> None:
+        self.grid_lines.append(spec)
 
     def set_depth_peeling(self, enabled, peels, occlusion_ratio) -> None:
         self.depth_peeling.append((bool(enabled), int(peels), float(occlusion_ratio)))

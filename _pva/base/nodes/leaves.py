@@ -65,7 +65,7 @@ from ..dataset import (
 )
 from ..errors import EngineError, EvaluationError
 from ..geometry import point_from_payload
-from ..mesh import MeshDataset
+from ..mesh import MeshDataset, is_lines_only
 from ..observer import (
     FOCUS_MODE_LABELS,
     FOCUS_MODES,
@@ -534,6 +534,7 @@ def plot_relevant_rows(
     colors_wired: bool = False,
     colors_alpha: bool = False,
     opacity_fn: bool = False,
+    lines_only: bool = False,
 ) -> tuple[str, ...]:
     """The Plot declared rows relevant to one dispatched ``call``
     (SCHEMA § Plot relevance) -- the single pure function driving both
@@ -597,6 +598,12 @@ def plot_relevant_rows(
         -- while ``solid``, ``dataid`` and ``clim`` become relevant
         (the value array and window the function is evaluated over) and
         ``random`` is hidden (the explicit colors win).
+    lines_only : bool, optional
+        Whether an ``add_mesh_dataset`` mesh is a polyline-only
+        :class:`pyvista.PolyData` (:func:`~_pva.base.mesh.is_lines_only`):
+        there is no surface to shade, so ``show_edges`` is irrelevant
+        and the line-look rows (``line_width``,
+        ``render_lines_as_tubes``) apply whatever the ``style``.
 
     Returns
     -------
@@ -665,8 +672,8 @@ def plot_relevant_rows(
     if call == "add_mesh_dataset" and not solid and not rgba:
         relevant.add("dataid")
     if call == "add_mesh_dataset":
-        surface_look = style in (None, "surface")
-        line_look = style == "wireframe"
+        surface_look = style in (None, "surface") and not lines_only
+        line_look = style == "wireframe" or lines_only
         point_look = style == "points"
     else:
         surface_look = call in _SURFACE_LOOK_CALLS or (
@@ -875,12 +882,17 @@ class _PayloadHint:
         :func:`colors_rows` -- ``None`` while the port is unwired or the
         payload cannot yet be resolved (an unwritten/invalid payload is
         never a reason to fail the presentation-only refresh).
+    lines_only : bool
+        Whether a ``'mesh'`` payload is a polyline-only
+        :class:`pyvista.PolyData` (:func:`~_pva.base.mesh.is_lines_only`);
+        ``False`` for every other subtype.
     """
 
     subtype: str
     n_free: int | None
     has_values: bool
     colors_alpha: bool | None
+    lines_only: bool = False
 
 
 def _colors_hint(payload: object) -> bool | None:
@@ -1204,6 +1216,7 @@ class PlotNode(Node):
         style: str | None = None
         n_free: int | None = None
         colors_alpha = False
+        lines_only = False
         if subtype == "grid":
             matched = hint if hint is not None and hint.subtype == "grid" else None
             n_free = matched.n_free if matched is not None else 3
@@ -1230,6 +1243,7 @@ class PlotNode(Node):
             matched = hint if hint is not None and hint.subtype == "mesh" else None
             has_values = matched.has_values if matched is not None else True
             colors_alpha = bool(matched.colors_alpha) if matched is not None else False
+            lines_only = matched.lines_only if matched is not None else False
             style = self.params["style"].effective or "surface"
             call = "add_mesh_dataset"
         elif subtype == "volume":
@@ -1254,6 +1268,7 @@ class PlotNode(Node):
             colors_wired=colors_wired,
             colors_alpha=colors_alpha,
             opacity_fn=solid_opacity_function(self.params, solid=solid),
+            lines_only=lines_only,
         )
 
     # -- interface refresh -------------------------------------------------
@@ -1286,7 +1301,11 @@ class PlotNode(Node):
             if default is not None:
                 self.params["dataid"].set_derived(default)
             self._payload_hint = _PayloadHint(
-                "mesh", None, _mesh_has_values(dataset), colors_alpha
+                "mesh",
+                None,
+                _mesh_has_values(dataset),
+                colors_alpha,
+                lines_only=is_lines_only(dataset.mesh),
             )
             return
         if isinstance(dataset, VolumeDataset):
@@ -1345,8 +1364,10 @@ class PlotNode(Node):
         ):
             self._fail(f"requires a dataset input; got {type(dataset).__name__}")
         style: str | None = None
+        lines_only = False
         if isinstance(dataset, MeshDataset):
             call = "add_mesh_dataset"
+            lines_only = is_lines_only(dataset.mesh)
             n_free: int | None = None
             form: str | None = None
             style = self.params["style"].value
@@ -1423,6 +1444,7 @@ class PlotNode(Node):
                 colors_wired=colors_payload is not None,
                 colors_alpha=colors_alpha,
                 opacity_fn=solid_fn,
+                lines_only=lines_only,
             )
         )
         if call == "add_fieldlines" and coloring == "polarity":

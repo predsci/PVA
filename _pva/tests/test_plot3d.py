@@ -293,6 +293,9 @@ class _RecordingViewport:
     def set_show_sun(self, show):
         self.calls.append(("set_show_sun", show))
 
+    def set_grid_lines(self, spec):
+        self.calls.append(("set_grid_lines", spec))
+
     def set_depth_peeling(self, enabled, peels, occlusion_ratio):
         self.calls.append(("set_depth_peeling", enabled, peels, occlusion_ratio))
 
@@ -344,6 +347,29 @@ class TestApplyPlotterParams:
         )
         apply_plotter_params(viewport, node)
         assert viewport.calls[0] == ("set_background", None)
+
+    def test_applies_grid_lines_spec_when_the_toggle_is_present(self):
+        from _pva.base.nodes.plotter import XYZPlotterNode
+        from _pva.base.plot3d import apply_plotter_params
+
+        node = XYZPlotterNode()
+        viewport = _RecordingViewport()
+        apply_plotter_params(viewport, node)
+        assert ("set_grid_lines", None) in viewport.calls
+        node.params.set("show_grid", True)
+        viewport = _RecordingViewport()
+        apply_plotter_params(viewport, node)
+        spec = node.grid_lines_spec()
+        assert spec is not None
+        assert ("set_grid_lines", spec) in viewport.calls
+
+    def test_never_applies_grid_lines_for_an_rtp_plotter(self):
+        from _pva.base.nodes.plotter import RTPPlotterNode
+        from _pva.base.plot3d import apply_plotter_params
+
+        viewport = _RecordingViewport()
+        apply_plotter_params(viewport, RTPPlotterNode())
+        assert "set_grid_lines" not in [call[0] for call in viewport.calls]
 
     def test_skips_show_sun_when_the_param_is_absent(self):
         """An ``RTPPlotterNode`` has no ``show_sun`` param at all --
@@ -650,6 +676,28 @@ class TestOffscreenViewportEndToEnd:
         assert result.returncode == 0, result.stderr
         assert "OK" in result.stdout
         assert out_path.exists()
+
+    def test_set_grid_lines_adds_and_removes_one_actor(self):
+        result = _run_offscreen_viewport_script(
+            "from _pva.base.gridlines import GridLinesSpec\n"
+            "\n"
+            "viewport = OffscreenViewport(frame='cartesian', window_size=(320, 240))\n"
+            "before = len(viewport.plotter.renderer.actors)\n"
+            "spec = GridLinesSpec(\n"
+            "    (1.0, 2.0, 2, 2), (0.5, 1.0, 3, 4), (0.0, 1.5, 4, 5),\n"
+            "    color='red', line_width=2.0,\n"
+            ")\n"
+            "viewport.set_grid_lines(spec)\n"
+            "assert len(viewport.plotter.renderer.actors) == before + 1\n"
+            "viewport.set_grid_lines(spec)\n"
+            "assert len(viewport.plotter.renderer.actors) == before + 1\n"
+            "viewport.set_grid_lines(None)\n"
+            "assert len(viewport.plotter.renderer.actors) == before\n"
+            "viewport.close()\n"
+            "print('OK')\n"
+        )
+        assert result.returncode == 0, result.stderr
+        assert "OK" in result.stdout
 
 
 # ---------------------------------------------------------------------------

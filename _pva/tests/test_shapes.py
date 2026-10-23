@@ -20,6 +20,7 @@ from _pva.base.nodes.shapes import (
     CubeNode,
     CylinderNode,
     DiscNode,
+    GridLinesNode,
     LineNode,
     PlaneNode,
     RectangleNode,
@@ -540,6 +541,46 @@ class TestCircle:
 # ---------------------------------------------------------------------------
 # Thomson Sphere
 # ---------------------------------------------------------------------------
+
+
+class TestGridLines:
+    def test_registered_under_datasets_shapes(self):
+        spec = NODE_REGISTRY.get("Grid Lines")
+        assert spec.cls is GridLinesNode
+        assert spec.family == "datasets"
+        assert spec.menu_path == ("Datasets", "Shapes")
+
+    def test_output_kind_is_dataset_mesh_and_no_ports(self):
+        node = GridLinesNode()
+        assert node.output_kind() == Kind("dataset", "mesh")
+        assert not node.inputs
+
+    def test_default_evaluation(self):
+        import pyvista as pv
+
+        from _pva.base.mesh import MeshDataset
+
+        out = GridLinesNode().evaluate({})
+        assert isinstance(out, MeshDataset)
+        assert isinstance(out.mesh, pv.PolyData)
+        assert out.mesh.n_lines == 5 * 7 + 5 * 13 + 7 * 13
+        assert out.mesh.user_dict["MESH_FRAME"] == "spherical"
+        pts = np.asarray(out.mesh.points)
+        assert pts[:, 0].min() >= 1.0 - 1e-9 and pts[:, 0].max() <= 5.0 + 1e-9
+        assert pts[:, 1].min() >= -1e-9 and pts[:, 1].max() <= np.pi + 1e-9
+        assert pts[:, 2].min() >= -1e-9 and pts[:, 2].max() <= 2 * np.pi + 1e-9
+
+    def test_plot_shows_line_look_rows_not_show_edges(self):
+        payload = GridLinesNode().evaluate({})
+        plot = PlotNode()
+        plot.on_input_kinds("in", (Kind("dataset", "mesh"),))
+        plot.refresh_domains({"in": payload})
+        rows = plot.visible_params()
+        assert "line_width" in rows
+        assert "render_lines_as_tubes" in rows
+        assert "show_edges" not in rows
+        spec = plot.evaluate({"in": payload})
+        assert "show_edges" not in spec.passthrough
 
 
 class TestThomsonSphere:

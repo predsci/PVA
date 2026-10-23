@@ -2,8 +2,9 @@
 
 SCHEMA (Datasets > Shapes): a menu of basic pyvista meshes -- Sphere,
 Cube, Plane, Rectangle, Line, Circle, Disc, Cylinder, Cone, Arrow -- plus a
-Thomson Sphere with an observer position, each carried through the
-graph as a faces-bearing ``dataset(surface)`` (`SurfaceDataset`,
+Thomson Sphere with an observer position and a Grid Lines constructor,
+each carried through the graph as a faces-bearing ``dataset(surface)``
+(`SurfaceDataset`,
 ``base/dataset.py``) and rendered with its real faces (Leaves' Plot
 ``mesh`` form, ``base/nodes/leaves.py``) -- **except Line and Circle**: a
 pyvista polyline has ``lines`` connectivity, not ``faces``, so it is
@@ -11,7 +12,10 @@ not a Surface; `LineNode` and `CircleNode` return a plain
 ``dataset(stack)`` instead
 (a 1-D plain stack already defaults the Plot node's Stack Form to
 ``splines``, so it renders as a connected line with no manual form
-change).
+change).  **Grid Lines** is the other exception: its three spline
+families have their own sample resolutions and cannot share one
+rectangular stack, so `GridLinesNode` returns a ``dataset(mesh)`` of
+polylines (``base/gridlines.py``) with no position ports.
 
 ``_ShapeNode`` is the shared base: every position-like parameter
 (``center``, ``pointa`` / ``pointb`` / ``pointc``, ``start``,
@@ -78,6 +82,8 @@ from ..geometry import (
     spherical_basis_to_xyz,
     xyz_to_rtp,
 )
+from ..gridlines import build_grid_lines, grid_axis_params, read_grid_axes
+from ..mesh import MeshDataset
 from ..params import Parameter, ParameterSet, ParamKind
 from ..quantity import to_unit
 from ..registries import register_node
@@ -99,6 +105,7 @@ __all__ = [
     "RectangleNode",
     "LineNode",
     "CircleNode",
+    "GridLinesNode",
     "DiscNode",
     "CylinderNode",
     "ConeNode",
@@ -599,6 +606,55 @@ class CircleNode(_ShapeNode):
             On a malformed parameter or a pyvista construction failure.
         """
         return self._stack_from_mesh(self._run_build(inputs), closed=True)
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.grid",
+    menu_path=_MENU_PATH,
+    name="Grid Lines",
+)
+class GridLinesNode(_ShapeNode):
+    """``[] -> dataset(mesh)`` -- a structured spherical grid of lines,
+    as pyvisual's ``Plot3d.add_grid`` draws it.
+
+    Each of r (R_sun), θ and φ (any angle unit, default degrees) takes
+    a range plus a ``(lines, res)`` pair: ``lines`` is the number of
+    grid lines across that axis (the lines running along the other two
+    axes sit at ``lines`` evenly spaced values of it) and ``res`` the
+    number of samples along it for the lines that run *along* it; a
+    collapsed axis (equal endpoints, one line) pins that coordinate.
+
+    The result is a polyline-only mesh rather than a stack: the three
+    line families have their own resolutions and cannot share one
+    rectangular stack.  Wired into a Plot it shows the line-look rows
+    (``line_width``, ``render_lines_as_tubes``), not ``show_edges``.
+    """
+
+    __slots__ = ()
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(grid_axis_params())
+
+    def output_kind(self) -> Kind:
+        return Kind("dataset", "mesh")
+
+    def evaluate(self, inputs: dict[str, object]) -> MeshDataset:
+        """Build the grid lines as a spherical `MeshDataset`.
+
+        Raises
+        ------
+        EvaluationError
+            On a malformed parameter or a pyvista construction failure.
+        """
+        try:
+            r, t, p = read_grid_axes(self.params)
+            mesh = build_grid_lines(r, t, p)
+            return MeshDataset(mesh)
+        except EvaluationError:
+            raise
+        except Exception as exc:  # noqa: BLE001 -- node boundary
+            self._fail(str(exc), cause=exc)
 
 
 @register_node(

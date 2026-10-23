@@ -35,6 +35,7 @@ from ..base.arming import (
 )
 from ..base.geometry import stack_from_rtp, stack_from_xyz
 from ..base.graph import Graph
+from ..base.gridlines import GridLinesSpec
 from ..base.nodes.holders import EventHolderNode, PickPointHolder
 from ..base.nodes.leaves import CameraSpec, PlotNode, RenderSpec
 from ..base.nodes.plotter import PlotterNode
@@ -104,6 +105,8 @@ class ViewportLike(Protocol):
 
     def set_show_sun(self, show: bool) -> None: ...
 
+    def set_grid_lines(self, spec: GridLinesSpec | None) -> None: ...
+
     def set_depth_peeling(
         self, enabled: bool, peels: int, occlusion_ratio: float
     ) -> None: ...
@@ -146,6 +149,10 @@ class _PlotterSettings(NamedTuple):
     #: ``(depth_peeling, peels, occlusion_ratio)`` --
     #: shared by both Plotter leaves (``PlotterNode._common_params``).
     depth_peeling: tuple[bool, int, float]
+    #: The grid-lines setting (``PlotterNode.grid_lines_spec``) --
+    #: ``None`` while off or on an RTP Plotter; hashable, so an edit to
+    #: any grid row breaks the cache.
+    grid: GridLinesSpec | None
 
 
 def format_pick_position(stack: Any, xyz: Any = None) -> str:
@@ -401,6 +408,7 @@ class ViewportController:
                 int(p["peels"].value or 0),
                 float(p["occlusion_ratio"].value or 0.0),
             ),
+            grid=node.grid_lines_spec(),
         )
 
     # -- Plotter settings (render-only edits, SCHEMA § Plotter) -------------

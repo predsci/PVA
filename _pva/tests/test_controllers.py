@@ -4876,6 +4876,7 @@ class TestViewportControllerConformance:
             def set_background(self, color): ...
             def set_show_axes(self, show): ...
             def set_show_sun(self, show): ...
+            def set_grid_lines(self, spec): ...
 
         assert not isinstance(_Fake(), ViewportLike)
 
@@ -4897,6 +4898,7 @@ class TestViewportControllerConformance:
             def set_background(self, color): ...
             def set_show_axes(self, show): ...
             def set_show_sun(self, show): ...
+            def set_grid_lines(self, spec): ...
             def set_mode_hint(self, text): ...
             def set_letterbox(self, aspect): ...
 
@@ -5015,6 +5017,26 @@ class TestViewportControllerEvents:
         node.params.set("background", "#000000")  # a real settings change
         vc.apply_plotter_settings(node, viewport)
         assert viewport.pick_mode is not None  # re-applied this time
+
+    def test_apply_plotter_settings_reapplies_on_a_grid_edit(self) -> None:
+        """The grid-lines spec is part of the idempotence key: editing
+        a ``grid_*`` row of an XYZ Plotter with ``show_grid`` on
+        re-applies it; a repeat with no change does not."""
+        rig = Rig()
+        (plotter_id,) = rig.add(XYZPlotterNode())
+        node = rig.graph.node(plotter_id)
+        node.params.set("show_grid", True)
+        viewport = RecordingViewport()
+        vc = ViewportController(rig.model, rig.terminal)
+        vc.apply_plotter_settings(node, viewport)
+        assert len(viewport.grid_lines) == 1
+        assert viewport.grid_lines[0] == node.grid_lines_spec()
+        vc.apply_plotter_settings(node, viewport)  # same settings: no-op
+        assert len(viewport.grid_lines) == 1
+        node.params.set("grid_r", (1.0, 8.0))
+        vc.apply_plotter_settings(node, viewport)
+        assert len(viewport.grid_lines) == 2
+        assert viewport.grid_lines[1].r[:2] == (1.0, 8.0)
 
     def test_apply_plotter_settings_reapplies_on_an_arming_change(self) -> None:
         """The derived-tuple sibling of the test above: an arming

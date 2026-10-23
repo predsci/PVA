@@ -240,6 +240,12 @@ class FakeViewport:
         if show:
             self.calls.append(("set_show_sun", int(show)))
 
+    def set_grid_lines(self, spec: object) -> None:
+        # Only a non-None spec is recorded, for the same reason as
+        # set_show_sun above.
+        if spec is not None:
+            self.calls.append(("set_grid_lines", spec))
+
     def set_depth_peeling(self, *args: object, **kwargs: object) -> None:
         pass
 

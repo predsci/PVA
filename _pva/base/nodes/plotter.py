@@ -49,8 +49,9 @@ the rtp -> xyz conversion at every verified transform site
 ``controllers/uinput.py``).  LOS/FOV focus modes and Solar-north are
 meaningless without real solar-frame Cartesian geometry, so they are
 no-ops on a spherical viewport and hidden/disabled in the Camera tab;
-:meth:`RTPPlotterNode.declare_params` drops ``show_sun`` outright (the
-sun glyph is drawn from real heliocentric geometry pyvisual bakes in).
+:meth:`RTPPlotterNode.declare_params` drops ``show_sun`` and
+``show_grid`` outright (the sun glyph and the grid lines are drawn from
+real heliocentric geometry pyvisual bakes in).
 :attr:`PlotterNode.frame` carries no default on the base -- reading it
 off a bare (never-subclassed-with-a-frame) instance raises
 ``AttributeError`` rather than silently defaulting, so a future leaf
@@ -62,6 +63,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import ClassVar
 
+from ..gridlines import GridLinesSpec, grid_axis_params, read_grid_axes
 from ..params import Parameter, ParameterSet, ParamKind
 from ..registries import register_node
 from .abc import EventPort, Kind, LeafNode, Port
@@ -97,7 +99,12 @@ class PlotterNode(LeafNode):
     ``dirties_on_edit = False`` (an edit never dirties the graph; it is
     applied to the live viewport directly): ``background`` (COLOR) overrides
     the theme default (blank = default), ``show_axes`` /
-    ``show_sun`` toggle the matching pyvisual helpers.  Pick mode and
+    ``show_sun`` toggle the matching pyvisual helpers, and
+    ``show_grid`` draws a structured spherical grid of lines
+    (:mod:`~_pva.base.gridlines`) from the ``grid_*`` rows -- an r, θ
+    and φ range with their line counts and sample resolutions, a color
+    (blank = white) and a line width -- hidden while it is off
+    (:meth:`visible_params`; XYZ Plotter only).  Pick mode and
     camera-event tracking are armed on the event holders instead (see
     the module docstring).
     """
@@ -176,6 +183,16 @@ class PlotterNode(LeafNode):
                 Parameter("background", ParamKind.COLOR, ""),
                 Parameter("show_axes", ParamKind.BOOL, False),
                 Parameter("show_sun", ParamKind.BOOL, False),
+                Parameter("show_grid", ParamKind.BOOL, False, label="Grid lines"),
+                *grid_axis_params("grid_"),
+                Parameter("grid_color", ParamKind.COLOR, "", label="Grid color"),
+                Parameter(
+                    "grid_line_width",
+                    ParamKind.FLOAT,
+                    1.0,
+                    minimum=0.0,
+                    label="Grid line width",
+                ),
                 *self._common_params(),
             )
         )
@@ -205,11 +222,36 @@ class PlotterNode(LeafNode):
 
     def visible_params(self) -> tuple[str, ...] | None:
         """Hide ``peels``/``occlusion_ratio`` unless ``depth_peeling`` is
-        on."""
-        if bool(self.params["depth_peeling"].value):
+        on, and the ``grid_*`` rows unless ``show_grid`` is on."""
+        hidden: set[str] = set()
+        if not bool(self.params["depth_peeling"].value):
+            hidden.update({"peels", "occlusion_ratio"})
+        if "show_grid" in self.params and not bool(self.params["show_grid"].value):
+            hidden.update(
+                p.name for p in self.params.declared if p.name.startswith("grid_")
+            )
+        if not hidden:
             return None
-        hidden = {"peels", "occlusion_ratio"}
         return tuple(p.name for p in self.params.declared if p.name not in hidden)
+
+    def grid_lines_spec(self) -> GridLinesSpec | None:
+        """The grid-lines setting to apply to this Plotter's viewport:
+        ``None`` while ``show_grid`` is off or the node has no such row
+        (an :class:`RTPPlotterNode`), else the axes converted to R_sun /
+        rad plus the color (blank = pyvisual's default) and line width
+        (0 = pyvisual's default)."""
+        if "show_grid" not in self.params or not bool(
+            self.params["show_grid"].value
+        ):
+            return None
+        r, t, p = read_grid_axes(self.params, "grid_")
+        return GridLinesSpec(
+            r,
+            t,
+            p,
+            color=self.params["grid_color"].value or None,
+            line_width=float(self.params["grid_line_width"].value or 0.0) or None,
+        )
 
     def mark_dirty(self) -> None:
         """No-op: a Plotter's badge stays CLEAN forever (SCHEMA,
@@ -252,8 +294,9 @@ class RTPPlotterNode(PlotterNode):
     """Renders ``(r, t, p)`` as raw ``(x, y, z)`` -- no transform
     anywhere (module docstring): mesh points, camera
     application, and pick/camera-event payloads all skip the rtp -> xyz
-    conversion.  ``show_sun`` is dropped from :meth:`declare_params`
-    outright -- the sun glyph is a real heliocentric-geometry helper,
+    conversion.  ``show_sun`` and ``show_grid`` (with its ``grid_*``
+    rows) are dropped from :meth:`declare_params` outright -- the sun
+    glyph and the grid lines are real heliocentric-geometry helpers,
     meaningless on a raw viewport; LOS/FOV focus modes and Solar-north
     are similarly meaningless (they need real solar-frame Cartesian
     geometry) and are no-ops, hidden/disabled in the Camera tab rather

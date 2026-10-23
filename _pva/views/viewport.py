@@ -87,6 +87,7 @@ from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
+from ..base.gridlines import GridLinesSpec
 from ..base.picking import MeshPick, PickHits, order_by_distance
 from ..base.plot3d import (
     PvaPlotMixin,
@@ -1054,6 +1055,7 @@ class PlotViewport(QWidget):
         self._base_opacity: dict[int, float] = {}
         self._pending: set[int] = set()
         self._sun_actor: pv.Actor | None = None
+        self._grid_actor: pv.Actor | None = None
         # One-shot: the very first actor fits the view; afterward the
         # camera never auto-moves (user request -- a lone Plot's
         # remove-then-re-add on a parameter edit must not re-fit).
@@ -1096,11 +1098,12 @@ class PlotViewport(QWidget):
 
         Also drops every other piece of frame-dependent viewport state
         that :meth:`clear_scene` alone does not touch: the sun glyph
-        (:meth:`set_show_sun`, ``False``) -- an RTP Plotter has no
-        ``show_sun`` param at all, so ``apply_plotter_settings`` would
-        never call this again and a sun actor added while the viewport
-        was still an XYZ Plotter would otherwise be stranded forever --
-        and the letterbox
+        (:meth:`set_show_sun`, ``False``) and the grid lines
+        (:meth:`set_grid_lines`, ``None``) -- an RTP Plotter has no
+        ``show_sun`` or ``show_grid`` param at all, so
+        ``apply_plotter_settings`` would never call these again and a
+        sun or grid actor added while the viewport was still an XYZ
+        Plotter would otherwise be stranded forever -- and the letterbox
         (:meth:`set_letterbox`, ``None``) -- a LOS/FOV-armed aspect
         from the old (cartesian) frame is just as meaningless on the
         new one.
@@ -1113,6 +1116,7 @@ class PlotViewport(QWidget):
         self.clear_scene()
         self._has_fit = False
         self.set_show_sun(False)
+        self.set_grid_lines(None)
         self.set_letterbox(None)
 
     # -- chord gesture (Cmd/Ctrl+left-click) ----------------------------
@@ -1595,6 +1599,23 @@ class PlotViewport(QWidget):
         elif actor is not None:
             self.plotter.remove_actor(actor)
             self._sun_actor = None
+
+    def set_grid_lines(self, spec: GridLinesSpec | None) -> None:
+        """Show (``spec``) or remove (``None``) the structured spherical
+        grid lines (``pyvisual`` ``add_grid``), replacing any grid
+        already drawn; a ``None`` color / line width keeps pyvisual's
+        default."""
+        if self._grid_actor is not None:
+            self.plotter.remove_actor(self._grid_actor)
+            self._grid_actor = None
+        if spec is None:
+            return
+        kwargs: dict[str, Any] = {}
+        if spec.color is not None:
+            kwargs["color"] = spec.color
+        if spec.line_width is not None:
+            kwargs["line_width"] = spec.line_width
+        self._grid_actor = self.plotter.add_grid(spec.r, spec.t, spec.p, **kwargs)
 
     def set_depth_peeling(
         self, enabled: bool, peels: int, occlusion_ratio: float

@@ -54,6 +54,9 @@ class _FakeViewport:
     def set_show_sun(self, show: bool) -> None:
         pass
 
+    def set_grid_lines(self, spec) -> None:
+        pass
+
     def set_depth_peeling(self, enabled, peels, occlusion_ratio) -> None:
         pass
 
