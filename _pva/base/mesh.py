@@ -23,7 +23,8 @@ name; a missing entry is dimensionless).
   streamlines, normals): points move via pyvisual's own
   ``apply_mesh_transform``, and every 3-component point/cell array is
   rotated between the local (r̂, θ̂, φ̂) basis and (x̂, ŷ, ẑ) using
-  pyvisual's ``spherical_to_cartesian_vec`` / ``cartesian_to_spherical_vec``.
+  pyvisual's ``cartesian_to_spherical_vec`` / ``spherical_to_cartesian_vec``
+  (pyvisual's names are inverted: the former maps rtp -> xyz).
 
 pyvista is imported **lazily** inside every function that needs it
 (``TYPE_CHECKING`` for annotations, ``mesh`` typed ``Any`` at runtime)
@@ -597,13 +598,17 @@ def _rotate_vector_arrays(
     """Rotate every 3-component array of ``data_obj`` (a pyvista
     ``point_data`` / ``cell_data`` mapping) between the local
     (r̂, θ̂, φ̂) basis and (x̂, ŷ, ẑ), evaluated at each entry's
-    ``(t, p)``."""
+    ``(t, p)``.
+
+    pyvisual's names are inverted (as in ``geometry.spherical_basis_to_xyz``):
+    ``cartesian_to_spherical_vec`` maps rtp -> xyz and
+    ``spherical_to_cartesian_vec`` maps xyz -> rtp."""
     from pyvisual.utils.geometry import (
         cartesian_to_spherical_vec,
         spherical_to_cartesian_vec,
     )
 
-    fn = spherical_to_cartesian_vec if to_cartesian else cartesian_to_spherical_vec
+    fn = cartesian_to_spherical_vec if to_cartesian else spherical_to_cartesian_vec
     for name in list(data_obj.keys()):
         arr = np.asarray(data_obj[name])
         if arr.ndim == 2 and arr.shape[1] == 3:
@@ -630,9 +635,9 @@ def to_cartesian(ds: MeshDataset) -> pv.DataSet:
     `~pyvista.Grid` becomes a `~pyvista.StructuredGrid`, fine); every
     3-component point/cell array is rotated from the local
     (r̂, θ̂, φ̂) basis to (x̂, ŷ, ẑ) using pyvisual's
-    ``spherical_to_cartesian_vec``, evaluated at each point's (or cell
-    centerc's) original (θ, φ).  The result is re-stamped
-    ``MESH_FRAME='cartesian'``.
+    ``cartesian_to_spherical_vec`` (pyvisual's names are inverted),
+    evaluated at each point's (or cell center's) original (θ, φ).  The
+    result is re-stamped ``MESH_FRAME='cartesian'``.
 
     ``apply_mesh_transform`` returns the *same* object, uncopied, when
     ``mesh.is_empty`` (no transform needed) -- the caller's payload mesh

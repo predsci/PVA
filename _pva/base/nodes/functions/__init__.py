@@ -51,6 +51,7 @@ from .mesh_filters import (
     ToMeshNode,
     TriangulateNode,
     WarpByScalarNode,
+    WarpByVectorNode,
 )
 from .pointclouds import (
     CartesianGridNode,
@@ -134,6 +135,7 @@ __all__ = [
     "GlyphNode",
     "StreamlinesNode",
     "ComputeNormalsNode",
+    "WarpByVectorNode",
     "LineIntersectionNode",
     "RayTraceNode",
     "EnclosedPointsNode",

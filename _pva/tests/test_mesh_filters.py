@@ -19,7 +19,7 @@ from _pva.base import (
 from _pva.base.dataset import VECTOR_COMPONENTS
 from _pva.base.errors import EvaluationError
 from _pva.base.geometry import rtp_to_xyz
-from _pva.base.mesh import MeshDataset, to_cartesian, to_mesh
+from _pva.base.mesh import MeshDataset, to_cartesian, to_mesh, to_spherical
 from _pva.base.nodes.abc import Kind, PrimitiveNode
 from _pva.base.nodes.functions.mesh_filters import (
     ClipPlaneNode,
@@ -43,6 +43,7 @@ from _pva.base.nodes.functions.mesh_filters import (
     WarpByScalarNode,
     _closed_surface,
     _polyline_segments,
+    WarpByVectorNode,
     _segment_hits,
     _surface_locator,
 )
@@ -77,6 +78,7 @@ _MESH_GROUP = {
     "Ray Trace": "Queries",
     "Enclosed Points": "Queries",
     "Implicit Distance": "Queries",
+    "Warp By Vector": "Vectors",
     "Closest Point": "Queries",
     "Collision": "Queries",
 }
@@ -472,6 +474,44 @@ class TestSpaceRoundTrip:
         assert out.mesh.user_dict["MESH_FRAME"] == "spherical"
         # points are still stored natively (r, t, p): convert to
         # Cartesian ourselves to check the half-space.
+    def test_warp_by_vector_displaces_by_factor_times_vector(self):
+        grid = vector_grid()
+        node = WarpByVectorNode()
+        node.refresh_domains({"x": grid})
+        node.params.set("vectors", "vector")
+        node.params.set("factor", 2.0)
+        out = node.evaluate({"x": grid})
+        assert isinstance(out, MeshDataset)
+        assert type(out.mesh).__name__ == "StructuredGrid"
+        assert out.mesh.user_dict["MESH_FRAME"] == "spherical"
+        before = to_cartesian(to_mesh(grid)).points
+        after = to_cartesian(out).points
+        shift = np.linalg.norm(after - before, axis=1)
+        magnitude = np.sqrt(1.0**2 + 0.5**2 + 0.2**2)
+        np.testing.assert_allclose(shift, 2.0 * magnitude, rtol=1e-6)
+
+    def test_warp_by_vector_blank_choice_uses_the_available_vectors(self):
+        grid = vector_grid()
+        node = WarpByVectorNode()
+        node.refresh_domains({"x": grid})
+        node.params.set("vectors", "")
+        out = node.evaluate({"x": grid})
+        assert isinstance(out, MeshDataset)
+        before = to_cartesian(to_mesh(grid)).points
+        after = to_cartesian(out).points
+        assert np.linalg.norm(after - before, axis=1).min() > 0.0
+
+    def test_warp_by_vector_narrows_to_three_component_arrays(self):
+        node = WarpByVectorNode()
+        node.refresh_domains({"x": vector_grid()})
+        assert tuple(node.params["vectors"].choices) == ("", "vector")
+        node.refresh_domains({"x": scalar_grid()})
+        assert tuple(node.params["vectors"].choices) == ("",)
+
+    def test_warp_by_vector_without_vectors_raises(self):
+        with pytest.raises(EvaluationError):
+            _run(WarpByVectorNode(), {"x": scalar_grid()})
+
         from pyvisual.utils.geometry import spherical_to_cartesian
 
         pts = np.asarray(out.mesh.points)
@@ -499,6 +539,47 @@ class TestClipSlicePlaneSphericalFrame:
         cart.params.set("origin", origin)
         cart.params.set("normal", tuple(radial))
         cart.params.set("invert", False)
+class TestVectorBasisRotation:
+    def test_to_cartesian_maps_radial_field_outward(self):
+        g = vector_grid()
+        values = {
+            VECTOR_COMPONENTS[0]: np.full(g.shape, 1.0) * u.km / u.s,
+            VECTOR_COMPONENTS[1]: np.zeros(g.shape) * u.km / u.s,
+            VECTOR_COMPONENTS[2]: np.zeros(g.shape) * u.km / u.s,
+        }
+        radial = GridDataset(g.r, g.t, g.p, values)
+        cart = to_cartesian(to_mesh(radial))
+        pts = np.asarray(cart.points)
+        expected = pts / np.linalg.norm(pts, axis=1, keepdims=True)
+        np.testing.assert_allclose(
+            np.asarray(cart.point_data["vector"]), expected, atol=1e-9
+        )
+
+    def test_to_cartesian_theta_at_equator_points_minus_z(self):
+        shape = (3, 1, 4)
+        r = np.linspace(1.0, 2.0, 3) * u.R_sun
+        t = np.array([np.pi / 2]) * u.rad
+        p = np.linspace(0.0, 5.0, 4) * u.rad
+        values = {
+            VECTOR_COMPONENTS[0]: np.zeros(shape) * u.km / u.s,
+            VECTOR_COMPONENTS[1]: np.full(shape, 1.0) * u.km / u.s,
+            VECTOR_COMPONENTS[2]: np.zeros(shape) * u.km / u.s,
+        }
+        cart = to_cartesian(to_mesh(GridDataset(r, t, p, values)))
+        vec = np.asarray(cart.point_data["vector"])
+        expected = np.tile([0.0, 0.0, -1.0], (len(vec), 1))
+        np.testing.assert_allclose(vec, expected, atol=1e-9)
+
+    def test_round_trip_is_identity(self):
+        ds = to_mesh(vector_grid())
+        back = to_spherical(to_cartesian(ds), ds.units)
+        np.testing.assert_allclose(
+            np.asarray(back.mesh.point_data["vector"]),
+            np.asarray(ds.mesh.point_data["vector"]),
+            atol=1e-9,
+        )
+
+
         out_cart = cart.evaluate({"x": grid})
 
         sph = ClipPlaneNode()

@@ -32,7 +32,8 @@ Shared machinery (:class:`_MeshFilterBase`):
 every filter whose geometry is only meaningful in physical space
 (surface normals, a glyph's own orientation, a vector field's (x, y, z)
 components) -- default ``'spherical'`` except Warp By Scalar, Glyph,
-Streamlines, and Compute Normals, which default to ``'cartesian'``.
+Streamlines, Compute Normals, and Warp By Vector, which default to
+``'cartesian'``.
 Sample (and, for the same reason, Intersect) requires both its inputs
 in the same (spherical) space and so declares no ``space`` param at
 all, matching Convert/Extract Surface/Triangulate/Decimate/Clean/
@@ -147,6 +148,7 @@ __all__ = [
     "GlyphNode",
     "StreamlinesNode",
     "ComputeNormalsNode",
+    "WarpByVectorNode",
     "LineIntersectionNode",
     "RayTraceNode",
     "EnclosedPointsNode",
@@ -1465,6 +1467,41 @@ class ComputeNormalsNode(_MeshFilterBase):
             lambda mesh: _ensure_polydata(mesh, pv).compute_normals(
                 flip_normals=flip_normals
             ),
+        )
+
+
+@register_node(
+    family="functions",
+    icon="mdi.arrow-expand-all",
+    menu_path=(*_MENU, "Vectors"),
+    name="Warp By Vector",
+)
+class WarpByVectorNode(_MeshFilterBase):
+    """``[x: dataset] -> dataset(mesh)`` -- ``DataSet.warp_by_vector``:
+    displace points by ``vectors * factor`` (Cartesian by default -- a
+    displacement is only meaningful in physical space).  A blank
+    ``vectors`` uses pyvista's own default (the active or first
+    3-component array)."""
+
+    __slots__ = ()
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _array_choice_param("vectors"),
+                Parameter("factor", ParamKind.FLOAT, 1.0),
+                _space_param("cartesian"),
+            )
+        )
+
+    def _refresh_mesh_domains(self, ds: MeshDataset) -> None:
+        _narrow_array_choice(self.params["vectors"], _vector_names(ds))
+
+    def _apply(self, ds: MeshDataset) -> MeshDataset:
+        vectors = self._choice("vectors")
+        factor = self._float("factor", 1.0)
+        return self._run(
+            ds, lambda mesh: mesh.warp_by_vector(vectors=vectors, factor=factor)
         )
 
 
