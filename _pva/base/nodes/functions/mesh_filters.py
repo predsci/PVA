@@ -32,8 +32,8 @@ Shared machinery (:class:`_MeshFilterBase`):
 every filter whose geometry is only meaningful in physical space
 (surface normals, a glyph's own orientation, a vector field's (x, y, z)
 components) -- default ``'spherical'`` except Warp By Scalar, Glyph,
-Streamlines, Compute Normals, and Warp By Vector, which default to
-``'cartesian'``.
+Streamlines, Compute Normals, Warp By Vector, Rotate, and Mirror, which
+default to ``'cartesian'``.
 Sample (and, for the same reason, Intersect) requires both its inputs
 in the same (spherical) space and so declares no ``space`` param at
 all, matching Convert/Extract Surface/Triangulate/Decimate/Clean/
@@ -52,10 +52,11 @@ Menu: ``("Functions", "Mesh Filters", <group>)`` -- Convert / Geometry
 / Scalars / Vectors / Queries, every group with >= 2 entries (the
 single-entry flattening gotcha, SCHEMA § Naming).
 
-Spherical directions: Clip Plane / Slice Plane's ``normal``
-and Ray Trace's ``direction`` may each be typed in the local spherical
-basis instead of raw Cartesian axes -- a ``direction_frame`` CHOICE
-(``'cartesian'`` | ``'spherical'``) plus a ``<name>_sph`` VECTOR twin
+Spherical directions: Clip Plane / Slice Plane / Mirror's ``normal``,
+Rotate's ``axis``, and Ray Trace's ``direction`` may each be typed in
+the local spherical basis instead of raw Cartesian axes -- a
+``direction_frame`` CHOICE (``'cartesian'`` | ``'spherical'``) plus a
+``<name>_sph`` VECTOR twin
 (``r``/``θ``/``φ``, ``nodes/_vectors.py``'s ``_direction_sph_param``),
 rotated to Cartesian at the filter's own anchor point
 (:func:`~_pva.base.geometry.spherical_basis_to_xyz` /
@@ -64,9 +65,10 @@ per-origin form) -- only one of the two rows shows at a time
 (:meth:`_MeshFilterBase._direction_frame`, ``visible_params``): a
 VECTOR row's ``component_labels`` are fixed at construction
 (``views/editors.py``), so it can't be relabeled in place. Clip
-Plane/Slice Plane hide the frame toggle entirely while ``space`` is
-``'spherical'`` (a raw-axes ``normal`` has no Cartesian meaning to
-rotate); Ray Trace hides both rows while ``directions`` is connected
+Plane/Slice Plane/Mirror/Rotate hide the frame toggle entirely while
+``space`` is ``'spherical'`` (a raw-axes ``normal`` has no Cartesian
+meaning to rotate); Ray Trace hides both rows while ``directions`` is
+connected
 (it now shadows ``direction``, ``direction_sph``, and
 ``direction_frame`` together).
 
@@ -139,6 +141,8 @@ __all__ = [
     "CleanNode",
     "ConnectivityNode",
     "IntersectNode",
+    "RotateNode",
+    "MirrorNode",
     "ThresholdNode",
     "ClipScalarNode",
     "ContourNode",
@@ -441,25 +445,26 @@ class _MeshFilterBase(FunctionNode):
             self._fail(str(exc), cause=exc)
 
     def _plane_normal(
-        self, wired: object | None
+        self, wired: object | None, name: str = "normal"
     ) -> np.ndarray | tuple[float, float, float]:
-        """A plane filter's normal: raw axes while ``space`` is
-        spherical or the frame is Cartesian, else the local-basis
-        triple rotated at ``origin``.  A wired ``normal`` port supplies
-        the triple read in that same frame."""
+        """A plane filter's direction row ``name`` (``normal``, or
+        Rotate's ``axis``): raw axes while ``space`` is spherical or the
+        frame is Cartesian, else the ``<name>_sph`` local-basis triple
+        rotated at ``origin``.  A wired ``name`` port supplies the
+        triple read in that same frame."""
         if self._space() == "cartesian" and self._direction_frame() == "spherical":
-            triple = (
-                self._normal_triple(wired, "normal") if wired is not None else None
-            )
-            return self._spherical_normal_at("normal_sph", triple=triple)
-        return self._normal_triple(wired, "normal")
+            triple = self._normal_triple(wired, name) if wired is not None else None
+            return self._spherical_normal_at(f"{name}_sph", triple=triple)
+        return self._normal_triple(wired, name)
 
-    def _evaluate_plane(self, inputs: dict[str, object]) -> object:
+    def _evaluate_plane(
+        self, inputs: dict[str, object], port: str = "normal"
+    ) -> object:
         """``evaluate`` for the plane filters, which read the optional
-        ``normal`` port."""
+        ``port`` (``normal`` unless named otherwise)."""
         with guard(self):
             x = get_input(self, inputs, "x")
-            return self._apply(to_mesh(x), inputs.get("normal"))
+            return self._apply(to_mesh(x), inputs.get(port))
 
     # -- evaluation ------------------------------------------------------
 
@@ -998,6 +1003,155 @@ class IntersectNode(_MeshFilterBase):
             if choice == "intersection":
                 require(self, result.n_points > 0, "the meshes do not intersect")
             return MeshDataset(result, {**y.units, **x.units})
+
+
+def _as_structured(mesh: Any) -> Any:
+    """``mesh`` with a `~pyvista.RectilinearGrid` cast to a
+    `~pyvista.StructuredGrid` -- a rectilinear grid cannot hold an
+    arbitrary rotation or reflection (the spherical-``space`` case,
+    where the grid is still rectilinear)."""
+    import pyvista as pv
+
+    if isinstance(mesh, pv.RectilinearGrid):
+        return mesh.cast_to_structured_grid()
+    return mesh
+
+
+@register_node(
+    family="functions",
+    icon="mdi.rotate-3d-variant",
+    menu_path=(*_MENU, "Geometry"),
+    name="Rotate",
+)
+class RotateNode(_MeshFilterBase):
+    """``[x: dataset] -> dataset(mesh)`` -- ``DataSet.rotate_vector``:
+    rotate the mesh by ``angle`` (degrees, right-hand rule) about the
+    ``axis`` through ``origin``.  ``transform_vectors`` carries the
+    mesh's vector arrays along with the rotation.  ``axis`` follows
+    Clip Plane's ``normal``: it may be typed in the local spherical
+    basis at ``origin`` while ``space`` is ``cartesian``, and the
+    optional ``axis`` port overrides both rows while connected.  In
+    spherical ``space`` the rotation acts on the raw (r, θ, φ)
+    coordinates."""
+
+    __slots__ = ()
+
+    def declare_ports(self) -> Iterable[Port]:
+        return (*super().declare_ports(), _direction_port("axis", "Axis"))
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return self._evaluate_plane(inputs, port="axis")
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("origin"),
+                _direction_frame_param(),
+                _axes_param("axis", (0.0, 0.0, 1.0), port=False),
+                _direction_sph_param(
+                    "axis_sph", (1.0, 0.0, 0.0), label="Axis", port=False
+                ),
+                Parameter("angle", ParamKind.FLOAT, 0.0, unit="deg"),
+                Parameter(
+                    "transform_vectors",
+                    ParamKind.BOOL,
+                    True,
+                    label="Transform vectors",
+                ),
+                _space_param("cartesian"),
+            )
+        )
+
+    def visible_params(self) -> tuple[str, ...] | None:
+        tail = ("angle", "transform_vectors", "space")
+        if self._space() == "spherical":
+            return ("origin", "axis", *tail)
+        if self._direction_frame() == "spherical":
+            return ("origin", "direction_frame", "axis_sph", *tail)
+        return ("origin", "direction_frame", "axis", *tail)
+
+    def _refresh_mesh_domains(self, ds: MeshDataset) -> None:
+        self._derive_origin_centre(ds)
+
+    def _apply(self, ds: MeshDataset, wired: object | None = None) -> MeshDataset:
+        space = self._space()
+        origin = self._position("origin", space)
+        axis = self._plane_normal(wired, name="axis")
+        angle = self._float("angle", 0.0)
+        transform = self._bool("transform_vectors")
+        return self._run(
+            ds,
+            lambda mesh: _as_structured(mesh).rotate_vector(
+                axis, angle, point=origin, transform_all_input_vectors=transform
+            ),
+        )
+
+
+@register_node(
+    family="functions",
+    icon="mdi.mirror",
+    menu_path=(*_MENU, "Geometry"),
+    name="Mirror",
+)
+class MirrorNode(_MeshFilterBase):
+    """``[x: dataset] -> dataset(mesh)`` -- ``DataSet.flip_normal``:
+    reflect the mesh across the plane through ``origin`` with the given
+    ``normal``.  ``transform_vectors`` reflects the mesh's vector
+    arrays too.  ``normal`` follows Clip Plane's: it may be typed in
+    the local spherical basis at ``origin`` while ``space`` is
+    ``cartesian``, and the optional ``normal`` port overrides both rows
+    while connected.  In spherical ``space`` the reflection acts on the
+    raw (r, θ, φ) coordinates."""
+
+    __slots__ = ()
+
+    def declare_ports(self) -> Iterable[Port]:
+        return (*super().declare_ports(), _direction_port("normal", "Normal"))
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return self._evaluate_plane(inputs)
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                _position_param("origin"),
+                _direction_frame_param(),
+                _axes_param("normal", (1.0, 0.0, 0.0), port=False),
+                _direction_sph_param(
+                    "normal_sph", (1.0, 0.0, 0.0), label="Normal", port=False
+                ),
+                Parameter(
+                    "transform_vectors",
+                    ParamKind.BOOL,
+                    True,
+                    label="Transform vectors",
+                ),
+                _space_param("cartesian"),
+            )
+        )
+
+    def visible_params(self) -> tuple[str, ...] | None:
+        tail = ("transform_vectors", "space")
+        if self._space() == "spherical":
+            return ("origin", "normal", *tail)
+        if self._direction_frame() == "spherical":
+            return ("origin", "direction_frame", "normal_sph", *tail)
+        return ("origin", "direction_frame", "normal", *tail)
+
+    def _refresh_mesh_domains(self, ds: MeshDataset) -> None:
+        self._derive_origin_centre(ds)
+
+    def _apply(self, ds: MeshDataset, wired: object | None = None) -> MeshDataset:
+        space = self._space()
+        origin = self._position("origin", space)
+        normal = self._plane_normal(wired)
+        transform = self._bool("transform_vectors")
+        return self._run(
+            ds,
+            lambda mesh: _as_structured(mesh).flip_normal(
+                normal, point=origin, transform_all_input_vectors=transform
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------

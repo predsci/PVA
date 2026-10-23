@@ -34,16 +34,18 @@ from _pva.base.nodes.functions.mesh_filters import (
     ImplicitDistanceNode,
     IntersectNode,
     LineIntersectionNode,
+    MirrorNode,
     RayTraceNode,
+    RotateNode,
     SampleNode,
     SlicePlaneNode,
     SmoothSurfaceNode,
     StreamlinesNode,
     ToMeshNode,
     WarpByScalarNode,
+    WarpByVectorNode,
     _closed_surface,
     _polyline_segments,
-    WarpByVectorNode,
     _segment_hits,
     _surface_locator,
 )
@@ -65,6 +67,8 @@ _MESH_GROUP = {
     "Clean": "Geometry",
     "Connectivity": "Geometry",
     "Intersect": "Geometry",
+    "Rotate": "Geometry",
+    "Mirror": "Geometry",
     "Threshold": "Scalars",
     "Clip Scalar": "Scalars",
     "Contour": "Scalars",
@@ -74,11 +78,11 @@ _MESH_GROUP = {
     "Glyph": "Vectors",
     "Streamlines": "Vectors",
     "Compute Normals": "Vectors",
+    "Warp By Vector": "Vectors",
     "Line Intersection": "Queries",
     "Ray Trace": "Queries",
     "Enclosed Points": "Queries",
     "Implicit Distance": "Queries",
-    "Warp By Vector": "Vectors",
     "Closest Point": "Queries",
     "Collision": "Queries",
 }
@@ -103,6 +107,8 @@ _EXPECTED_MESH_TYPE = {
     "Elevation": "RectilinearGrid",
     "Warp By Scalar": "StructuredGrid",
     "Sample": "RectilinearGrid",
+    "Rotate": "StructuredGrid",
+    "Mirror": "StructuredGrid",
 }
 
 
@@ -220,7 +226,16 @@ class TestEvaluate:
         assert type(out.mesh).__name__ == _EXPECTED_MESH_TYPE[type_name]
 
     @pytest.mark.parametrize(
-        "type_name", ["Warp By Scalar", "Glyph", "Streamlines", "Compute Normals"]
+        "type_name",
+        [
+            "Warp By Scalar",
+            "Glyph",
+            "Streamlines",
+            "Compute Normals",
+            "Warp By Vector",
+            "Rotate",
+            "Mirror",
+        ],
     )
     def test_vector_consuming_filters_default_cartesian(self, type_name):
         cls = NODE_REGISTRY.get(type_name).cls
@@ -459,21 +474,6 @@ class TestGlyphDomains:
         n_glyph = grid.r.size * grid.t.size * grid.p.size
         assert np.allclose(_glyph_lengths(out, n_glyph), magnitude, rtol=0.01)
 
-
-class TestSpaceRoundTrip:
-    def test_clip_plane_cartesian_keeps_the_requested_half_space(self):
-        node = ClipPlaneNode()
-        grid = scalar_grid()
-        node.refresh_domains({"x": grid})
-        node.params.set("space", "cartesian")
-        node.params.set("normal", (1.0, 0.0, 0.0))
-        node.params.set("origin", (0.0, 0.0, 0.0))
-        node.params.set("invert", False)
-        out = node.evaluate({"x": grid})
-        assert isinstance(out, MeshDataset)
-        assert out.mesh.user_dict["MESH_FRAME"] == "spherical"
-        # points are still stored natively (r, t, p): convert to
-        # Cartesian ourselves to check the half-space.
     def test_warp_by_vector_displaces_by_factor_times_vector(self):
         grid = vector_grid()
         node = WarpByVectorNode()
@@ -512,6 +512,21 @@ class TestSpaceRoundTrip:
         with pytest.raises(EvaluationError):
             _run(WarpByVectorNode(), {"x": scalar_grid()})
 
+
+class TestSpaceRoundTrip:
+    def test_clip_plane_cartesian_keeps_the_requested_half_space(self):
+        node = ClipPlaneNode()
+        grid = scalar_grid()
+        node.refresh_domains({"x": grid})
+        node.params.set("space", "cartesian")
+        node.params.set("normal", (1.0, 0.0, 0.0))
+        node.params.set("origin", (0.0, 0.0, 0.0))
+        node.params.set("invert", False)
+        out = node.evaluate({"x": grid})
+        assert isinstance(out, MeshDataset)
+        assert out.mesh.user_dict["MESH_FRAME"] == "spherical"
+        # points are still stored natively (r, t, p): convert to
+        # Cartesian ourselves to check the half-space.
         from pyvisual.utils.geometry import spherical_to_cartesian
 
         pts = np.asarray(out.mesh.points)
@@ -524,21 +539,6 @@ class TestSpaceRoundTrip:
 # ---------------------------------------------------------------------------
 
 
-class TestClipSlicePlaneSphericalFrame:
-    def test_clip_plane_spherical_frame_normal_rotates_at_origin(self):
-        # A non-degenerate origin (radial there is neither +x nor the
-        # `normal` default) -- (1, pi/2, 0)'s radial is +x, which would
-        # pass even with the rotation stubbed out.
-        grid = scalar_grid()
-        origin = (1.5, 1.0, 2.0)
-        radial = rtp_to_xyz(np.array([1.0, origin[1], origin[2]]))
-
-        cart = ClipPlaneNode()
-        cart.refresh_domains({"x": grid})
-        cart.params.set("space", "cartesian")
-        cart.params.set("origin", origin)
-        cart.params.set("normal", tuple(radial))
-        cart.params.set("invert", False)
 class TestVectorBasisRotation:
     def test_to_cartesian_maps_radial_field_outward(self):
         g = vector_grid()
@@ -580,6 +580,171 @@ class TestVectorBasisRotation:
         )
 
 
+class TestRotateMirror:
+    @staticmethod
+    def _rotate(grid, *, angle=90.0, transform=True):
+        node = RotateNode()
+        node.refresh_domains({"x": grid})
+        node.params.set("origin", (0.0, 0.0, 0.0))
+        node.params.set("axis", (0.0, 0.0, 1.0))
+        node.params.set("angle", angle)
+        node.params.set("transform_vectors", transform)
+        return node.evaluate({"x": grid})
+
+    @staticmethod
+    def _mirror(grid, *, transform=True):
+        node = MirrorNode()
+        node.refresh_domains({"x": grid})
+        node.params.set("origin", (0.0, 0.0, 0.0))
+        node.params.set("normal", (1.0, 0.0, 0.0))
+        node.params.set("transform_vectors", transform)
+        return node.evaluate({"x": grid})
+
+    def test_rotate_about_z_shifts_phi_by_the_angle(self):
+        grid = vector_grid()
+        src = to_mesh(grid)
+        out = self._rotate(grid)
+        pin = np.asarray(src.mesh.points)
+        pout = np.asarray(out.mesh.points)
+        np.testing.assert_allclose(pout[:, 0], pin[:, 0], atol=1e-9)
+        np.testing.assert_allclose(pout[:, 1], pin[:, 1], atol=1e-9)
+        dphi = np.mod(pout[:, 2] - pin[:, 2], 2 * np.pi)
+        np.testing.assert_allclose(dphi, np.pi / 2, atol=1e-9)
+        cin = np.asarray(to_cartesian(src).points)
+        cout = np.asarray(to_cartesian(out).points)
+        np.testing.assert_allclose(cout[:, 0], -cin[:, 1], atol=1e-9)
+        np.testing.assert_allclose(cout[:, 1], cin[:, 0], atol=1e-9)
+
+    def test_rotate_transform_vectors_preserves_local_components(self):
+        grid = vector_grid()
+        src = np.asarray(to_mesh(grid).mesh.point_data["vector"])
+        on = self._rotate(grid, transform=True)
+        np.testing.assert_allclose(
+            np.asarray(on.mesh.point_data["vector"]), src, atol=1e-9
+        )
+        off = self._rotate(grid, transform=False)
+        flipped = np.asarray(off.mesh.point_data["vector"])
+        assert not np.allclose(flipped, src, atol=1e-9)
+
+    def test_rotate_in_spherical_space_casts_to_structured_grid(self):
+        grid = scalar_grid()
+        node = RotateNode()
+        node.refresh_domains({"x": grid})
+        node.params.set("space", "spherical")
+        node.params.set("angle", 30.0)
+        out = node.evaluate({"x": grid})
+        assert isinstance(out, MeshDataset)
+        assert type(out.mesh).__name__ == "StructuredGrid"
+        assert out.mesh.user_dict["MESH_FRAME"] == "spherical"
+        assert not np.allclose(
+            np.asarray(out.mesh.points), np.asarray(to_mesh(grid).mesh.points)
+        )
+
+    def test_mirror_reflects_across_the_plane(self):
+        grid = vector_grid()
+        cin = np.asarray(to_cartesian(to_mesh(grid)).points)
+        out = self._mirror(grid)
+        cout = np.asarray(to_cartesian(out).points)
+        expected = cin * np.array([-1.0, 1.0, 1.0])
+        np.testing.assert_allclose(cout, expected, atol=1e-9)
+
+    def test_mirror_transform_vectors_flips_phi_component(self):
+        grid = vector_grid()
+        src = np.asarray(to_mesh(grid).mesh.point_data["vector"])
+        out = np.asarray(self._mirror(grid, transform=True).mesh.point_data["vector"])
+        np.testing.assert_allclose(out[:, 0], src[:, 0], atol=1e-9)
+        np.testing.assert_allclose(out[:, 1], src[:, 1], atol=1e-9)
+        np.testing.assert_allclose(out[:, 2], -src[:, 2], atol=1e-9)
+
+
+class TestClipSlicePlaneSphericalFrame:
+    def test_mirror_spherical_frame_normal_rotates_at_origin(self):
+        grid = scalar_grid()
+        origin = (1.5, 1.0, 2.0)
+        radial = rtp_to_xyz(np.array([1.0, origin[1], origin[2]]))
+
+        cart = MirrorNode()
+        cart.refresh_domains({"x": grid})
+        cart.params.set("origin", origin)
+        cart.params.set("normal", tuple(radial))
+        out_cart = cart.evaluate({"x": grid})
+
+        sph = MirrorNode()
+        sph.refresh_domains({"x": grid})
+        sph.params.set("origin", origin)
+        sph.params.set("direction_frame", "spherical")
+        sph.params.set("normal_sph", (1.0, 0.0, 0.0))
+        out_sph = sph.evaluate({"x": grid})
+
+        np.testing.assert_allclose(
+            np.asarray(out_cart.mesh.points),
+            np.asarray(out_sph.mesh.points),
+            atol=1e-8,
+        )
+
+    def test_rotate_spherical_frame_axis_rotates_at_origin(self):
+        grid = scalar_grid()
+        origin = (1.5, 1.0, 2.0)
+        radial = rtp_to_xyz(np.array([1.0, origin[1], origin[2]]))
+
+        cart = RotateNode()
+        cart.refresh_domains({"x": grid})
+        cart.params.set("origin", origin)
+        cart.params.set("axis", tuple(radial))
+        cart.params.set("angle", 60.0)
+        out_cart = cart.evaluate({"x": grid})
+
+        sph = RotateNode()
+        sph.refresh_domains({"x": grid})
+        sph.params.set("origin", origin)
+        sph.params.set("direction_frame", "spherical")
+        sph.params.set("axis_sph", (1.0, 0.0, 0.0))
+        sph.params.set("angle", 60.0)
+        out_sph = sph.evaluate({"x": grid})
+
+        np.testing.assert_allclose(
+            np.asarray(out_cart.mesh.points),
+            np.asarray(out_sph.mesh.points),
+            atol=1e-8,
+        )
+
+    @pytest.mark.parametrize(
+        "cls, row, tail",
+        [
+            (RotateNode, "axis", ("angle", "transform_vectors", "space")),
+            (MirrorNode, "normal", ("transform_vectors", "space")),
+        ],
+    )
+    def test_frame_rows_visibility(self, cls, row, tail):
+        node = cls()
+        node.params.set("space", "spherical")
+        assert node.visible_params() == ("origin", row, *tail)
+
+        node.params.set("space", "cartesian")
+        assert node.visible_params() == ("origin", "direction_frame", row, *tail)
+
+        node.params.set("direction_frame", "spherical")
+        assert node.visible_params() == (
+            "origin",
+            "direction_frame",
+            f"{row}_sph",
+            *tail,
+        )
+
+    def test_clip_plane_spherical_frame_normal_rotates_at_origin(self):
+        # A non-degenerate origin (radial there is neither +x nor the
+        # `normal` default) -- (1, pi/2, 0)'s radial is +x, which would
+        # pass even with the rotation stubbed out.
+        grid = scalar_grid()
+        origin = (1.5, 1.0, 2.0)
+        radial = rtp_to_xyz(np.array([1.0, origin[1], origin[2]]))
+
+        cart = ClipPlaneNode()
+        cart.refresh_domains({"x": grid})
+        cart.params.set("space", "cartesian")
+        cart.params.set("origin", origin)
+        cart.params.set("normal", tuple(radial))
+        cart.params.set("invert", False)
         out_cart = cart.evaluate({"x": grid})
 
         sph = ClipPlaneNode()
@@ -648,7 +813,7 @@ class TestVectorBasisRotation:
 
 
 class TestPlaneNormalPort:
-    @pytest.mark.parametrize("cls", [ClipPlaneNode, SlicePlaneNode])
+    @pytest.mark.parametrize("cls", [ClipPlaneNode, SlicePlaneNode, MirrorNode])
     def test_normal_port_declared(self, cls):
         port = cls().port_catalog()["normal"]
         assert port.optional and port.drives is None
@@ -670,7 +835,7 @@ class TestPlaneNormalPort:
             node.params.set(name, value)
         return node
 
-    @pytest.mark.parametrize("cls", [ClipPlaneNode, SlicePlaneNode])
+    @pytest.mark.parametrize("cls", [ClipPlaneNode, SlicePlaneNode, MirrorNode])
     @pytest.mark.parametrize(
         "space, frame, typed",
         [
@@ -693,12 +858,37 @@ class TestPlaneNormalPort:
             atol=1e-8,
         )
 
-    @pytest.mark.parametrize("cls", [ClipPlaneNode, SlicePlaneNode])
+    @pytest.mark.parametrize("cls", [ClipPlaneNode, SlicePlaneNode, MirrorNode])
     def test_wrong_size_normal_fails(self, cls):
         grid = scalar_grid()
         node = self._build(cls, grid, space="cartesian", frame="cartesian")
         with pytest.raises(EvaluationError, match="normal"):
             node.evaluate({"x": grid, "normal": Array(np.array([1.0, 0.0]))})
+
+
+class TestRotateAxisPort:
+    def test_rotate_axis_port_shadows_both_rows(self):
+        port = RotateNode().port_catalog()["axis"]
+        assert port.optional and port.drives is None
+        assert port.shadows == ("axis", "axis_sph")
+
+        grid = scalar_grid()
+        wired = RotateNode()
+        wired.refresh_domains({"x": grid})
+        wired.params.set("angle", 30.0)
+        out_wired = wired.evaluate(
+            {"x": grid, "axis": Array(np.array([1.0, 0.0, 0.0]))}
+        )
+        typed = RotateNode()
+        typed.refresh_domains({"x": grid})
+        typed.params.set("angle", 30.0)
+        typed.params.set("axis", (1.0, 0.0, 0.0))
+        out_typed = typed.evaluate({"x": grid})
+        np.testing.assert_allclose(
+            np.asarray(out_wired.mesh.points),
+            np.asarray(out_typed.mesh.points),
+            atol=1e-8,
+        )
 
 
 class TestNonPolyDataInputs:
