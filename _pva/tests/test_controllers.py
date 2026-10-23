@@ -52,6 +52,7 @@ from _pva.base.nodes.leaves import (
     CameraNode,
     CameraSpec,
     CsvExporterNode,
+    HdfExporterNode,
     PlotNode,
     RenderSpec,
 )
@@ -105,6 +106,7 @@ from _pva.tests.helpers import (
     RecordingViewport,
     StubEngine,
     StubGenerator,
+    make_grid,
     write_mas_file,
 )
 from _pva.tests.helpers import ArraySource as _BaseArraySource
@@ -1573,9 +1575,16 @@ class TestExportFlow:
         rig.add(src, exporter)
         rig.model.connect(src.id, exporter.id, "x")
         target = tmp_path / "out.csv"
-        exporter.params.set("path", str(target))
+        exporter.params.set("destination", "browse")
+        exporter.params.set("directory", str(tmp_path))
+        exporter.params.set("filename", "out")
+        completed: list[tuple[int, tuple[str, ...]]] = []
+        rig.scheduler.on_export_completed = lambda nid, paths: completed.append(
+            (nid, paths)
+        )
         written = rig.scheduler.run_export(exporter.id)
         assert written == str(target)
+        assert completed == [(exporter.id, (str(target),))]
         with target.open() as handle:
             rows = list(csv.reader(handle))
         assert rows[0] == ["values"]
@@ -1587,9 +1596,13 @@ class TestExportFlow:
     def test_export_failure_logged(self, rig: Rig) -> None:
         exporter = CsvExporterNode()
         rig.add(exporter)
-        # blank path -> EvaluationError from perform_export
+        # browse with a blank directory -> EvaluationError from perform_export
+        exporter.params.set("destination", "browse")
+        completed: list[object] = []
+        rig.scheduler.on_export_completed = lambda nid, paths: completed.append(nid)
         assert rig.scheduler.run_export(exporter.id) is None
-        assert "path is blank" in rig.errors()[0].message
+        assert "directory is blank" in rig.errors()[0].message
+        assert completed == []
 
     def test_export_aborts_on_unavailable_input(self, rig: Rig) -> None:
         src, tap, exporter = ArraySource(), TapNode(), CsvExporterNode()
@@ -1597,9 +1610,84 @@ class TestExportFlow:
         rig.model.connect(src.id, tap.id, "x")
         rig.model.connect(tap.id, exporter.id, "x")
         tap.fail = True
-        exporter.params.set("path", "/tmp/never.csv")
+        exporter.params.set("destination", "browse")
+        exporter.params.set("directory", "/tmp")
+        exporter.params.set("filename", "never")
         assert rig.scheduler.run_export(exporter.id) is None
         assert any("export aborted" in r.message for r in rig.errors())
+
+
+class _BrGridSource(PrimitiveNode):
+    """``[] -> dataset(grid)``: a small ``br`` grid, unrelated to any file."""
+
+    def output_kind(self) -> Kind:
+        return Kind("dataset", "grid")
+
+    def evaluate(self, inputs: dict[str, object]) -> object:
+        return make_grid(3, 4, 5, names=["br"])
+
+
+class TestExportInvalidatesReaders:
+    def _hdf_exporter(self, folder: Path, filename: str) -> HdfExporterNode:
+        exporter = HdfExporterNode()
+        exporter.params.set("destination", "browse")
+        exporter.params.set("directory", str(folder))
+        exporter.params.set("filename", filename)
+        exporter.params.set("separate_files", False)
+        return exporter
+
+    def test_export_over_an_open_reader_marks_it_dirty(
+        self, rig: Rig, synthetic_mas_br: Path
+    ) -> None:
+        reader, read = MASFileNode(), ReadNode()
+        reader.params.set("path", str(synthetic_mas_br))
+        src, exporter = _BrGridSource(), self._hdf_exporter(
+            synthetic_mas_br.parent, synthetic_mas_br.stem
+        )
+        rig.add(reader, read, src, exporter)
+        rig.model.connect(reader.id, read.id, "reader")
+        rig.model.connect(src.id, exporter.id, "x")
+        rig.scheduler.evaluate_now(read.id)
+        old = rig.results[-1][0].root_payloads[read.id]
+        assert not reader.dirty and not read.dirty
+        assert reader.used_files()  # the engine is built, the handle open
+
+        written = rig.scheduler.run_export(exporter.id)
+
+        assert written == str(synthetic_mas_br)
+        assert reader.dirty and reader.identity_dirty
+        assert read.dirty
+        infos = [r.message for r in rig.terminal.records() if r.severity == "info"]
+        assert any("will re-read" in m and reader.title in m for m in infos)
+
+        rig.scheduler.evaluate_now(read.id)
+        new = rig.results[-1][0].root_payloads[read.id]
+        assert not read.dirty
+        np.testing.assert_allclose(
+            new.values["br"].value, make_grid(3, 4, 5, names=["br"]).values["br"].value
+        )
+        assert new.values["br"].value.shape != old.values["br"].value.shape
+
+    def test_self_overwrite_is_refused(
+        self, rig: Rig, synthetic_mas_br: Path
+    ) -> None:
+        reader, read = MASFileNode(), ReadNode()
+        reader.params.set("path", str(synthetic_mas_br))
+        exporter = self._hdf_exporter(synthetic_mas_br.parent, synthetic_mas_br.stem)
+        rig.add(reader, read, exporter)
+        rig.model.connect(reader.id, read.id, "reader")
+        rig.model.connect(read.id, exporter.id, "x")
+        before = synthetic_mas_br.read_bytes()
+
+        assert rig.scheduler.run_export(exporter.id) is None
+
+        messages = [r.message for r in rig.errors()]
+        assert any(
+            "refusing to overwrite" in m and reader.title in m for m in messages
+        )
+        assert synthetic_mas_br.read_bytes() == before
+        assert not list(synthetic_mas_br.parent.glob(".*.partial"))
+        assert not reader.dirty
 
 
 # ---------------------------------------------------------------------------

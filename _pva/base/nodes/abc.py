@@ -784,6 +784,16 @@ class Node(ABC):
         """Declare the parameter set.  Default: empty."""
         return ParameterSet()
 
+    def legacy_params(self, saved: Mapping[str, Any]) -> dict[str, Any]:
+        """Translate the parameter map an older session saved.
+
+        A node's one chance to rename, rewrite, or drop keys and values
+        an earlier layout wrote before the session loader checks them
+        against the declared parameters; every key returned must be
+        declared.  Default: the map unchanged.
+        """
+        return dict(saved)
+
     def visible_params(self) -> tuple[str, ...] | None:
         """The declared parameter names currently shown in the form.
 

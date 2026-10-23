@@ -93,6 +93,15 @@ class TestKeySplit:
         assert "picking.picker" in Settings.LIVE_KEYS
         assert "picking.tolerance" in Settings.LIVE_KEYS
 
+    def test_export_directory_setting(self):
+        from _pva.base.settings import SETTING_SPECS, SettingKind
+
+        key = "data.export_directory"
+        assert key in SETTING_SPECS
+        assert SETTING_SPECS[key].kind is SettingKind.DIRECTORY
+        assert Settings.DEFAULTS[key] == ""
+        assert key in Settings.LIVE_KEYS
+
     def test_tracer_timeout_is_live(self):
         # Read at build/call time (the mapfl subprocess pipe wait), not
         # seeded into a node -- a live policy, not a creation default.

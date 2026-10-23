@@ -642,3 +642,102 @@ class TestQuantitiesEditor:
         assert edit.text() == "G"
         container.hide()
         qapp.processEvents()
+
+
+@pytest.mark.gui
+class TestFixedQuantitiesEditor:
+    """The ``editor="fixed"`` QUANTITIES variant: one always-present
+    entry per choice, no picker."""
+
+    @staticmethod
+    def _param(
+        choices: tuple[str, ...] = ("r", "t"),
+        fields: tuple[Parameter, ...] | None = None,
+    ) -> Parameter:
+        param = Parameter(
+            "scales",
+            ParamKind.QUANTITIES,
+            (),
+            choices=list(choices),
+            editor="fixed",
+            fields=fields or (Parameter("dataset", ParamKind.STR, "", label="Dataset"),),
+            label="Scales",
+        )
+        if fields is None:
+            param.set_derived([{"name": c, "dataset": f"dim-{c}"} for c in choices])
+        return param
+
+    def test_every_choice_gets_a_line_and_no_picker(self, qapp) -> None:
+        from _pva.views.checkable_combo import CheckableComboBox
+        from _pva.views.quantities_editor import _QuantityCard
+
+        _node, model, row = _row(self._param())
+        container, _updater = make_editor(row, model, on_error=lambda *_a: None)
+        assert container.findChild(CheckableComboBox) is None
+        assert container.findChild(_QuantityCard) is None
+        assert len(container.findChildren(QLineEdit)) == 2
+        assert sorted(w.text() for w in container.findChildren(QLabel)) == ["r", "t"]
+
+    def test_edit_commits_the_full_tuple(self, qapp) -> None:
+        node, model, row = _row(self._param())
+        container, _updater = make_editor(row, model, on_error=lambda *_a: None)
+        first = container.findChildren(QLineEdit)[0]
+        first.setText("R")
+        first.editingFinished.emit()
+        assert node.params["scales"].value == (
+            {"name": "r", "dataset": "R"},
+            {"name": "t", "dataset": ""},
+        )
+
+    def test_placeholder_shows_the_derived_hint_while_blank(self, qapp) -> None:
+        _node, model, row = _row(self._param())
+        container, _updater = make_editor(row, model, on_error=lambda *_a: None)
+        edits = container.findChildren(QLineEdit)
+        assert [e.placeholderText() for e in edits] == ["dim-r", "dim-t"]
+
+    def test_existing_value_fills_the_matching_line(self, qapp) -> None:
+        param = self._param()
+        param.set([{"name": "t", "dataset": "T"}])
+        _node, model, row = _row(param)
+        container, _updater = make_editor(row, model, on_error=lambda *_a: None)
+        edits = container.findChildren(QLineEdit)
+        assert [e.text() for e in edits] == ["", "T"]
+
+    def test_empty_choices_show_the_muted_note(self, qapp) -> None:
+        _node, model, row = _row(self._param(choices=()))
+        container, _updater = make_editor(row, model, on_error=lambda *_a: None)
+        labels = container.findChildren(QLabel)
+        assert len(labels) == 1
+        assert "Connect an input" in labels[0].text()
+        assert not container.findChildren(QLineEdit)
+
+    def test_choice_change_rebuilds_the_rows(self, qapp) -> None:
+        from dataclasses import replace
+
+        _node, model, row = _row(self._param(choices=()))
+        container, updater = make_editor(row, model, on_error=lambda *_a: None)
+        updater(replace(row, choices=("a", "b", "c")))
+        assert len(container.findChildren(QLineEdit)) == 3
+        updater(replace(row, choices=("a",)))
+        qapp.processEvents()
+        visible = [w for w in container.findChildren(QLineEdit) if w.isVisibleTo(container)]
+        assert len(visible) == 1
+
+    def test_multi_field_rows_keep_the_card(self, qapp) -> None:
+        from _pva.views.quantities_editor import _QuantityCard
+
+        fields = (
+            Parameter("prefix", ParamKind.STR, "", label="File Prefix"),
+            Parameter("suffix", ParamKind.STR, "", label="File Suffix"),
+        )
+        node, model, row = _row(self._param(choices=("a", "b"), fields=fields))
+        container, _updater = make_editor(row, model, on_error=lambda *_a: None)
+        assert len(container.findChildren(_QuantityCard)) == 2
+        edits = container.findChildren(QLineEdit)
+        assert len(edits) == 4
+        edits[1].setText("_x")
+        edits[1].editingFinished.emit()
+        assert node.params["scales"].value == (
+            {"name": "a", "prefix": "", "suffix": "_x"},
+            {"name": "b", "prefix": "", "suffix": ""},
+        )

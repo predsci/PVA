@@ -1488,8 +1488,6 @@ class TestOlderPickMeshHolder:
         target = save_session(graph, tmp_path / "case")
         doc = yaml.safe_load(target.read_text(encoding="utf-8"))
         major, minor, _ = CURRENT_VERSION.split(".")
-        if int(minor) == 0:
-            pytest.skip("format minor is 0; no older minor exists")
         doc["version"] = f"{major}.{int(minor) - 1}.0"
         target.write_text(yaml.safe_dump(doc), encoding="utf-8")
         copy = load_session(target).node(node.id)
@@ -2582,8 +2580,6 @@ class TestVersioning:
     def test_older_minor_loads(self, tmp_path: Path) -> None:
         doc = _empty_doc()
         major, minor, _ = CURRENT_VERSION.split(".")
-        if int(minor) == 0:
-            pytest.skip("format minor is 0; no older minor exists")
         doc["version"] = f"{major}.{int(minor) - 1}.0"
         target = _write_doc(tmp_path, doc, "old.pyv")
         assert len(load_session(target)) == 0

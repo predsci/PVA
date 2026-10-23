@@ -28,7 +28,9 @@ after the worker's data crossed threads, never before.  Canvas
 evaluation-feedback / nested-payload-box orchestration is a separate
 concern, factored out into :class:`~_pva.controllers.feedback.
 FeedbackRelay` -- this class is trigger hub and model application
-only.
+only.  After an export that wrote files it also invalidates the
+readers of those files (:meth:`_relay_export`) -- a dirty walk on the GUI
+thread -- so the next run re-reads them.
 
 Coalescing
 ----------
@@ -62,6 +64,7 @@ from collections.abc import Callable, Iterable
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from ..base.graph import Graph, PassResult
+from ..base.nodes.abc import GeneratorNode
 from ..base.settings import get_settings
 from ..models.graph import GraphModel
 from ..models.metrics import MetricsModel
@@ -174,6 +177,7 @@ class PassDispatch(QObject):
         worker.nodeStateChanged.connect(self._relay_state)
         worker.logReady.connect(self._relay_log)
         worker.metricsReady.connect(self._relay_metrics)
+        worker.exportCompleted.connect(self._relay_export)
 
     # -- triggers (any GUI-side caller) -------------------------------------
 
@@ -334,6 +338,30 @@ class PassDispatch(QObject):
     def _relay_log(self, record: LogRecord) -> None:
         if self.terminal_model is not None:
             self.terminal_model.append(record)
+
+    def _relay_export(self, node_id: int, paths: tuple[str, ...]) -> None:
+        """Invalidate the readers of the files an export just replaced
+        (their engines rebuild at the next run) and say so in the
+        terminal, naming the generators that own the files (their
+        materializers follow by the dirty walk)."""
+        if self.graph_model is None:
+            return
+        graph = self.graph_model.base
+        affected = graph.files_changed(paths)
+        if not affected or self.terminal_model is None:
+            return
+        nodes = [graph.node(nid) for nid in affected]
+        generators = [n for n in nodes if isinstance(n, GeneratorNode)]
+        titles = ", ".join(n.title for n in (generators or nodes))
+        exporter = graph.node(node_id).title if node_id in graph else "application"
+        self._relay_log(
+            LogRecord(
+                "info",
+                node_id,
+                exporter,
+                f"export: {titles} will re-read the new file on the next run",
+            )
+        )
 
     def _relay_metrics(
         self, result: PassResult, graph: Graph, cache_hit_ids: frozenset[int]

@@ -31,6 +31,7 @@ class _Stub(FunctionNode):
                 ),
                 Parameter("plain", ParamKind.NUMCHOICE, 0.5, choices=["linear"]),
                 Parameter("cmap", ParamKind.STR, "viridis"),
+                Parameter("named", ParamKind.STR, "", editor="suffix:.h5"),
                 Parameter("reverse", ParamKind.BOOL, False),
                 Parameter("clim", ParamKind.STR),
             )
@@ -89,6 +90,28 @@ class TestOpacityEditorButton:
         node.params["opacity"].set("@x")
         update(model.row("opacity"))
         assert widget.findChild(QLineEdit).text() == "@x"
+
+
+@pytest.mark.gui
+class TestSuffixEditor:
+    def test_shows_a_muted_suffix_label_and_commits_the_bare_text(self, qapp) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        node, _model, widget, _u = _build("named")
+        label = widget.findChild(QLabel)
+        assert label.text() == ".h5"
+        assert label.property("role") == "muted"
+        edit = widget.findChild(QLineEdit)
+        edit.setText("run")
+        edit.editingFinished.emit()
+        assert node.params["named"].value == "run"
+
+    def test_plain_str_has_no_suffix_label(self, qapp) -> None:
+        from PySide6.QtWidgets import QLabel
+
+        _n, _m, plain, _u = _build("cmap")
+        assert isinstance(plain, QLineEdit)
+        assert not plain.findChildren(QLabel)
 
 
 class _VectorStub(FunctionNode):

@@ -22,6 +22,9 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 __all__ = [
@@ -33,7 +36,10 @@ __all__ = [
     "sessions_dir",
     "cache_dir",
     "screenshots_dir",
+    "exports_dir",
     "ensure_dir",
+    "canonical_path",
+    "atomic_target",
 ]
 
 #: Subfolder of the PVA home holding every per-user configuration
@@ -98,9 +104,47 @@ def screenshots_dir() -> Path:
     return pva_home() / "screenshots"
 
 
+def exports_dir() -> Path:
+    """Where an Exporter's cache destination writes files by default."""
+    return cache_dir() / "exports"
+
+
 def ensure_dir(path: Path) -> Path:
     """Create ``path`` (and its parents) if missing; return it
     unchanged.  The one mkdir-on-demand seam -- resolving a path above
     never touches the filesystem."""
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def canonical_path(path: str | os.PathLike[str]) -> str:
+    """``path`` with ``~`` expanded and symlinks resolved -- the one
+    normalization both sides of a file comparison use (macOS ``/tmp``
+    versus ``/private/tmp``, symlinked home folders)."""
+    return os.path.realpath(os.path.expanduser(os.fspath(path)))
+
+
+@contextmanager
+def atomic_target(path: Path) -> Iterator[Path]:
+    """Yield a hidden sibling temp file for ``path`` and swap it in on
+    success.
+
+    The target is never truncated in place: a reader still holding the
+    previous file open keeps its inode, and a failed write leaves the
+    previous file intact (the temp file is removed).  The parent
+    directory must already exist.
+
+    Parameters
+    ----------
+    path : Path
+        The final destination.
+    """
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".partial")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise

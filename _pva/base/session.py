@@ -8,7 +8,7 @@ hand-editable.
 
 Document structure (top-level key order is canonical)::
 
-    version: 1.0.0
+    version: 1.2.0
     nodes:            # sorted by id
       - id: 3
         type: File            # registered type name
@@ -1576,14 +1576,16 @@ def restore_params(node: Node, saved: Any, node_id: Any) -> None:
     parameter's currently seeded domain (a payload-derived domain --
     a reader's target dataset list, a table or geometry reader's value
     columns -- is seeded narrow and only re-derived on the next
-    interface refresh) is admitted by widening the domain first.
+    interface refresh) is admitted by widening the domain first.  The
+    node's :meth:`~_pva.base.nodes.abc.Node.legacy_params` hook runs
+    first, so a node can translate keys an older layout wrote.
     """
     params: ParameterSet = node.params
     if not isinstance(saved, dict):
         raise SessionError(
             f"node {node_id}: 'params' must be a mapping; got {type(saved).__name__}"
         )
-    for name, value in saved.items():
+    for name, value in node.legacy_params(saved).items():
         if name not in params:
             raise SessionError(f"node {node_id}: no parameter named {name!r}")
         parameter = params[name]

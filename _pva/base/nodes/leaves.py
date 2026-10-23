@@ -63,7 +63,7 @@ from ..dataset import (
     SurfaceDataset,
     VolumeDataset,
 )
-from ..errors import EvaluationError
+from ..errors import EngineError, EvaluationError
 from ..geometry import point_from_payload
 from ..mesh import MeshDataset
 from ..observer import (
@@ -80,8 +80,18 @@ from ..opacity_functions import (
     sample_count,
 )
 from ..params import Parameter, ParameterSet, ParamKind
+from ..paths import atomic_target, canonical_path, ensure_dir
 from ..plotter_theme import plotter_value
 from ..primitives import Array, Number
+from ..psi_export import (
+    PsiDataset,
+    export_directory,
+    parse_attribute_text,
+    parse_pairs,
+    temp_export_directory,
+    validate_psi_datasets,
+    write_psi_file,
+)
 from ..registries import register_node
 from ..render import CameraSpec, RenderSpec, select_value_array
 from ..settings import get_settings
@@ -105,6 +115,7 @@ __all__ = [
     "reorder_point_rows",
     "RenderSpec",
     "PlotNode",
+    "ExportResult",
     "ExporterNode",
     "CsvExporterNode",
     "HdfExporterNode",
@@ -1812,6 +1823,16 @@ class PlotNode(Node):
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class ExportResult:
+    """What an export produced: ``message`` is what the terminal prints
+    (the written path(s), or the echoed text for the Text Exporter);
+    ``paths`` are the files written."""
+
+    message: str
+    paths: tuple[Path, ...]
+
+
 class ExporterNode(LeafNode):
     """``[x?: dataset|primitive] -> []`` — write to disk on demand.
 
@@ -1823,13 +1844,26 @@ class ExporterNode(LeafNode):
     pulls and writes (its handler is wired by the controllers, running
     :meth:`perform_export` with the freshly pulled payload); nothing is
     written on evaluation alone — :meth:`evaluate` returns None.
-    :meth:`perform_export` runs the shared preamble (mesh refusal,
-    blank-path refusal, ``~`` expansion) then dispatches to the
-    subclass's :meth:`_write`.  The screenshot / movie kinds are
-    dropped until built (SCHEMA: they need the viewport).
+    :meth:`perform_export` runs the shared preamble (mesh and volume
+    refusal) then resolves the output folder -- the ``cache`` folder
+    (the ``data.export_directory`` setting or
+    ``<PVA_HOME>/cache/exports``), the ``temp`` folder, or a browsed
+    ``directory`` -- and the **File Name** (the format's fixed suffix is
+    shown beside the box and appended here; a typed suffix is not
+    doubled), and dispatches to the subclass's :meth:`_write`.  The
+    screenshot / movie kinds are dropped until built (SCHEMA: they need
+    the viewport).
+
+    Writes are atomic: each file is written beside its target and swapped
+    in.  A file that a reader in the graph holds open is replaced and
+    that reader re-reads on the next run; a file read upstream of the
+    exporter is refused.
     """
 
     __slots__ = ()
+
+    #: The format's fixed file suffix, appended to every file name.
+    _DEFAULT_SUFFIX: ClassVar[str]
 
     def declare_ports(self) -> Iterable[Port]:
         return (
@@ -1845,10 +1879,65 @@ class ExporterNode(LeafNode):
     def declare_params(self) -> ParameterSet:
         return ParameterSet(
             (
-                Parameter("path", ParamKind.PATH, ""),
+                Parameter(
+                    "destination",
+                    ParamKind.CHOICE,
+                    "cache",
+                    choices=["cache", "temp", "browse"],
+                    choice_labels={
+                        "cache": "Cache Directory",
+                        "temp": "Temporary Directory",
+                        "browse": "Browse Directory",
+                    },
+                    label="Destination",
+                ),
+                Parameter("directory", ParamKind.DIRECTORY, "", label="Directory"),
+                Parameter(
+                    "filename",
+                    ParamKind.STR,
+                    "",
+                    editor=f"suffix:{self._DEFAULT_SUFFIX}",
+                    label="File Name",
+                ),
+                *self._format_params(),
                 Parameter("export", ParamKind.BUTTON, label="Export"),
             )
         )
+
+    def _format_params(self) -> tuple[Parameter, ...]:
+        """The format-specific rows between the file-name row and the
+        export button; none by default."""
+        return ()
+
+    def _format_visible(self) -> tuple[str, ...]:
+        """The format rows currently shown; every one by default."""
+        return tuple(p.name for p in self._format_params())
+
+    def visible_params(self) -> tuple[str, ...] | None:
+        """``directory`` only for the ``browse`` destination; the
+        format rows come from :meth:`_format_visible`."""
+        names = ["destination"]
+        if self.params["destination"].value == "browse":
+            names.append("directory")
+        return (*names, "filename", *self._format_visible(), "export")
+
+    def legacy_params(self, saved: Mapping[str, Any]) -> dict[str, Any]:
+        """Translate the earlier ``path`` / ``file`` destination layout:
+        a saved path becomes the ``browse`` destination with its folder
+        and file name; a blank path is dropped."""
+        out = dict(saved)
+        path = out.pop("path", None)
+        if out.get("destination") == "file":
+            out["destination"] = "browse"
+        if isinstance(path, str) and path.strip():
+            target = Path(path).expanduser()
+            stem = target.name
+            if stem.lower().endswith(self._DEFAULT_SUFFIX):
+                stem = stem[: -len(self._DEFAULT_SUFFIX)]
+            out["destination"] = "browse"
+            out["directory"] = str(target.parent)
+            out["filename"] = stem
+        return out
 
     def coerce_inputs(self, inputs: dict[str, object]) -> dict[str, object]:
         """Identity (mesh-native, SCHEMA § ``dataset(mesh)``): a mesh is
@@ -1863,14 +1952,25 @@ class ExporterNode(LeafNode):
 
     # -- export ------------------------------------------------------------
 
-    def perform_export(self, payload: object, viewport: object | None = None) -> str:
-        """Write ``payload`` to disk at ``path``.
+    def perform_export(
+        self,
+        payload: object,
+        viewport: object | None = None,
+        *,
+        protected: Mapping[str, str] | None = None,
+    ) -> ExportResult:
+        """Write ``payload`` to disk at the resolved destination.
+
+        Writes are atomic (a temp file beside the target, swapped in), so
+        a file a reader in the graph holds open is replaced and that
+        reader re-reads on the next run.  A file read upstream of this
+        exporter (``protected``) is refused before anything is written.
 
         Invoked by the export button's handler
         (``PassDispatch.run_export``) after the demand pull; callable
         directly in headless use.  The shared preamble (mesh refusal,
-        volume refusal, blank-path refusal, ``~`` expansion) runs here;
-        the actual write is the subclass's :meth:`_write`.
+        volume refusal, destination resolution) runs here; the actual
+        write is the subclass's :meth:`_write`.
 
         Parameters
         ----------
@@ -1879,18 +1979,24 @@ class ExporterNode(LeafNode):
         viewport : object, optional
             The viewport handle a future screenshot / movie exporter
             will need; unused here (kept for the worker's call shape).
+        protected : mapping of str to str, optional
+            Canonical path -> title of the node reading it upstream of
+            this exporter; writing to one of these is refused.
 
         Returns
         -------
-        str
-            The written path — or, for the Text Exporter, the echoed
-            string for the terminal pane.
+        ExportResult
+            ``message`` is the written path (several, joined with
+            ``"; "``, for a multi-value grid) — or, for the Text
+            Exporter, the echoed string for the terminal pane;
+            ``paths`` are the files written.
 
         Raises
         ------
         EvaluationError
-            On a native mesh or dataset(volume) payload, a blank path, or
-            a payload the subclass cannot write.
+            On a native mesh or dataset(volume) payload, a blank path, a
+            target an upstream reader reads, or a payload the subclass
+            cannot write.
         """
         if isinstance(payload, MeshDataset):
             self._fail(
@@ -1899,27 +2005,87 @@ class ExporterNode(LeafNode):
             )
         if isinstance(payload, VolumeDataset):
             self._fail("exporters do not accept dataset(volume) payloads")
-        path_param = self.params["path"]
-        if path_param.is_blank:
-            self._fail("path is blank — enter an output path")
-        path = Path(path_param.value).expanduser()
-        return self._write(payload, path)
+        return self._write(
+            payload,
+            self._resolve_target(self._default_stem(payload)),
+            protected or {},
+        )
+
+    def _guard(self, target: Path, protected: Mapping[str, str]) -> None:
+        """Refuse a ``target`` that a node upstream of this exporter
+        reads (the export would overwrite its own source)."""
+        title = protected.get(canonical_path(target))
+        if title is not None:
+            self._fail(
+                f"refusing to overwrite {target}: {title} reads it upstream "
+                "of this exporter"
+            )
+
+    @staticmethod
+    def _default_stem(payload: object) -> str:
+        """The file stem used when the file name is blank: the single
+        value name of a one-value grid or stack, else ``export``."""
+        if isinstance(payload, (GridDataset, StackDataset)) and len(payload.values) == 1:
+            return next(iter(payload.values))
+        return "export"
+
+    def _resolve_directory(self) -> Path:
+        """The output folder for the current destination, created if
+        missing.
+
+        Raises
+        ------
+        EvaluationError
+            For the ``browse`` destination with a blank directory.
+        """
+        destination = self.params["destination"].value
+        if destination == "cache":
+            folder = export_directory(get_settings())
+        elif destination == "temp":
+            folder = temp_export_directory()
+        else:
+            if self.params["directory"].is_blank:
+                self._fail("directory is blank — choose an output directory")
+            folder = Path(self.params["directory"].value).expanduser()
+        ensure_dir(folder)
+        return folder
+
+    def _typed_stem(self) -> str:
+        """The typed **File Name** without the format's suffix (blank
+        when nothing was typed)."""
+        name = str(self.params["filename"].value or "").strip()
+        suffix = self._DEFAULT_SUFFIX
+        if name.lower().endswith(suffix):
+            name = name[: -len(suffix)].rstrip()
+        return name
+
+    def _resolve_target(self, default_stem: str) -> Path:
+        """The output path: the resolved folder plus the typed file name
+        (or ``default_stem`` when blank) and the format's suffix.
+
+        Parameters
+        ----------
+        default_stem : str
+            The file stem used when the file name is blank.
+        """
+        folder = self._resolve_directory()
+        return folder / f"{self._typed_stem() or default_stem}{self._DEFAULT_SUFFIX}"
 
     @abstractmethod
-    def _write(self, payload: object, path: Path) -> str:
-        """Write ``payload`` to ``path`` and return the written path (or
-        the echoed string, for the Text Exporter)."""
+    def _write(
+        self, payload: object, path: Path, protected: Mapping[str, str]
+    ) -> ExportResult:
+        """Write ``payload`` to ``path`` (guarding every target against
+        ``protected`` before writing) and return the result."""
 
     # -- shared table helpers (CSV / HDF) -----------------------------------
 
-    def _table_columns(self, payload: object, *, grids: bool) -> dict[str, np.ndarray]:
-        """Name -> 1-D (or, for grid scales/values, n-D) column arrays,
-        shared between :class:`CsvExporterNode` and
-        :class:`HdfExporterNode`.
+    def _table_columns(self, payload: object) -> dict[str, np.ndarray]:
+        """Name -> 1-D column arrays, shared between
+        :class:`CsvExporterNode` and :class:`HdfExporterNode`.
 
-        ``grids`` gates whether a `GridDataset` payload is accepted at
-        all -- the CSV Exporter passes False and refuses one, naming
-        the HDF Exporter."""
+        A `GridDataset` is refused here, naming the HDF Exporter (which
+        writes grids itself, before reaching this helper)."""
         if isinstance(payload, StackDataset):
             # One column per component: points r/t/p + value arrays,
             # columns named by value-array names, the time scale (when
@@ -1935,16 +2101,7 @@ class ExporterNode(LeafNode):
                 columns["time"] = stacktime.broadcast_time(payload).reshape(-1)
             return columns
         if isinstance(payload, GridDataset):
-            if not grids:
-                self._fail("a grid exports to HDF only — use the HDF Exporter")
-            columns = {
-                "r": payload.r.value,
-                "t": payload.t.value,
-                "p": payload.p.value,
-            }
-            for name, value in payload.values.items():
-                columns[name] = value.value
-            return columns
+            self._fail("a grid exports to HDF only — use the HDF Exporter")
         if isinstance(payload, Array):
             return {"values": payload.quantity.value.reshape(-1)}
         self._fail(
@@ -1959,18 +2116,20 @@ class ExporterNode(LeafNode):
                 "table columns disagree in length: "
                 f"{ {k: v.shape[0] for k, v in columns.items()} }"
             )
-        with path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(columns.keys())
-            writer.writerows(zip(*columns.values()))
+        with atomic_target(path) as tmp:
+            with tmp.open("w", newline="", encoding="utf-8") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(columns.keys())
+                writer.writerows(zip(*columns.values()))
 
     @staticmethod
     def _write_hdf(path: Path, columns: dict[str, np.ndarray]) -> None:
         import h5py  # local: keep base import light
 
-        with h5py.File(path, "w") as handle:
-            for name, column in columns.items():
-                handle.create_dataset(name, data=column)
+        with atomic_target(path) as tmp:
+            with h5py.File(tmp, "w") as handle:
+                for name, column in columns.items():
+                    handle.create_dataset(name, data=column)
 
 
 @register_node(
@@ -1981,7 +2140,7 @@ class ExporterNode(LeafNode):
 )
 class CsvExporterNode(ExporterNode):
     """``[x?: dataset|primitive] -> []`` — write a stack, grid, or array
-    to a CSV table (:meth:`~ExporterNode._table_columns`, ``grids=False``).
+    to a CSV table (:meth:`~ExporterNode._table_columns`).
 
     A stack writes one column per component (points r/t/p plus value
     arrays, columns named by value-array names); a bare `Array` writes
@@ -1992,10 +2151,15 @@ class CsvExporterNode(ExporterNode):
 
     __slots__ = ()
 
-    def _write(self, payload: object, path: Path) -> str:
-        columns = self._table_columns(payload, grids=False)
+    _DEFAULT_SUFFIX: ClassVar[str] = ".csv"
+
+    def _write(
+        self, payload: object, path: Path, protected: Mapping[str, str]
+    ) -> ExportResult:
+        columns = self._table_columns(payload)
+        self._guard(path, protected)
         self._write_csv(path, columns)
-        return str(path)
+        return ExportResult(str(path), (path,))
 
 
 @register_node(
@@ -2005,21 +2169,275 @@ class CsvExporterNode(ExporterNode):
     name="HDF Exporter",
 )
 class HdfExporterNode(ExporterNode):
-    """``[x?: dataset|primitive] -> []`` — write a stack, grid, or array
-    to an HDF5 file (:meth:`~ExporterNode._table_columns`, ``grids=True``).
+    """``[x?: dataset|primitive] -> []`` — write a grid in PSI layout, or
+    a stack / array as a flat HDF5 table.
+
+    A `GridDataset` writes HDF5 files (``.h5``, shown beside **File
+    Name**) in the PSI layout: value datasets with three attached
+    coordinate scales and the ``name`` / ``unit`` / ``order`` /
+    ``scales`` attributes, so a file reads back through a MAS File node
+    and feeds the Tracer.
+
+    The **Scales** box has one row per scale (``r``, ``t``, ``p``); its
+    text names that scale's dataset (blank: ``dim1`` / ``dim2`` /
+    ``dim3``).  The **Datasets** box has one row per value array: **Dataset**
+    names the HDF dataset (blank: ``Data`` with **Separate Files** on --
+    the only name mapfl reads -- else the value's own name) and
+    **Variable** is the PSI ``name`` attribute (blank: the value's own
+    name; set it to ``br`` / ``bt`` / ``bp`` for the Tracer).  **Array Order** ``F`` stores ``(np, nt, nr)`` (the
+    PSI standard), ``C`` stores ``(nr, nt, np)``.
+
+    **Separate Files** on writes one file per value, named
+    ``<prefix><File Name><suffix>.h5`` from the value's row in the
+    **Files** box (a blank **File Name** with blank affixes uses the
+    value's name), each with its own mesh staggering and ``key=value;``
+    attributes.  Off writes every value into one file sharing a single
+    set of scale datasets, with one shared **Mesh Staggering** and
+    **Attributes** list; read such a file one dataset at a time through
+    the reader's Target dropdown.
 
     A stack writes one dataset per component (points r/t/p plus value
-    arrays); a `GridDataset` writes its values + scales (the only
-    format that can carry an n-D array); a bare `Array` writes a single
-    dataset.  A `Number` is rejected (use the Text Exporter).
+    arrays) and a bare `Array` writes a single dataset, both ignoring
+    the grid rows.  A `Number` is rejected (use the Text Exporter).
     """
 
     __slots__ = ()
 
-    def _write(self, payload: object, path: Path) -> str:
-        columns = self._table_columns(payload, grids=True)
-        self._write_hdf(path, columns)
-        return str(path)
+    _DEFAULT_SUFFIX: ClassVar[str] = ".h5"
+
+    #: Dataset names the Scales box hints while a row is blank.
+    _SCALE_HINTS: ClassVar[dict[str, str]] = {"r": "dim1", "t": "dim2", "p": "dim3"}
+
+    @staticmethod
+    def _dataset_field() -> Parameter:
+        return Parameter("dataset", ParamKind.STR, "", label="Dataset ID")
+
+    def _format_params(self) -> tuple[Parameter, ...]:
+        scales = Parameter(
+            "scales",
+            ParamKind.QUANTITIES,
+            (),
+            choices=list(self._SCALE_HINTS),
+            editor="fixed",
+            fields=(self._dataset_field(),),
+            label="Scales",
+        )
+        scales.set_derived(
+            [{"name": n, "dataset": hint} for n, hint in self._SCALE_HINTS.items()]
+        )
+        return (
+            Parameter("separate_files", ParamKind.BOOL, True, label="Separate Files"),
+            Parameter(
+                "order",
+                ParamKind.CHOICE,
+                "F",
+                choices=["F", "C"],
+                label="Array Order",
+            ),
+            scales,
+            Parameter(
+                "values",
+                ParamKind.QUANTITIES,
+                (),
+                choices=[],
+                editor="fixed",
+                fields=(
+                    self._dataset_field(),
+                    Parameter("variable", ParamKind.STR, "", label="Variable"),
+                ),
+                label="Datasets",
+            ),
+            Parameter(
+                "files",
+                ParamKind.QUANTITIES,
+                (),
+                choices=[],
+                editor="fixed",
+                fields=(
+                    Parameter("prefix", ParamKind.STR, "", label="File Prefix"),
+                    Parameter("suffix", ParamKind.STR, "", label="File Suffix"),
+                    Parameter(
+                        "mesh",
+                        ParamKind.STR,
+                        "",
+                        label="Mesh Staggering (e.g. hmm)",
+                    ),
+                    Parameter(
+                        "attributes",
+                        ParamKind.STR,
+                        "",
+                        label="Attributes (key=value; …)",
+                    ),
+                ),
+                label="Files",
+            ),
+            Parameter(
+                "mesh", ParamKind.STR, "", label="Mesh Staggering (e.g. hmm)"
+            ),
+            Parameter("attributes", ParamKind.STRLIST, (), label="Attributes"),
+        )
+
+    def _format_visible(self) -> tuple[str, ...]:
+        self._push_value_hints()
+        common = ("separate_files", "order", "scales", "values")
+        if self.params["separate_files"].value:
+            return (*common, "files")
+        return (*common, "mesh", "attributes")
+
+    def legacy_params(self, saved: Mapping[str, Any]) -> dict[str, Any]:
+        """As :meth:`ExporterNode.legacy_params`, also dropping the
+        free-text HDF rows an earlier layout wrote."""
+        out = super().legacy_params(saved)
+        for key in ("dataset", "scale_names", "name_map"):
+            out.pop(key, None)
+        return out
+
+    # -- interface refresh --------------------------------------------------
+
+    def _push_value_hints(self) -> None:
+        """Show each value's defaults in the Datasets box: the dataset is
+        ``Data`` while writing separate files, else the value's name;
+        the variable is always the value's name."""
+        param = self.params["values"]
+        separate = bool(self.params["separate_files"].value)
+        param.set_derived(
+            [
+                {"name": n, "dataset": "Data" if separate else n, "variable": n}
+                for n in (param.choices or ())
+            ]
+        )
+
+    def refresh_domains(self, inputs: dict[str, object]) -> None:
+        payload = inputs.get("x")
+        if payload is None:
+            return
+        names = list(payload.values) if isinstance(payload, GridDataset) else []
+        for key in ("values", "files"):
+            param = self.params[key]
+            param.narrow_choices(names)
+            if isinstance(payload, GridDataset):
+                kept = tuple(e for e in param.value or () if e["name"] in names)
+                if kept != tuple(param.value or ()):
+                    param.set(kept, notify=False)
+        self._push_value_hints()
+
+    # -- export --------------------------------------------------------------
+
+    def _entries(self, key: str) -> dict[str, dict[str, str]]:
+        """The ``key`` box's entries by value name."""
+        return {e["name"]: e for e in self.params[key].value or ()}
+
+    def _write(
+        self, payload: object, path: Path, protected: Mapping[str, str]
+    ) -> ExportResult:
+        if not isinstance(payload, GridDataset):
+            columns = self._table_columns(payload)
+            self._guard(path, protected)
+            self._write_hdf(path, columns)
+            return ExportResult(str(path), (path,))
+        if not payload.values:
+            self._fail("a grid with no values has nothing to export")
+        rows = self._entries("scales")
+        scale_names = tuple(
+            rows.get(n, {}).get("dataset", "").strip() or hint
+            for n, hint in self._SCALE_HINTS.items()
+        )
+        try:
+            if self.params["separate_files"].value:
+                return self._write_separate(
+                    payload, path.parent, scale_names, protected
+                )
+            return self._write_combined(payload, path, scale_names, protected)
+        except EngineError as exc:
+            self._fail(str(exc), cause=exc)
+
+    def _write_combined(
+        self,
+        payload: GridDataset,
+        path: Path,
+        scale_names: tuple[str, ...],
+        protected: Mapping[str, str],
+    ) -> ExportResult:
+        """Every value as a dataset of the single file ``path``."""
+        self._guard(path, protected)
+        rows = self._entries("values")
+        mesh = str(self.params["mesh"].value or "").strip() or None
+        attributes = parse_pairs(self.params["attributes"].value or (), what="Attributes")
+        datasets = [
+            PsiDataset(
+                rows.get(n, {}).get("dataset", "").strip() or n,
+                rows.get(n, {}).get("variable", "").strip() or n,
+                quantity,
+                mesh,
+                attributes,
+            )
+            for n, quantity in payload.values.items()
+        ]
+        write_psi_file(
+            path,
+            payload.r,
+            payload.t,
+            payload.p,
+            datasets,
+            order=self.params["order"].value,
+            scale_names=scale_names,
+        )
+        return ExportResult(str(path), (path,))
+
+    def _write_separate(
+        self,
+        payload: GridDataset,
+        folder: Path,
+        scale_names: tuple[str, ...],
+        protected: Mapping[str, str],
+    ) -> ExportResult:
+        """One file per value, named from its Files row."""
+        typed = self._typed_stem()
+        dataset_rows = self._entries("values")
+        file_rows = self._entries("files")
+        plan: list[tuple[Path, PsiDataset]] = []
+        for name, quantity in payload.values.items():
+            row = file_rows.get(name, {})
+            prefix = row.get("prefix", "").strip()
+            suffix = row.get("suffix", "").strip()
+            stem = typed or (name if not prefix and not suffix else "")
+            target = folder / f"{prefix}{stem}{suffix}{self._DEFAULT_SUFFIX}"
+            plan.append(
+                (
+                    target,
+                    PsiDataset(
+                        dataset_rows.get(name, {}).get("dataset", "").strip()
+                        or "Data",
+                        dataset_rows.get(name, {}).get("variable", "").strip()
+                        or name,
+                        quantity,
+                        row.get("mesh", "").strip() or None,
+                        parse_attribute_text(row.get("attributes", "")),
+                    ),
+                )
+            )
+        targets = [str(t) for t, _ in plan]
+        repeated = sorted({t for t in targets if targets.count(t) > 1})
+        if repeated:
+            self._fail(
+                f"file names must be unique; repeated: {repeated} — set a "
+                "File Prefix or File Suffix per value"
+            )
+        for _target, dataset in plan:
+            validate_psi_datasets([dataset], scale_names)
+        for target, _dataset in plan:
+            self._guard(target, protected)
+        for target, dataset in plan:
+            write_psi_file(
+                target,
+                payload.r,
+                payload.t,
+                payload.p,
+                [dataset],
+                order=self.params["order"].value,
+                scale_names=scale_names,
+            )
+        return ExportResult("; ".join(targets), tuple(t for t, _ in plan))
 
 
 @register_node(
@@ -2038,7 +2456,11 @@ class TextExporterNode(ExporterNode):
 
     __slots__ = ()
 
-    def _write(self, payload: object, path: Path) -> str:
+    _DEFAULT_SUFFIX: ClassVar[str] = ".txt"
+
+    def _write(
+        self, payload: object, path: Path, protected: Mapping[str, str]
+    ) -> ExportResult:
         if isinstance(payload, Number):
             echoed = f"{payload.quantity}"
         elif isinstance(payload, Array):
@@ -2050,8 +2472,10 @@ class TextExporterNode(ExporterNode):
                 "the Text Exporter takes a Number (or small array); got "
                 f"{type(payload).__name__}"
             )
-        path.write_text(echoed + "\n", encoding="utf-8")
-        return echoed
+        self._guard(path, protected)
+        with atomic_target(path) as tmp:
+            tmp.write_text(echoed + "\n", encoding="utf-8")
+        return ExportResult(echoed, (path,))
 
 
 # ---------------------------------------------------------------------------

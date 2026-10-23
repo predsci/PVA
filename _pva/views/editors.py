@@ -1469,7 +1469,31 @@ def _make_str_editor(
         w.blockSignals(False)
         w.setEnabled(r.enabled)
 
-    return line_edit, update
+    suffix = _editor_suffix(row.editor)
+    if suffix is None:
+        return line_edit, update
+
+    container = QWidget()
+    box = QHBoxLayout(container)
+    box.setContentsMargins(0, 0, 0, 0)
+    suffix_label = QLabel(suffix, container)
+    suffix_label.setProperty("role", "muted")
+    box.addWidget(line_edit, 1)
+    box.addWidget(suffix_label)
+
+    def update_suffixed(r: ParamRow, c=container) -> None:
+        update(r)
+        c.setEnabled(r.enabled)
+
+    return container, update_suffixed
+
+
+def _editor_suffix(editor: str | None) -> str | None:
+    """The fixed file suffix a ``"suffix:<text>"`` STR editor hint
+    names (shown as a muted label after the text box), else ``None``."""
+    if editor is None or not editor.startswith("suffix:"):
+        return None
+    return editor.partition(":")[2]
 
 
 def _numchoice_text(value: Any) -> str:

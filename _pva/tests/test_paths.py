@@ -8,12 +8,16 @@ default branches with ``PVA_HOME`` explicitly unset.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
+import pytest
 
 from _pva.base import paths as paths_mod
 from _pva.base.paths import (
     USER_SETTINGS_DIRNAME,
+    atomic_target,
+    canonical_path,
     cache_dir,
     config_dir,
     ensure_dir,
@@ -124,3 +128,45 @@ class TestDownstreamPaths:
         from _pva.base.engines.spacecraft import default_cache_dir
 
         assert default_cache_dir() == pva_home() / "cache" / "spacecraft"
+
+
+class TestAtomicTarget:
+    def test_replaces_content_and_leaves_no_partial(self, tmp_path):
+        target = tmp_path / "out.txt"
+        target.write_text("old")
+        with atomic_target(target) as tmp:
+            assert tmp.parent == target.parent
+            assert tmp.name.startswith(".out.txt.") and tmp.suffix == ".partial"
+            assert target.read_text() == "old"
+            tmp.write_text("new")
+        assert target.read_text() == "new"
+        assert not list(tmp_path.glob(".*.partial"))
+
+    def test_creates_a_missing_target(self, tmp_path):
+        target = tmp_path / "fresh.txt"
+        with atomic_target(target) as tmp:
+            tmp.write_text("x")
+        assert target.read_text() == "x"
+
+    def test_exception_keeps_the_old_target_and_removes_the_temp(self, tmp_path):
+        target = tmp_path / "out.txt"
+        target.write_bytes(b"old bytes")
+        with pytest.raises(RuntimeError, match="boom"):
+            with atomic_target(target) as tmp:
+                tmp.write_text("half")
+                raise RuntimeError("boom")
+        assert target.read_bytes() == b"old bytes"
+        assert not list(tmp_path.glob(".*.partial"))
+
+
+class TestCanonicalPath:
+    def test_expands_home(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        assert canonical_path("~/a.h5") == os.path.realpath(tmp_path / "a.h5")
+
+    def test_resolves_a_symlinked_directory(self, tmp_path):
+        real = tmp_path / "real"
+        real.mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(real, target_is_directory=True)
+        assert canonical_path(link / "f.h5") == os.path.realpath(real / "f.h5")

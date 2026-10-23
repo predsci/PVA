@@ -22,7 +22,8 @@ reports **plain data** through its hooks (``on_node_state`` gets
 ``(node_id, action)`` where ``action`` is ``'pending'`` / ``'started'`` /
 ``'clear'`` / ``'refresh'``; ``on_log`` gets a :class:`~_pva.models.terminal.
 LogRecord`; ``on_metrics`` gets ``(PassResult, Graph, cache_hit_ids)``;
-``on_pass_completed`` gets ``(PassResult, roots)``).  What used to be
+``on_pass_completed`` gets ``(PassResult, roots)``;
+``on_export_completed`` gets ``(exporter_id, written_paths)``).  What used to be
 the scheduler's own ``_apply``-time model mutation
 (``NodeModel.set_runtime_state`` / ``MetricsModel.update_from_pass`` /
 ``TerminalModel.append``, all previously called from *this*, the
@@ -121,7 +122,7 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 from ..base.errors import EvaluationError, PvaError, ValidationError
 from ..base.graph import Graph, PassResult
 from ..base.nodes.abc import GeneratorNode, Node
-from ..base.nodes.leaves import CameraNode, ExporterNode, PlotNode
+from ..base.nodes.leaves import CameraNode, ExporterNode, ExportResult, PlotNode
 from ..base.nodes.plotter import PlotterNode
 from ..models.payload import summarize_payload
 from ..models.terminal import LogRecord
@@ -178,6 +179,10 @@ class EvaluationScheduler:
     on_metrics : callable or None
         Plain hook ``(result, graph, cache_hit_ids)`` fired once per
         applied pass.
+    on_export_completed : callable or None
+        Plain hook ``(exporter_id, paths)`` fired after a successful
+        export that wrote files (``paths`` are the written file paths);
+        never fired for a failed export.
     """
 
     def __init__(
@@ -197,6 +202,7 @@ class EvaluationScheduler:
         self.on_metrics: Callable[[PassResult, Graph, frozenset[int]], None] | None = (
             None
         )
+        self.on_export_completed: Callable[[int, tuple[str, ...]], None] | None = None
         self._one_shots: list[int] = []
         self._pending = False
         self._pending_gen: int | None = None
@@ -586,14 +592,19 @@ class EvaluationScheduler:
         :meth:`~_pva.base.nodes.leaves.ExporterNode.perform_export`
         with the viewport reference (screenshot/movie kinds -- deferred:
         needs the viewport).
-        The written path (or echoed value) reports as an info log
-        record and is returned; failures report as an error record and
-        return ``None``.  Runs on the worker thread; the log record is
-        plain data reported through :attr:`on_log`, never appended
-        to a model here.
+        The files read by the Exporter's ancestors
+        (:meth:`~_pva.base.graph.Graph.files_read_upstream`) are passed
+        as the protected set, so an export never overwrites its own
+        source.  The written path (or echoed value) reports as an info
+        log record and is returned; the written paths then go out
+        through :attr:`on_export_completed` (the GUI side invalidates
+        their readers); failures report as an error record, fire no
+        completion hook, and return ``None``.  Runs on the worker
+        thread; the log record is plain data reported through
+        :attr:`on_log`, never appended to a model here.
         """
 
-        def _pull_and_export() -> str:
+        def _pull_and_export() -> ExportResult:
             if self._running:
                 raise ValidationError(
                     "export cannot start while a pass is in flight on this thread"
@@ -618,19 +629,24 @@ class EvaluationScheduler:
                         node_id=node_id,
                     )
                 payload = result.root_payloads[src]
-            return node.perform_export(payload, viewport)
+            protected = self._graph.files_read_upstream(node_id)
+            return node.perform_export(payload, viewport, protected=protected)
 
         try:
-            echoed = _pull_and_export()
+            result = _pull_and_export()
         except PvaError as exc:
             self._notify_log(
                 LogRecord("error", node_id, self._title_for(node_id), f"export: {exc}")
             )
             return None
         self._notify_log(
-            LogRecord("info", node_id, self._title_for(node_id), f"export: {echoed}")
+            LogRecord(
+                "info", node_id, self._title_for(node_id), f"export: {result.message}"
+            )
         )
-        return echoed
+        if result.paths and self.on_export_completed is not None:
+            self.on_export_completed(node_id, tuple(str(p) for p in result.paths))
+        return result.message
 
     # -- hook helpers --------------------------------------------------------
 
@@ -695,6 +711,8 @@ class EvaluationWorker(QObject):
     logReady = Signal(object)
     #: One pass's metrics ingestion: (PassResult, Graph, cache_hit_ids).
     metricsReady = Signal(object, object, object)
+    #: One export wrote files: (exporter_id, tuple of written paths).
+    exportCompleted = Signal(int, object)
 
     def __init__(
         self,
@@ -721,6 +739,9 @@ class EvaluationWorker(QObject):
         )
         scheduler.on_log = chain_callbacks(scheduler.on_log, self._emit_log)
         scheduler.on_metrics = chain_callbacks(scheduler.on_metrics, self._emit_metrics)
+        scheduler.on_export_completed = chain_callbacks(
+            scheduler.on_export_completed, self._emit_export
+        )
 
     @property
     def scheduler(self) -> EvaluationScheduler:
@@ -829,6 +850,9 @@ class EvaluationWorker(QObject):
 
     def _emit_log(self, record: LogRecord) -> None:
         self.logReady.emit(record)
+
+    def _emit_export(self, node_id: int, paths: tuple[str, ...]) -> None:
+        self.exportCompleted.emit(node_id, paths)
 
     def _emit_metrics(
         self, result: PassResult, graph: Graph, cache_hit_ids: frozenset[int]

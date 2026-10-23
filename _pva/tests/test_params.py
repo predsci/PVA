@@ -1737,6 +1737,9 @@ class TestQuantitiesKind:
             def __init__(self, params: ParameterSet) -> None:
                 self.params = params
 
+            def legacy_params(self, saved):
+                return dict(saved)
+
         original = ParameterSet(
             [
                 Parameter(

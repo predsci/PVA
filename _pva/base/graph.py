@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
@@ -30,6 +31,7 @@ from .mesh import MeshDataset
 from .nodes.abc import GeneratorNode, Kind, MaterializerNode, Node
 from .nodes.plotter import PlotterNode
 from .params import Parameter
+from .paths import canonical_path
 from .settings import get_settings
 
 if TYPE_CHECKING:
@@ -1620,6 +1622,62 @@ class Graph:
             )
         node.mark_identity_dirty()
         self.mark_dirty(generator_id)
+
+    @staticmethod
+    def _used_paths(node: Node) -> list[str]:
+        """Canonical paths ``node`` reports reading (``[]`` when it has
+        no ``used_files`` or the call raises)."""
+        used = getattr(node, "used_files", None)
+        if not callable(used):
+            return []
+        try:
+            return [canonical_path(path) for _label, path in used()]
+        except Exception:  # noqa: BLE001 -- the walk must be total
+            return []
+
+    def files_read_upstream(self, node_id: int) -> dict[str, str]:
+        """Canonical path -> node title for every file read by a node
+        upstream of ``node_id`` (the node itself excluded) -- an
+        exporter's self-overwrite guard.  When several nodes report the
+        same file, a generator (the node whose engine holds the file) is
+        named ahead of the materializers reading through it.
+
+        Raises
+        ------
+        ValidationError
+            If ``node_id`` is unknown.
+        """
+        self._require(node_id)
+        mapping: dict[str, str] = {}
+        upstream = [self._nodes[nid] for nid in sorted(self.ancestors(node_id))]
+        upstream.sort(key=lambda node: not isinstance(node, GeneratorNode))
+        for node in upstream:
+            for path in self._used_paths(node):
+                mapping.setdefault(path, node.title)
+        return mapping
+
+    def files_changed(self, paths: Iterable[str | os.PathLike[str]]) -> tuple[int, ...]:
+        """Invalidate the nodes reading any of ``paths``; return their
+        ids in graph order.
+
+        For files on disk replaced after an export: generators rebuild
+        their engine at the next access (closing the handle to the old
+        inode) and descendants follow by the ordinary dirty walk; other
+        readers are marked dirty.  Fires :attr:`on_dirtied`, so in the
+        app it runs on the GUI thread.
+        """
+        wanted = {canonical_path(p) for p in paths}
+        hits = [
+            node
+            for node in self.nodes()
+            if wanted.intersection(self._used_paths(node))
+        ]
+        for node in hits:
+            if isinstance(node, GeneratorNode):
+                self.identity_dirty(node.id)
+            else:
+                self.mark_dirty(node.id)
+        return tuple(node.id for node in hits)
 
     def try_refresh_domains(self, node_id: int) -> bool:
         """Best-effort, Qt-free domain refresh outside an evaluation

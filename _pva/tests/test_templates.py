@@ -953,8 +953,6 @@ class TestTemplateFromDoc:
     def test_older_minor_version_loads(self):
         doc = self._valid_doc()
         major, minor, _ = TEMPLATE_VERSION.split(".")
-        if int(minor) == 0:
-            pytest.skip("format minor is 0; no older minor exists")
         doc["version"] = f"{major}.{int(minor) - 1}.0"
         assert template_from_doc(doc).name == "T"
 

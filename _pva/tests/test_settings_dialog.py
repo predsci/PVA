@@ -383,7 +383,7 @@ class TestMakeSettingEditor:
 
     def test_dialog_folder_rows_carry_browse_buttons(self, offscreen_qapp, tmp_path):
         dialog = SettingsDialog(Settings(path=tmp_path / "s.yaml"))
-        for key in ("data.directory", "capture.directory"):
+        for key in ("data.directory", "data.export_directory", "capture.directory"):
             widget, _setter = dialog._editors[key]
             button = widget.findChild(QPushButton)
             assert button is not None and button.text() == "Browse…", key

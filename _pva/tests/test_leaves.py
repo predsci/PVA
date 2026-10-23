@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import dataclasses
+from pathlib import Path
 
 import h5py
 import numpy as np
@@ -25,6 +26,7 @@ from _pva.base.nodes.leaves import (
     CameraSpec,
     CsvExporterNode,
     ExporterNode,
+    ExportResult,
     HdfExporterNode,
     PlotNode,
     RenderSpec,
@@ -40,6 +42,8 @@ from _pva.base.params import Parameter, ParameterSet, ParamKind
 from _pva.base import Array, Number
 from _pva.base import NODE_REGISTRY
 from _pva.base import get_settings
+from _pva.base.paths import canonical_path, exports_dir
+from _pva.base.session import restore_params
 from _pva.base.opacity_functions import (
     OpacityFunction,
     OpacityFunctions,
@@ -2387,6 +2391,30 @@ def read_csv(path) -> dict[str, list[float]]:
     return {name: [float(row[i]) for row in body] for i, name in enumerate(header)}
 
 
+def _vector_grid(nr: int = 3, nt: int = 4, np_: int = 2) -> GridDataset:
+    base = grid(nr, nt, np_)
+    return GridDataset(
+        base.r,
+        base.t,
+        base.p,
+        {
+            "values_r": u.Quantity(np.ones((nr, nt, np_)), u.G),
+            "values_theta": u.Quantity(2 * np.ones((nr, nt, np_)), u.G),
+            "values_phi": u.Quantity(3 * np.ones((nr, nt, np_)), u.G),
+        },
+    )
+
+
+_VECTOR_NAMES = ["values_r", "values_theta", "values_phi"]
+
+
+def _browse(node, folder, filename: str = "") -> None:
+    node.params.set("destination", "browse")
+    node.params.set("directory", str(folder))
+    if filename:
+        node.params.set("filename", filename)
+
+
 class TestExporterBase:
     """Shared base-class behavior -- exercised once per subclass."""
 
@@ -2404,39 +2432,68 @@ class TestExporterBase:
         assert isinstance(node, LeafNode)
         assert node.output_kind() is None
 
-    @pytest.mark.parametrize("cls", _EXPORTER_CLASSES)
-    def test_subclasses_declare_only_path_and_export(self, cls):
+    @pytest.mark.parametrize(
+        ("cls", "suffix"),
+        [(CsvExporterNode, ".csv"), (HdfExporterNode, ".h5"), (TextExporterNode, ".txt")],
+    )
+    def test_subclasses_declare_destination_rows_and_export(self, cls, suffix):
         node = cls()
-        assert [p.name for p in node.params.declared] == ["path", "export"]
-        assert node.params["path"].kind is ParamKind.PATH
+        names = [p.name for p in node.params.declared]
+        assert names[:3] == ["destination", "directory", "filename"]
+        assert names[-1] == "export"
+        assert "path" not in names
+        assert node.params["destination"].kind is ParamKind.CHOICE
+        assert node.params["destination"].value == "cache"
+        assert node.params["destination"].choices == ["cache", "temp", "browse"]
+        assert node.params["directory"].kind is ParamKind.DIRECTORY
+        assert node.params["filename"].kind is ParamKind.STR
+        assert node.params["filename"].editor == f"suffix:{suffix}"
         assert node.params["export"].kind is ParamKind.BUTTON
 
+    @pytest.mark.parametrize("cls", [CsvExporterNode, TextExporterNode])
+    def test_csv_and_text_have_no_format_params(self, cls):
+        assert [p.name for p in cls().params.declared] == [
+            "destination", "directory", "filename", "export"
+        ]
+
+    @pytest.mark.parametrize("cls", [CsvExporterNode, TextExporterNode])
+    def test_directory_visible_only_for_browse(self, cls):
+        node = cls()
+        assert node.visible_params() == ("destination", "filename", "export")
+        node.params.set("destination", "temp")
+        assert node.visible_params() == ("destination", "filename", "export")
+        node.params.set("destination", "browse")
+        assert node.visible_params() == (
+            "destination", "directory", "filename", "export"
+        )
+
     @pytest.mark.parametrize("cls", _EXPORTER_CLASSES)
-    def test_blank_path_raises(self, cls):
-        with pytest.raises(EvaluationError, match="path"):
-            cls().perform_export(stack())
+    def test_blank_directory_raises(self, cls):
+        node = cls()
+        node.params.set("destination", "browse")
+        with pytest.raises(EvaluationError, match="directory is blank"):
+            node.perform_export(stack())
 
     @pytest.mark.parametrize("cls", _EXPORTER_CLASSES)
     def test_mesh_payload_raises(self, cls, tmp_path):
         node = cls()
-        node.params.set("path", str(tmp_path / "x"))
+        _browse(node, tmp_path)
         with pytest.raises(EvaluationError, match="convert it first"):
             node.perform_export(to_mesh(grid(3, 4, 5)))
 
     @pytest.mark.parametrize("cls", _EXPORTER_CLASSES)
     def test_volume_payload_raises(self, cls, tmp_path):
         node = cls()
-        node.params.set("path", str(tmp_path / "x"))
+        _browse(node, tmp_path)
         with pytest.raises(EvaluationError, match="dataset\\(volume\\)"):
             node.perform_export(volume())
 
     @pytest.mark.parametrize("cls", _EXPORTER_CLASSES)
     def test_evaluate_writes_nothing(self, cls, tmp_path):
-        target = tmp_path / "never"
         node = cls()
-        node.params.set("path", str(target))
+        _browse(node, tmp_path / "never", "x")
         assert node.evaluate({"x": stack()}) is None
-        assert not target.exists()
+        assert not (tmp_path / "never").exists()
 
     @pytest.mark.parametrize("cls", _EXPORTER_CLASSES)
     def test_optional_port_accepts_dataset_and_primitive(self, cls):
@@ -2447,13 +2504,99 @@ class TestExporterBase:
         assert not port.accepts(Kind("generator", "reader"))
 
 
+class TestExporterDestinations:
+    def test_cache_default_uses_pva_home(self):
+        node = CsvExporterNode()
+        written = node.perform_export(Array(u.Quantity([1.0, 2.0], u.km)))
+        assert written.message == str(exports_dir() / "export.csv")
+        assert (exports_dir() / "export.csv").exists()
+
+    def test_cache_honors_export_directory_setting(self, tmp_path, settings):
+        folder = tmp_path / "elsewhere"
+        settings.set("data.export_directory", str(folder))
+        node = HdfExporterNode()
+        assert node.perform_export(grid(3, 4, 2)).message == str(folder / "br.h5")
+
+    def test_temp_destination(self):
+        import tempfile
+
+        node = HdfExporterNode()
+        node.params.set("destination", "temp")
+        node.params.set("filename", "sub")
+        written = Path(node.perform_export(grid(3, 4, 2)).message)
+        try:
+            assert written.parent == Path(tempfile.gettempdir()) / "pva-exports"
+            assert written.name == "sub.h5"
+            assert written.exists()
+        finally:
+            written.unlink(missing_ok=True)
+
+    def test_browse_directory_is_created(self, tmp_path):
+        node = HdfExporterNode()
+        _browse(node, tmp_path / "new" / "deep", "g")
+        assert node.perform_export(grid(3, 4, 2)).message == str(
+            tmp_path / "new" / "deep" / "g.h5"
+        )
+
+    @pytest.mark.parametrize("typed", ["x", "x.h5", "x.H5"])
+    def test_typed_suffix_is_not_doubled(self, tmp_path, typed):
+        node = HdfExporterNode()
+        _browse(node, tmp_path, typed)
+        assert node.perform_export(grid(3, 4, 2)).message == str(tmp_path / "x.h5")
+
+
+class TestExporterLegacy:
+    def test_saved_path_becomes_browse(self):
+        node = HdfExporterNode()
+        restore_params(node, {"path": "/tmp/out/br002001.h5"}, "n1")
+        assert node.params["destination"].value == "browse"
+        assert node.params["directory"].value == "/tmp/out"
+        assert node.params["filename"].value == "br002001"
+
+    def test_blank_saved_path_is_ignored(self):
+        node = CsvExporterNode()
+        restore_params(node, {"path": "", "filename": "keep"}, "n1")
+        assert node.params["destination"].value == "cache"
+        assert node.params["filename"].value == "keep"
+
+    def test_file_destination_becomes_browse(self):
+        node = TextExporterNode()
+        restore_params(node, {"destination": "file"}, "n1")
+        assert node.params["destination"].value == "browse"
+
+    def test_earlier_free_text_hdf_rows_are_dropped(self):
+        node = HdfExporterNode()
+        restore_params(
+            node,
+            {
+                "dataset": "x",
+                "scale_names": "a,b,c",
+                "name_map": ["a=b"],
+                "mesh": "hmm",
+                "attributes": ["k=v"],
+                "order": "C",
+            },
+            "n1",
+        )
+        assert node.params["order"].value == "C"
+        assert node.params["mesh"].value == "hmm"
+        assert node.params["attributes"].value == ("k=v",)
+
+    def test_default_hook_round_trips(self):
+        node = CameraNode()
+        saved = {"position": [1.0, 2.0, 3.0]}
+        assert node.legacy_params(saved) == saved
+        restore_params(node, saved, "n1")
+        assert node.params["position"].value == (1.0, 2.0, 3.0)
+
+
 class TestCsvExporter:
     def test_stack_round_trip(self, tmp_path):
-        target = tmp_path / "stack.csv"
         node = CsvExporterNode()
-        node.params.set("path", str(target))
+        _browse(node, tmp_path, "stack")
         payload = stack(name="flow_speed")
-        assert node.perform_export(payload) == str(target)
+        target = tmp_path / "stack.csv"
+        assert node.perform_export(payload).message == str(target)
         columns = read_csv(target)
         # One column per component: points r/t/p + value-array names.
         assert list(columns) == ["r", "t", "p", "flow_speed"]
@@ -2461,18 +2604,16 @@ class TestCsvExporter:
         np.testing.assert_allclose(columns["flow_speed"], [0, 1, 2, 3])
 
     def test_array_single_column(self, tmp_path):
-        target = tmp_path / "array.csv"
         node = CsvExporterNode()
-        node.params.set("path", str(target))
+        _browse(node, tmp_path, "array")
         node.perform_export(Array(u.Quantity([1.0, 2.0, 3.0], u.km)))
-        columns = read_csv(target)
+        columns = read_csv(tmp_path / "array.csv")
         assert list(columns) == ["values"]
         np.testing.assert_allclose(columns["values"], [1, 2, 3])
 
     def test_stack_time_column_is_last(self, tmp_path):
-        target = tmp_path / "stack_time.csv"
         node = CsvExporterNode()
-        node.params.set("path", str(target))
+        _browse(node, tmp_path, "stack_time")
         payload = stack(name="flow_speed")
         payload = StackDataset(
             payload.r,
@@ -2482,39 +2623,104 @@ class TestCsvExporter:
             time=u.Quantity([0.0, 1.0, 2.0, 3.0], u.day),
         )
         node.perform_export(payload)
-        columns = read_csv(target)
+        columns = read_csv(tmp_path / "stack_time.csv")
         assert list(columns) == ["r", "t", "p", "flow_speed", "time"]
         np.testing.assert_allclose(columns["time"], [0.0, 1.0, 2.0, 3.0])
 
     def test_grid_rejected_names_the_hdf_exporter(self, tmp_path):
         node = CsvExporterNode()
-        node.params.set("path", str(tmp_path / "grid.csv"))
+        _browse(node, tmp_path, "grid")
         with pytest.raises(EvaluationError, match="HDF Exporter"):
             node.perform_export(grid(3, 4, 2))
 
     def test_number_rejected_names_the_text_exporter(self, tmp_path):
         node = CsvExporterNode()
-        node.params.set("path", str(tmp_path / "n.csv"))
+        _browse(node, tmp_path, "n")
         with pytest.raises(EvaluationError, match="Text Exporter"):
             node.perform_export(Number(u.Quantity(3.0, u.G)))
+
+
+class TestHdfExporterParams:
+    def test_format_params_sit_between_filename_and_export(self):
+        node = HdfExporterNode()
+        assert [p.name for p in node.params.declared][3:-1] == [
+            "separate_files", "order", "scales", "values", "files",
+            "mesh", "attributes",
+        ]
+        assert node.params["separate_files"].kind is ParamKind.BOOL
+        assert node.params["separate_files"].value is True
+        for name in ("scales", "values", "files"):
+            assert node.params[name].kind is ParamKind.QUANTITIES
+            assert node.params[name].editor == "fixed"
+        assert node.params["scales"].choices == ["r", "t", "p"]
+
+    def test_visible_params_follow_separate_files(self):
+        node = HdfExporterNode()
+        assert node.visible_params() == (
+            "destination", "filename", "separate_files", "order", "scales",
+            "values", "files", "export",
+        )
+        node.params.set("separate_files", False)
+        node.params.set("destination", "browse")
+        assert node.visible_params() == (
+            "destination", "directory", "filename", "separate_files", "order",
+            "scales", "values", "mesh", "attributes", "export",
+        )
+
+    def test_scale_hints(self):
+        derived = {e["name"]: e["dataset"] for e in HdfExporterNode().params["scales"].derived}
+        assert derived == {"r": "dim1", "t": "dim2", "p": "dim3"}
+
+    def test_refresh_domains_narrows_prunes_and_hints(self):
+        node = HdfExporterNode()
+        node.params["values"].set(
+            [{"name": "gone", "dataset": "x"}, {"name": "values_r", "dataset": "A"}]
+        )
+        node.params["files"].set([{"name": "gone", "prefix": "p"}])
+        node.refresh_domains({"x": _vector_grid()})
+        for name in ("values", "files"):
+            assert node.params[name].choices == _VECTOR_NAMES
+        assert [e["name"] for e in node.params["values"].value] == ["values_r"]
+        assert node.params["files"].value == ()
+        derived = node.params["values"].derived
+        assert {e["name"]: e["dataset"] for e in derived} == dict.fromkeys(
+            _VECTOR_NAMES, "Data"
+        )
+        assert {e["name"]: e["variable"] for e in derived} == {
+            n: n for n in _VECTOR_NAMES
+        }
+        node.params.set("separate_files", False)
+        node.visible_params()
+        derived = node.params["values"].derived
+        assert {e["name"]: e["dataset"] for e in derived} == {
+            n: n for n in _VECTOR_NAMES
+        }
+        assert {e["name"]: e["variable"] for e in derived} == {
+            n: n for n in _VECTOR_NAMES
+        }
+
+    def test_stack_payload_narrows_to_nothing(self):
+        node = HdfExporterNode()
+        node.refresh_domains({"x": _vector_grid()})
+        node.refresh_domains({"x": stack()})
+        assert node.params["values"].choices == []
+        assert node.params["files"].choices == []
 
 
 class TestHdfExporter:
     def test_stack_round_trip(self, tmp_path):
         h5py = pytest.importorskip("h5py")
-        target = tmp_path / "stack.h5"
         node = HdfExporterNode()
-        node.params.set("path", str(target))
+        _browse(node, tmp_path, "stack")
         node.perform_export(stack(name="flow_speed"))
-        with h5py.File(target, "r") as handle:
+        with h5py.File(tmp_path / "stack.h5", "r") as handle:
             assert set(handle) == {"r", "t", "p", "flow_speed"}
             np.testing.assert_allclose(handle["flow_speed"][()], [0, 1, 2, 3])
 
     def test_stack_time_column_is_last(self, tmp_path):
         h5py = pytest.importorskip("h5py")
-        target = tmp_path / "stack_time.h5"
         node = HdfExporterNode()
-        node.params.set("path", str(target))
+        _browse(node, tmp_path, "stack_time")
         payload = stack(name="flow_speed")
         payload = StackDataset(
             payload.r,
@@ -2524,63 +2730,386 @@ class TestHdfExporter:
             time=u.Quantity([0.0, 1.0, 2.0, 3.0], u.day),
         )
         node.perform_export(payload)
-        with h5py.File(target, "r") as handle:
+        with h5py.File(tmp_path / "stack_time.h5", "r") as handle:
             assert set(handle) == {"r", "t", "p", "flow_speed", "time"}
             np.testing.assert_allclose(handle["time"][()], [0.0, 1.0, 2.0, 3.0])
 
-    def test_grid_round_trip(self, tmp_path):
+    def test_scalar_grid_separate_default(self, tmp_path):
         h5py = pytest.importorskip("h5py")
-        target = tmp_path / "grid.h5"
         node = HdfExporterNode()
-        node.params.set("path", str(target))
+        _browse(node, tmp_path, "grid")
         payload = grid(3, 4, 2)
-        node.perform_export(payload)
-        with h5py.File(target, "r") as handle:
-            assert set(handle) == {"r", "t", "p", "br"}
-            assert handle["br"].shape == (3, 4, 2)
-            np.testing.assert_allclose(handle["r"][()], payload.r.value)
+        assert node.perform_export(payload).message == str(tmp_path / "grid.h5")
+        with h5py.File(tmp_path / "grid.h5", "r") as handle:
+            assert set(handle) == {"Data", "dim1", "dim2", "dim3"}
+            assert handle["Data"].shape == (2, 4, 3)
+            assert handle["Data"].attrs["name"] == "br"
+            assert handle["Data"].attrs["unit"] == "G"
+            np.testing.assert_allclose(
+                handle["dim1"][()], payload.r.to(u.Unit("PSI_rsun")).value
+            )
+
+    def test_separate_files_with_prefixes_and_per_value_attributes(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        node = HdfExporterNode()
+        _browse(node, tmp_path, "002")
+        node.params["values"].set(
+            [
+                {"name": "values_r", "variable": "br"},
+                {"name": "values_theta", "variable": "bt"},
+                {"name": "values_phi", "variable": "bp"},
+            ]
+        )
+        node.params["files"].set(
+            [
+                {"name": "values_r", "prefix": "br", "mesh": "hmm", "attributes": "a=1; b=2"},
+                {"name": "values_theta", "prefix": "bt", "attributes": "c=3"},
+                {"name": "values_phi", "prefix": "bp"},
+            ]
+        )
+        result = node.perform_export(_vector_grid()).message
+        expected = [tmp_path / f"{n}002.h5" for n in ("br", "bt", "bp")]
+        assert result == "; ".join(str(p) for p in expected)
+        with h5py.File(expected[0], "r") as handle:
+            assert set(handle) == {"Data", "dim1", "dim2", "dim3"}
+            assert handle["Data"].attrs["name"] == "br"
+            assert handle["Data"].attrs["mesh"] == "hmm"
+            assert handle["Data"].attrs["a"] == "1"
+            assert handle["Data"].attrs["b"] == "2"
+        with h5py.File(expected[1], "r") as handle:
+            assert handle["Data"].attrs["c"] == "3"
+            assert "mesh" not in handle["Data"].attrs
+            assert "a" not in handle["Data"].attrs
+        with h5py.File(expected[2], "r") as handle:
+            assert "c" not in handle["Data"].attrs
+        for path, name in zip(expected[1:], ("bt", "bp")):
+            with h5py.File(path, "r") as handle:
+                assert handle["Data"].attrs["name"] == name
+
+    def test_separate_files_suffix_and_dataset_name(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        node = HdfExporterNode()
+        _browse(node, tmp_path, "run")
+        payload = grid(3, 4, 2)
+        node.params["files"].set([{"name": "br", "suffix": "_x"}])
+        node.params["values"].set([{"name": "br", "dataset": "Field"}])
+        assert node.perform_export(payload).message == str(tmp_path / "run_x.h5")
+        with h5py.File(tmp_path / "run_x.h5", "r") as handle:
+            assert "Field" in handle
+
+    def test_separate_files_blank_name_uses_value_names(self, tmp_path):
+        node = HdfExporterNode()
+        _browse(node, tmp_path)
+        result = node.perform_export(_vector_grid()).message
+        assert result == "; ".join(str(tmp_path / f"{n}.h5") for n in _VECTOR_NAMES)
+
+    def test_separate_files_duplicate_paths_raise(self, tmp_path):
+        node = HdfExporterNode()
+        _browse(node, tmp_path, "x")
+        with pytest.raises(EvaluationError, match="unique"):
+            node.perform_export(_vector_grid())
+        assert not list(tmp_path.glob("*.h5"))
+
+    def test_separate_files_bad_second_row_writes_nothing(self, tmp_path):
+        node = HdfExporterNode()
+        _browse(node, tmp_path)
+        node.params["files"].set(
+            [{"name": "values_theta", "attributes": "order=X"}]
+        )
+        with pytest.raises(EvaluationError, match="cannot be replaced"):
+            node.perform_export(_vector_grid())
+        assert not list(tmp_path.glob("*.h5"))
+
+    def test_one_file_vector_grid_default_names(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        node = HdfExporterNode()
+        node.params.set("separate_files", False)
+        _browse(node, tmp_path)
+        assert node.perform_export(_vector_grid()).message == str(
+            tmp_path / "export.h5"
+        )
+        with h5py.File(tmp_path / "export.h5", "r") as handle:
+            assert set(handle) == {*_VECTOR_NAMES, "dim1", "dim2", "dim3"}
+
+    def test_one_file_scalar_grid(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        node = HdfExporterNode()
+        node.params.set("separate_files", False)
+        _browse(node, tmp_path)
+        assert node.perform_export(grid(3, 4, 2)).message == str(tmp_path / "br.h5")
+        with h5py.File(tmp_path / "br.h5", "r") as handle:
+            assert "br" in handle
+
+    def test_one_file_typed_dataset_names_and_shared_attributes(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        node = HdfExporterNode()
+        node.params.set("separate_files", False)
+        node.params.set("mesh", "hmm")
+        node.params.set("attributes", ["k=v"])
+        _browse(node, tmp_path, "all")
+        node.params["values"].set(
+            [
+                {"name": "values_r", "dataset": "br"},
+                {"name": "values_theta", "dataset": "bt"},
+            ]
+        )
+        node.perform_export(_vector_grid())
+        with h5py.File(tmp_path / "all.h5", "r") as handle:
+            assert set(handle) == {"br", "bt", "values_phi", "dim1", "dim2", "dim3"}
+            for name in ("br", "bt", "values_phi"):
+                assert handle[name].attrs["mesh"] == "hmm"
+                assert handle[name].attrs["k"] == "v"
+
+    def test_one_file_typed_variable_is_the_name_attribute(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        node = HdfExporterNode()
+        node.params.set("separate_files", False)
+        _browse(node, tmp_path, "all")
+        node.params["values"].set([{"name": "values_r", "variable": "br"}])
+        node.perform_export(_vector_grid())
+        with h5py.File(tmp_path / "all.h5", "r") as handle:
+            assert handle["values_r"].attrs["name"] == "br"
+            assert handle["values_theta"].attrs["name"] == "values_theta"
+
+    def test_one_file_duplicate_dataset_names_raise(self, tmp_path):
+        node = HdfExporterNode()
+        node.params.set("separate_files", False)
+        _browse(node, tmp_path, "all")
+        node.params["values"].set(
+            [
+                {"name": "values_r", "dataset": "same"},
+                {"name": "values_theta", "dataset": "same"},
+            ]
+        )
+        with pytest.raises(EvaluationError, match="unique"):
+            node.perform_export(_vector_grid())
+
+    def test_scale_names_from_the_scales_box(self, tmp_path):
+        h5py = pytest.importorskip("h5py")
+        node = HdfExporterNode()
+        _browse(node, tmp_path, "named")
+        node.params["scales"].set(
+            [
+                {"name": "r", "dataset": "R"},
+                {"name": "t", "dataset": "T"},
+                {"name": "p", "dataset": "P"},
+            ]
+        )
+        node.perform_export(grid(3, 4, 2))
+        with h5py.File(tmp_path / "named.h5", "r") as handle:
+            assert set(handle) == {"Data", "R", "T", "P"}
+        node.params["scales"].set(())
+        node.perform_export(grid(3, 4, 2))
+        with h5py.File(tmp_path / "named.h5", "r") as handle:
+            assert set(handle) == {"Data", "dim1", "dim2", "dim3"}
+
+    def test_empty_grid_has_nothing_to_export(self, tmp_path):
+        node = HdfExporterNode()
+        _browse(node, tmp_path, "m")
+        with pytest.raises(EvaluationError, match="no values"):
+            node.perform_export(grid(3, 4, 2, mesh=True))
+
+    def test_end_to_end_vector_field_export_reread_trace(
+        self, tmp_path, fake_tracer
+    ):
+        from _pva.base.engines.reader import ReaderEngine
+        from _pva.base.nodes.generators import TracerNode
+
+        exported = _vector_grid()
+        exporter = HdfExporterNode()
+        _browse(exporter, tmp_path, "run")
+        exporter.params["values"].set(
+            [
+                {"name": "values_r", "variable": "br"},
+                {"name": "values_theta", "variable": "bt"},
+                {"name": "values_phi", "variable": "bp"},
+            ]
+        )
+        exporter.params["files"].set(
+            [
+                {"name": "values_r", "prefix": "br_"},
+                {"name": "values_theta", "prefix": "bt_"},
+                {"name": "values_phi", "prefix": "bp_"},
+            ]
+        )
+        written = [Path(p) for p in exporter.perform_export(exported).message.split("; ")]
+        inputs = {}
+        for path, name, source in zip(
+            written, ("br", "bt", "bp"), _VECTOR_NAMES, strict=True
+        ):
+            handle = ReaderEngine(path, mode="mas", model="mas")
+            handle.build()
+            reread = handle.call("readall")
+            np.testing.assert_allclose(
+                reread.values[name].value, exported.values[source].value
+            )
+            assert reread.values[name].unit == exported.values[source].unit
+            inputs[name] = ReaderEngine(path, mode="mas", model="mas")
+        assert TracerNode().evaluate(inputs) is not None
 
     def test_array(self, tmp_path):
-        pytest.importorskip("h5py")
-        target = tmp_path / "array.h5"
+        h5py = pytest.importorskip("h5py")
         node = HdfExporterNode()
-        node.params.set("path", str(target))
+        _browse(node, tmp_path, "array")
         node.perform_export(Array(u.Quantity([1.0, 2.0, 3.0], u.km)))
-        import h5py
-
-        with h5py.File(target, "r") as handle:
+        with h5py.File(tmp_path / "array.h5", "r") as handle:
             assert set(handle) == {"values"}
             np.testing.assert_allclose(handle["values"][()], [1, 2, 3])
 
     def test_number_rejected_names_the_text_exporter(self, tmp_path):
         pytest.importorskip("h5py")
         node = HdfExporterNode()
-        node.params.set("path", str(tmp_path / "n.h5"))
+        _browse(node, tmp_path, "n")
         with pytest.raises(EvaluationError, match="Text Exporter"):
             node.perform_export(Number(u.Quantity(3.0, u.G)))
 
 
 class TestTextExporter:
     def test_number_echo_and_file(self, tmp_path):
-        target = tmp_path / "value.txt"
         node = TextExporterNode()
-        node.params.set("path", str(target))
-        echoed = node.perform_export(Number(u.Quantity(3.0, u.G)))
+        _browse(node, tmp_path, "value")
+        echoed = node.perform_export(Number(u.Quantity(3.0, u.G))).message
         assert echoed == "3.0 G"
-        assert target.read_text(encoding="utf-8") == "3.0 G\n"
+        assert (tmp_path / "value.txt").read_text(encoding="utf-8") == "3.0 G\n"
 
     def test_small_array_with_unit(self, tmp_path):
-        target = tmp_path / "value.txt"
         node = TextExporterNode()
-        node.params.set("path", str(target))
-        echoed = node.perform_export(Array(u.Quantity([1.0, 2.0], u.km)))
-        assert "km" in echoed and target.exists()
+        _browse(node, tmp_path, "value")
+        echoed = node.perform_export(Array(u.Quantity([1.0, 2.0], u.km))).message
+        assert "km" in echoed and (tmp_path / "value.txt").exists()
 
     def test_stack_rejected(self, tmp_path):
         node = TextExporterNode()
-        node.params.set("path", str(tmp_path / "s.txt"))
+        _browse(node, tmp_path, "s")
         with pytest.raises(EvaluationError, match="Number"):
             node.perform_export(stack())
+
+
+class TestExportResult:
+    def test_csv_reports_one_path(self, tmp_path):
+        node = CsvExporterNode()
+        _browse(node, tmp_path, "s")
+        result = node.perform_export(stack())
+        assert isinstance(result, ExportResult)
+        assert result.message == str(tmp_path / "s.csv")
+        assert result.paths == (tmp_path / "s.csv",)
+
+    def test_hdf_combined_reports_one_path(self, tmp_path):
+        node = HdfExporterNode()
+        node.params.set("separate_files", False)
+        _browse(node, tmp_path, "c")
+        result = node.perform_export(_vector_grid())
+        assert result.message == str(tmp_path / "c.h5")
+        assert result.paths == (tmp_path / "c.h5",)
+
+    def test_hdf_separate_reports_three_paths(self, tmp_path):
+        node = HdfExporterNode()
+        _browse(node, tmp_path)
+        result = node.perform_export(_vector_grid())
+        expected = tuple(tmp_path / f"{n}.h5" for n in _VECTOR_NAMES)
+        assert result.paths == expected
+        assert result.message == "; ".join(str(p) for p in expected)
+
+    def test_text_message_is_the_echo(self, tmp_path):
+        node = TextExporterNode()
+        _browse(node, tmp_path, "v")
+        result = node.perform_export(Number(u.Quantity(3.0, u.G)))
+        assert result.message == "3.0 G"
+        assert result.paths == (tmp_path / "v.txt",)
+
+
+class TestExportOverOpenReader:
+    def test_re_export_over_an_open_reader(self, tmp_path):
+        from _pva.base.engines.reader import ReaderEngine
+
+        node = HdfExporterNode()
+        node.params.set("separate_files", False)
+        _browse(node, tmp_path, "br")
+        node.perform_export(grid(3, 4, 2))
+        target = tmp_path / "br.h5"
+        reader = ReaderEngine(target, mode="mas", model="mas")
+        reader.build()
+        try:
+            doubled = grid(3, 4, 2)
+            doubled = GridDataset(
+                doubled.r, doubled.t, doubled.p,
+                {n: v * 2 for n, v in doubled.values.items()},
+            )
+            node.perform_export(doubled)
+            fresh = ReaderEngine(target, mode="mas", model="mas")
+            fresh.build()
+            try:
+                new = fresh.call("readall").values["br"].value
+            finally:
+                fresh.dispose()
+            np.testing.assert_allclose(new, doubled.values["br"].value)
+        finally:
+            reader.dispose()
+
+
+class TestProtectedTargets:
+    def test_single_target_is_refused(self, tmp_path):
+        node = CsvExporterNode()
+        _browse(node, tmp_path, "s")
+        target = tmp_path / "s.csv"
+        target.write_text("keep")
+        protected = {canonical_path(target): "MAS File"}
+        with pytest.raises(EvaluationError, match="refusing to overwrite.*MAS File"):
+            node.perform_export(stack(), protected=protected)
+        assert target.read_text() == "keep"
+        assert not list(tmp_path.glob(".*.partial"))
+
+    def test_combined_hdf_is_refused(self, tmp_path):
+        node = HdfExporterNode()
+        node.params.set("separate_files", False)
+        _browse(node, tmp_path, "c")
+        target = tmp_path / "c.h5"
+        target.write_bytes(b"keep")
+        with pytest.raises(EvaluationError, match="refusing to overwrite.*MAS File"):
+            node.perform_export(
+                _vector_grid(), protected={canonical_path(target): "MAS File"}
+            )
+        assert target.read_bytes() == b"keep"
+
+    def test_protected_second_separate_target_writes_nothing(self, tmp_path):
+        node = HdfExporterNode()
+        _browse(node, tmp_path)
+        second = tmp_path / f"{_VECTOR_NAMES[1]}.h5"
+        protected = {canonical_path(second): "MAS File"}
+        with pytest.raises(EvaluationError, match="refusing to overwrite.*MAS File"):
+            node.perform_export(_vector_grid(), protected=protected)
+        assert not list(tmp_path.iterdir())
+
+
+class TestAtomicWriters:
+    def _check(self, node, payload, target, tmp_path):
+        target.write_bytes(b"old")
+        node.perform_export(payload)
+        assert not list(tmp_path.glob(".*.partial"))
+
+    def test_csv(self, tmp_path):
+        node = CsvExporterNode()
+        _browse(node, tmp_path, "s")
+        target = tmp_path / "s.csv"
+        self._check(node, stack(), target, tmp_path)
+        assert target.read_text().splitlines()[0].startswith("r,t,p")
+
+    def test_flat_hdf(self, tmp_path):
+        import h5py
+
+        node = HdfExporterNode()
+        _browse(node, tmp_path, "s")
+        target = tmp_path / "s.h5"
+        self._check(node, stack(), target, tmp_path)
+        with h5py.File(target, "r") as handle:
+            assert {"r", "t", "p"} <= set(handle)
+
+    def test_text(self, tmp_path):
+        node = TextExporterNode()
+        _browse(node, tmp_path, "v")
+        target = tmp_path / "v.txt"
+        self._check(node, Number(u.Quantity(3.0, u.G)), target, tmp_path)
+        assert target.read_text().startswith("3.0")
 
 
 # ---------------------------------------------------------------------------

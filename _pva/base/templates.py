@@ -37,7 +37,7 @@ group is something the user does afterward, in the file system.
 
 File format (``.pyvt``, plain YAML, key order canonical)::
 
-    version: 1.0.0
+    version: 1.2.0
     name: MAS Reader
     nodes:
       - type: File

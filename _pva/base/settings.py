@@ -278,6 +278,13 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         "files; blank uses psi-data-utils' own cache.",
         SettingKind.DIRECTORY,
     ),
+    "data.export_directory": SettingSpec(
+        "data.export_directory",
+        "Exports folder",
+        "Where an Exporter's 'cache' destination writes files; blank "
+        "uses the PVA home's cache/exports folder.",
+        SettingKind.DIRECTORY,
+    ),
     "capture.directory": SettingSpec(
         "capture.directory",
         "Screenshots folder",
@@ -483,6 +490,7 @@ class Settings:
         # trace; kept beside its tracer.* siblings for readability.
         "tracer.timeout": 60.0,  # s
         "data.directory": "",  # blank -> psi-data-utils' own pooch cache
+        "data.export_directory": "",  # blank -> <PVA_HOME>/cache/exports
         "capture.directory": "",  # blank -> <PVA_HOME>/screenshots
         "capture.scale": 1,
         "capture.transparent": "no",
@@ -518,6 +526,7 @@ class Settings:
             "picking.picker",
             "picking.tolerance",
             "data.directory",
+            "data.export_directory",
             "capture.directory",
             "capture.scale",
             "capture.transparent",

@@ -21,6 +21,9 @@ checked adds or removes a card.  Nothing here ever reparents a card to
 ``None`` -- turning a visible card into a top-level window and then
 destroying it makes Qt close the open picker popup, which is exactly
 what the user is clicking in when a check commits.
+
+A row whose ``editor`` hint is ``"fixed"`` gets :func:`_make_fixed_editor`
+instead: no picker, one entry per choice, always present.
 """
 
 from __future__ import annotations
@@ -58,6 +61,9 @@ OnAction = Callable[[], None]
 #: The picker's closed-field placeholder while nothing is checked.
 _PLACEHOLDER = "Select quantities…"
 
+#: The note a fixed-row editor shows while it has no choices to list.
+_EMPTY_NOTE = "Connect an input and evaluate it to list the values here"
+
 
 @dataclass
 class _CardRecord:
@@ -77,6 +83,8 @@ def make_quantities_editor(
     on_error: OnError,
     on_action: OnAction | None = None,
 ) -> tuple[QWidget, Callable[[ParamRow], None]]:
+    if row.editor == "fixed":
+        return _make_fixed_editor(row, model, on_error=on_error)
     name = row.name
 
     container = QWidget()
@@ -293,6 +301,162 @@ def make_quantities_editor(
             _rebuild_cards()
         elif cards_changed:
             _sync_cards()
+        c.setEnabled(r.enabled)
+
+    return container, update
+
+
+def _make_fixed_editor(
+    row: ParamRow,
+    model: ParameterSetModel,
+    *,
+    on_error: OnError,
+) -> tuple[QWidget, Callable[[ParamRow], None]]:
+    """The fixed-row variant: one entry per ``row.choices``, always
+    shown, no picker.
+
+    A single-field row renders each entry as one line (muted name label
+    plus the field's editor); a multi-field row keeps a titled card per
+    entry.  Any edit commits the whole entries tuple -- one entry per
+    choice, blank fields as ``""`` -- so the value always mirrors the
+    row set.  A change in the choices or field templates rebuilds the
+    rows; anything else refreshes the existing widgets in place.  With
+    no choices a single muted note stands in.
+    """
+    name = row.name
+    container = QWidget()
+    outer = QVBoxLayout(container)
+    outer.setContentsMargins(0, 0, 0, 0)
+    outer.setSpacing(int(METRICS["param_card_gap"]))
+
+    state: dict[str, Any] = {
+        "entries": {e["name"]: dict(e) for e in (row.value or ())},
+        "choices": tuple(row.choices or ()),
+        "derived": {e["name"]: dict(e) for e in (row.derived or ())},
+        "fields": tuple(row.fields or ()),
+        #: entry name -> field name -> widget, in choice order.
+        "widgets": {},
+        "holders": [],
+    }
+
+    def _widget_text(widget: QComboBox | QLineEdit) -> str:
+        if isinstance(widget, QComboBox):
+            data = widget.currentData()
+            return "" if data is None else str(data)
+        return widget.text()
+
+    def _commit(*_args: object) -> None:
+        entries = [
+            {
+                "name": entry_name,
+                **{f: _widget_text(w) for f, w in state["widgets"][entry_name].items()},
+            }
+            for entry_name in state["choices"]
+        ]
+        state["entries"] = {e["name"]: dict(e) for e in entries}
+        try:
+            model.set_value(name, entries)
+        except ValidationError as exc:
+            on_error(str(exc))
+        else:
+            on_error(None)
+
+    def _make_widget(parent: QWidget, spec: FieldSpec) -> QComboBox | QLineEdit:
+        widget: QComboBox | QLineEdit
+        if spec.kind == "CHOICE":
+            widget = QComboBox(parent)
+            compact_combo(widget)
+            for choice in spec.choices or ():
+                widget.addItem(str(choice) or "(blank)", choice)
+            widget.currentIndexChanged.connect(_commit)
+        else:
+            widget = QLineEdit(parent)
+            widget.editingFinished.connect(_commit)
+        return widget
+
+    def _build() -> None:
+        for holder in state["holders"]:
+            outer.removeWidget(holder)
+            holder.hide()
+            holder.deleteLater()
+        state["holders"] = []
+        state["widgets"] = {}
+        if not state["choices"]:
+            note = QLabel(_EMPTY_NOTE, container)
+            note.setProperty("role", "muted")
+            note.setWordWrap(True)
+            outer.addWidget(note)
+            state["holders"].append(note)
+            return
+        single = len(state["fields"]) == 1
+        for entry_name in state["choices"]:
+            fields: dict[str, QComboBox | QLineEdit] = {}
+            if single:
+                holder = QWidget(container)
+                line = QHBoxLayout(holder)
+                line.setContentsMargins(0, 0, 0, 0)
+                label = QLabel(str(entry_name), holder)
+                label.setProperty("role", "muted")
+                line.addWidget(label)
+                spec = state["fields"][0]
+                widget = _make_widget(holder, spec)
+                fields[spec.name] = widget
+                line.addWidget(widget, 1)
+            else:
+                holder = _QuantityCard(container)
+                title = QLabel(str(entry_name), holder)
+                title.setProperty("role", "param_card_title")
+                title.setFont(canvas_font("caption"))
+                holder.body.addWidget(title)
+                for spec in state["fields"]:
+                    line = QHBoxLayout()
+                    label = QLabel(spec.label, holder)
+                    label.setProperty("role", "muted")
+                    line.addWidget(label)
+                    widget = _make_widget(holder, spec)
+                    fields[spec.name] = widget
+                    line.addWidget(widget, 1)
+                    holder.body.addLayout(line)
+            outer.addWidget(holder)
+            state["holders"].append(holder)
+            state["widgets"][entry_name] = fields
+        _refresh()
+
+    def _refresh() -> None:
+        for entry_name, fields in state["widgets"].items():
+            entry = state["entries"].get(entry_name, {})
+            hints = state["derived"].get(entry_name, {})
+            for field_name, widget in fields.items():
+                value = entry.get(field_name, "")
+                hint = hints.get(field_name, "")
+                widget.blockSignals(True)
+                try:
+                    if isinstance(widget, QComboBox):
+                        index = widget.findData(value)
+                        widget.setCurrentIndex(index)
+                    else:
+                        if widget.text() != value and not (
+                            widget.hasFocus() and widget.isModified()
+                        ):
+                            widget.setText(value)
+                        widget.setPlaceholderText(hint if not value else "")
+                finally:
+                    widget.blockSignals(False)
+
+    _build()
+
+    def update(r: ParamRow, c: QWidget = container) -> None:
+        choices = tuple(r.choices or ())
+        fields = tuple(r.fields or ())
+        rebuild = choices != state["choices"] or fields != state["fields"]
+        state["entries"] = {e["name"]: dict(e) for e in (r.value or ())}
+        state["derived"] = {e["name"]: dict(e) for e in (r.derived or ())}
+        state["choices"] = choices
+        state["fields"] = fields
+        if rebuild:
+            _build()
+        else:
+            _refresh()
         c.setEnabled(r.enabled)
 
     return container, update

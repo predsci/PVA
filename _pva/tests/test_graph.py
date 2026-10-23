@@ -1029,6 +1029,97 @@ class TestTryRefreshDomains:
         assert mat.refreshes == 0
 
 
+class FilesGen(Gen):
+    """A generator reporting the files it reads."""
+
+    files: tuple[str, ...] = ()
+
+    def used_files(self):
+        return tuple(("File", f) for f in self.files)
+
+
+class FilesSource(NumberSource):
+    """A non-generator node reporting the files it reads."""
+
+    files: tuple[str, ...] = ()
+
+    def used_files(self):
+        return tuple(("File", f) for f in self.files)
+
+
+class RaisingFilesSource(NumberSource):
+    def used_files(self):
+        raise RuntimeError("no files")
+
+
+class TestFilesChanged:
+    def test_generator_gets_identity_dirty_and_consumer_dirty(self, tmp_path):
+        graph = Graph()
+        gen = FilesGen()
+        gen.files = (str(tmp_path / "a.h5"),)
+        graph.add_node(gen)
+        mat = _materializer(graph, gen)
+        graph.evaluate([mat.id])
+        events: list[int] = []
+        graph.on_dirtied = events.append
+        assert graph.files_changed([tmp_path / "a.h5"]) == (gen.id,)
+        assert gen.identity_dirty and gen.dirty and mat.dirty
+        assert set(events) == {gen.id, mat.id}
+
+    def test_non_generator_is_marked_dirty_without_identity(self, tmp_path):
+        graph = Graph()
+        src = FilesSource()
+        src.files = (str(tmp_path / "a.h5"),)
+        graph.add_node(src)
+        graph.evaluate([src.id])
+        assert not src.dirty
+        assert graph.files_changed([str(tmp_path / "a.h5")]) == (src.id,)
+        assert src.dirty
+        assert not hasattr(src, "identity_dirty")
+
+    def test_nodes_without_used_files_and_unknown_paths(self, tmp_path):
+        graph = Graph()
+        plain = NumberSource()
+        failing = RaisingFilesSource()
+        graph.add_node(plain)
+        graph.add_node(failing)
+        graph.evaluate([plain.id, failing.id])
+        assert graph.files_changed([tmp_path / "a.h5"]) == ()
+        assert not plain.dirty and not failing.dirty
+
+    def test_symlinked_directory_still_matches(self, tmp_path):
+        real = tmp_path / "real"
+        real.mkdir()
+        link = tmp_path / "link"
+        link.symlink_to(real, target_is_directory=True)
+        graph = Graph()
+        src = FilesSource()
+        src.files = (str(real / "a.h5"),)
+        graph.add_node(src)
+        graph.evaluate([src.id])
+        assert graph.files_changed([link / "a.h5"]) == (src.id,)
+
+
+class TestFilesReadUpstream:
+    def test_maps_ancestors_only(self, tmp_path):
+        import os
+
+        graph = Graph()
+        upstream = FilesSource("Up")
+        upstream.files = (str(tmp_path / "a.h5"),)
+        other = FilesSource("Other")
+        other.files = (str(tmp_path / "b.h5"),)
+        mid = Unary("Mid")
+        sink = Leaf()
+        for node in (upstream, other, mid, sink):
+            graph.add_node(node)
+        graph.connect(upstream.id, mid.id, "x")
+        graph.connect(mid.id, sink.id, "in")
+        mapping = graph.files_read_upstream(sink.id)
+        assert mapping == {os.path.realpath(tmp_path / "a.h5"): "Up"}
+        assert graph.files_read_upstream(upstream.id) == {}
+
+
 class TestIdentityDirty:
     def test_non_generator_rejected(self):
         graph = Graph()
