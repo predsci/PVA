@@ -50,7 +50,8 @@ machinery and fixes its own engine configuration:
 Every one of the ten also offers a ``directory`` source (SCHEMA,
 "directory sets"): a pattern-matched set of on-disk sequences, read one
 sequence at a time: the reader's ``time_mode`` / ``time_index`` /
-``time`` rows choose the sequence it emits.  The Table and
+``time`` / ``time_value`` rows choose the sequence it emits (By
+Sequence, By Date, or By Time).  The Table and
 Geometry readers carry no per-quantity override the way the HDF forms
 do (their own ``variable``/``unit``/``mesh`` fields per entry) -- each
 configured quantity there just names a distinct pattern-var file, and
@@ -61,8 +62,8 @@ The other HDF readers show ``dimensionless`` as the derived default of
 a blank ``unit`` until a built engine reports otherwise.
 
 Every reader parameter except the step rows (``time_mode``,
-``time_index``, ``time``) is identity-defining (module docstring,
-generators.py): an edit reinitializes the underlying engine
+``time_index``, ``time``, ``time_value``) is identity-defining (module
+docstring, generators.py): an edit reinitializes the underlying engine
 (:meth:`GeneratorNode.mark_identity_dirty`) and reruns every downstream
 Read node on the next demand.
 """
@@ -86,6 +87,7 @@ from ..engines.table import TABLE_FORMATS, TIME_UNITS, TableEngine
 from ..errors import EvaluationError, ValidationError
 from ..params import ParamKind, Parameter, ParameterSet
 from ..primitives import FileRef
+from ..quantity import to_unit
 from ..registries import register_node
 from ..settings import get_settings
 from ..timeaxis import (
@@ -171,7 +173,8 @@ class _FileSourceMixin:
     #: True on ``MASFileNode`` only.
     _PSI_RUN_SOURCE: ClassVar[bool] = False
 
-    #: The default ``t0`` of a directory set.
+    #: The ``t0`` of the psi-data-utils run source (a directory set's
+    #: own ``t0`` is blank by default).
     _DEFAULT_T0: ClassVar[str] = "2000-01-01T00:00:00"
 
     #: The directory group's default filename pattern
@@ -255,19 +258,30 @@ class _FileSourceMixin:
         return tuple(entries)
 
     #: The step-selection rows every directory-capable reader carries.
-    _STEP_PARAM_NAMES: ClassVar[tuple[str, ...]] = ("time_mode", "time_index", "time")
+    _STEP_PARAM_NAMES: ClassVar[tuple[str, ...]] = (
+        "time_mode",
+        "time_index",
+        "time",
+        "time_value",
+    )
 
     def _step_params(self) -> tuple[Parameter, ...]:
         """The rows choosing the one on-disk sequence this reader
         emits: ``time_mode`` picks between the sequence number
-        (``time_index``) and a time (``time``, nearest file)."""
+        (``time_index``), a date (``time``, nearest file; needs ``t0``)
+        and an elapsed time in the reader's time unit (``time_value``,
+        nearest file)."""
         return (
             Parameter(
                 "time_mode",
                 ParamKind.CHOICE,
                 "index",
-                choices=["index", "value"],
-                choice_labels={"index": "By Sequence", "value": "By Time"},
+                choices=["index", "value", "elapsed"],
+                choice_labels={
+                    "index": "By Sequence",
+                    "value": "By Date",
+                    "elapsed": "By Time",
+                },
                 label="Time Mode",
             ),
             Parameter(
@@ -283,14 +297,25 @@ class _FileSourceMixin:
                 "time",
                 ParamKind.DATETIME,
                 "",
+                label="Date (nearest file)",
+                port=True,
+            ),
+            Parameter(
+                "time_value",
+                ParamKind.FLOAT,
+                None,
+                unit_choices=list(self._DT_UNIT_CHOICES),
                 label="Time (nearest file)",
                 port=True,
             ),
         )
 
     def _step_visible(self) -> tuple[str, ...]:
-        if self.params["time_mode"].value == "value":  # type: ignore[attr-defined]
+        mode = self.params["time_mode"].value  # type: ignore[attr-defined]
+        if mode == "value":
             return ("time_mode", "time")
+        if mode == "elapsed":
+            return ("time_mode", "time_value")
         return ("time_mode", "time_index")
 
     def _directory_params(self) -> tuple[Parameter, ...]:
@@ -305,7 +330,7 @@ class _FileSourceMixin:
                 "pattern", ParamKind.PATTERN, self._DEFAULT_PATTERN, label="Pattern"
             ),
             Parameter(
-                "t0", ParamKind.DATETIME, self._DEFAULT_T0, label="t0"
+                "t0", ParamKind.DATETIME, "", label="t0 (optional)"
             ),
             Parameter(
                 "sequence_scale",
@@ -608,7 +633,7 @@ class _FileSourceMixin:
         self._quantity_entries = tuple(entries)  # type: ignore[attr-defined]
         dt_param = self.params["dt"]  # type: ignore[attr-defined]
         time_spec = TimeSpec(
-            t0=self.params["t0"].value or self._DEFAULT_T0,  # type: ignore[attr-defined]
+            t0=self.params["t0"].value or None,  # type: ignore[attr-defined]
             scale=self.params["sequence_scale"].value,  # type: ignore[attr-defined]
             dt=None if dt_param.is_blank else dt_param.forwarded_value(),
             ratio=float(self.params["ratio"].value or 2.0),  # type: ignore[attr-defined]
@@ -677,7 +702,7 @@ class _DirectoryReaderMixin(_FileSourceMixin, GeneratorNode):
         self._quantity_entries: tuple[dict[str, str], ...] = ()
 
     def declare_ports(self) -> Iterable[Port]:
-        """A directory-capable reader's two catalog drive ports (the
+        """A directory-capable reader's three catalog drive ports (the
         step rows); every other reader is portless."""
         if not self._DIRECTORY_SOURCE:
             return ()
@@ -696,6 +721,14 @@ class _DirectoryReaderMixin(_FileSourceMixin, GeneratorNode):
                 optional=True,
                 shadows=("time",),
                 drives="time",
+                doc="Drives the Date parameter while connected",
+            ),
+            Port(
+                "time_value",
+                _param_port_kinds(ParamKind.FLOAT),
+                optional=True,
+                shadows=("time_value",),
+                drives="time_value",
                 doc="Drives the Time parameter while connected",
             ),
         )
@@ -756,12 +789,21 @@ class _DirectoryReaderMixin(_FileSourceMixin, GeneratorNode):
         self.last_time_step = None
         if isinstance(engine, FileSetEngine):
             axis = engine.time_axis
+            value_param = self.params["time_value"]
+            unit = value_param.unit or value_param.unit_choices[0]
+            value = value_param.effective
+            elapsed = (
+                None
+                if value is None
+                else float(to_unit(u.Quantity(value, unit), u.day).value)
+            )
             try:
                 seq = select_sequence(
                     axis,
                     mode=self.params["time_mode"].value,
                     index=self.params["time_index"].effective,
                     iso=self.params["time"].effective,
+                    elapsed=elapsed,
                 )
             except ValueError as exc:
                 self._fail(str(exc))
@@ -770,7 +812,7 @@ class _DirectoryReaderMixin(_FileSourceMixin, GeneratorNode):
                 os.path.basename(engine.path_for(q, seq))
                 for q in engine.spec.quantities
             ]
-            note = step_note(axis, files, seq)
+            note = step_note(axis, files, seq, unit=unit)
             self.last_time_step = note
         return engine  # type: ignore[return-value]
 

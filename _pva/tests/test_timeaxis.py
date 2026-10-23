@@ -26,6 +26,7 @@ from _pva.base.timeaxis import (
     from_spec,
     parse_dump_listing,
     select_sequence,
+    set_time_param_domains,
     snap_nearest,
     step_note,
 )
@@ -207,6 +208,37 @@ class TestFromSpecTable:
         assert axis_a.mjd[1] == axis_b.mjd[0]
 
 
+class TestFromSpecWithoutEpoch:
+    def test_blank_t0_is_elapsed_only(self):
+        axis = from_spec(_spec(t0=None), sequences=(10, 12, 15))
+        assert axis.absolute is False
+        expected = (0.0, 2 / 24, 5 / 24)
+        assert axis.elapsed == pytest.approx(expected)
+        assert axis.mjd == pytest.approx(expected)
+
+    def test_empty_string_t0_is_also_blank(self):
+        assert from_spec(_spec(t0=""), sequences=(1, 2)).absolute is False
+
+    def test_real_t0_anchors_the_same_elapsed(self):
+        blank = from_spec(_spec(t0=None), sequences=(10, 12, 15))
+        anchored = from_spec(_spec(), sequences=(10, 12, 15))
+        t0 = mjd_from_iso("2024-01-01T00:00:00")
+        assert anchored.absolute is True
+        assert anchored.elapsed == pytest.approx(blank.elapsed)
+        assert anchored.mjd == pytest.approx(tuple(t0 + e for e in blank.elapsed))
+
+    def test_table_elapsed_is_the_listing_code_time_in_days(self):
+        table = parse_dump_listing(_REAL_LISTING)
+        axis = from_spec(
+            _spec(t0=None, scale="table"), sequences=(2, 3, 4), table=table
+        )
+        assert axis.absolute is False
+        for seq, value in zip(axis.sequences, axis.elapsed):
+            assert value == pytest.approx(to_day(table[seq] * u.Unit("FNORMT")))
+        # Not re-zeroed at the first on-disk sequence.
+        assert axis.elapsed[0] > 0.0
+
+
 class TestSnapSequence:
     def _axis(self) -> TimeAxis:
         return from_spec(_spec(), sequences=(10, 12, 15))
@@ -252,6 +284,45 @@ class TestTimeStepNote:
         note = step_note(axis, ["a.h5"], 12)
         assert note.sequence == 12
         assert note.iso == "2024-01-01T02:00:00"
+        assert note.elapsed is None
+
+    def test_step_note_without_epoch_shows_elapsed_in_the_unit(self):
+        axis = from_spec(_spec(t0=None), sequences=(10, 12, 15))
+        note = step_note(axis, ["a.h5"], 12, unit="min")
+        assert note.iso is None
+        assert note.elapsed == "t = 120 min"
+        assert note.caption() == "a.h5 \u00b7 seq 12 \u00b7 t = 120 min"
+        assert step_note(axis, ["a.h5"], 12).elapsed == f"t = {2 / 24:g} d"
+
+    def test_caption_joins_iso_then_elapsed(self):
+        note = TimeStepNote(
+            files=("a.h5",), sequence=1, iso="2024-01-01T00:00", elapsed="t = 1 h"
+        )
+        assert note.caption() == "a.h5 \u00b7 seq 1 \u00b7 2024-01-01T00:00 \u00b7 t = 1 h"
+
+
+class TestIndexOfElapsed:
+    def _axis(self) -> TimeAxis:
+        # elapsed (days): 0, 2/24, 5/24
+        return from_spec(_spec(), sequences=(10, 12, 15))
+
+    def test_nearest(self):
+        axis = self._axis()
+        assert axis.index_of_elapsed(1.1 / 24) == 1
+        assert axis.index_of_elapsed(0.9 / 24) == 0
+        assert axis.index_of_elapsed(4.0 / 24) == 2
+
+    def test_tie_goes_to_the_lower_position(self):
+        axis = TimeAxis((1, 2), (0.0, 2.0))
+        assert axis.index_of_elapsed(1.0) == 0
+
+    def test_clamps_at_both_ends(self):
+        axis = self._axis()
+        assert axis.index_of_elapsed(-5.0) == 0
+        assert axis.index_of_elapsed(99.0) == 2
+
+    def test_single_sequence(self):
+        assert TimeAxis((7,), (3.0,)).index_of_elapsed(100.0) == 0
 
 
 class TestSelectSequence:
@@ -283,6 +354,77 @@ class TestSelectSequence:
     def test_value_blank_fails(self):
         with pytest.raises(ValueError, match="time is blank"):
             select_sequence(self._axis(), mode="value", index=None, iso="")
+
+    def test_elapsed_picks_nearest(self):
+        axis = self._axis()
+        # elapsed days: 0, 2/24, 5/24
+        pick = lambda days: select_sequence(  # noqa: E731
+            axis, mode="elapsed", index=None, iso=None, elapsed=days
+        )
+        assert pick(1.1 / 24) == 12
+        assert pick(0.9 / 24) == 10
+        assert pick(2 / 24) == 12
+        assert pick(100.0) == 15
+
+    def test_elapsed_blank_names_time_value(self):
+        with pytest.raises(ValueError, match="time_value is blank"):
+            select_sequence(self._axis(), mode="elapsed", index=None, iso=None)
+
+    def test_value_on_an_axis_without_epoch_names_t0(self):
+        axis = from_spec(_spec(t0=None), sequences=(10, 12, 15))
+        with pytest.raises(ValueError, match="t0 is blank"):
+            select_sequence(
+                axis, mode="value", index=None, iso="2024-01-01T00:00:00"
+            )
+
+    def test_index_and_elapsed_work_without_epoch(self):
+        axis = from_spec(_spec(t0=None), sequences=(10, 12, 15))
+        assert select_sequence(axis, mode="index", index=12, iso=None) == 12
+        assert (
+            select_sequence(axis, mode="elapsed", index=None, iso=None, elapsed=5 / 24)
+            == 15
+        )
+
+
+class TestSetTimeParamDomains:
+    def _params(self):
+        from _pva.base.nodes.readers import MASFileNode
+
+        return MASFileNode().params
+
+    def test_absolute_axis_sets_date_and_time_value(self):
+        params = self._params()
+        axis = from_spec(_spec(dt=u.Quantity(1.0, "FNORMT")), sequences=(1, 2, 3))
+        set_time_param_domains(params, axis)
+        assert params["time"].minimum == "2024-01-01T00:00:00"
+        assert params["time"].derived == params["time"].minimum
+        value = params["time_value"]
+        assert value.unit == "FNORMT"
+        assert value.minimum == pytest.approx(0.0)
+        assert value.maximum == pytest.approx(2.0)
+        assert value.derived == pytest.approx(0.0)
+
+    def test_unit_change_rederives_in_the_new_unit(self):
+        params = self._params()
+        axis = from_spec(_spec(dt=u.Quantity(1.0, "h")), sequences=(1, 2, 3))
+        params["time_value"].set_unit("h")
+        set_time_param_domains(params, axis)
+        assert params["time_value"].minimum == pytest.approx(0.0)
+        assert params["time_value"].maximum == pytest.approx(2.0)
+
+    def test_axis_without_epoch_clears_date_but_keeps_time_value(self):
+        params = self._params()
+        set_time_param_domains(
+            params, from_spec(_spec(), sequences=(1, 2, 3))
+        )
+        assert params["time"].minimum is not None
+        axis = from_spec(_spec(t0=None, dt=u.Quantity(1.0, "FNORMT")), sequences=(1, 2, 3))
+        set_time_param_domains(params, axis)
+        assert params["time"].minimum is None
+        assert params["time"].maximum is None
+        assert params["time"].derived is None
+        assert params["time_value"].maximum == pytest.approx(2.0)
+        assert params["time_value"].derived == pytest.approx(0.0)
 
 
 class TestTimeAxisNeighbours:
@@ -334,6 +476,17 @@ class TestTimeAxisConstruction:
     def test_mismatched_lengths_raise(self):
         with pytest.raises(ValidationError):
             TimeAxis(sequences=(1, 2, 3), mjd=(1.0, 2.0))
+
+    def test_positional_pair_derives_elapsed(self):
+        axis = TimeAxis((1, 2, 3), (10.0, 10.5, 12.0))
+        assert axis.elapsed == (0.0, 0.5, 2.0)
+        assert axis.absolute is True
+
+    def test_elapsed_length_and_order_are_validated(self):
+        with pytest.raises(ValidationError):
+            TimeAxis((1, 2), (1.0, 2.0), elapsed=(0.0,))
+        with pytest.raises(ValidationError):
+            TimeAxis((1, 2), (1.0, 2.0), elapsed=(1.0, 1.0))
 
 
 # ---------------------------------------------------------------------------

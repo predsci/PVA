@@ -860,7 +860,7 @@ class TestFreeze:
         diff against the constructor).  The File primitive is gone --
         any Reader node exercises the same ``_FileSourceMixin``
         surface.  Directory sets adds the directory group's own
-        non-blank defaults (``pattern``/``t0``/
+        non-blank defaults (``pattern``/
         ``sequence_scale``/``dt``/``ratio``/``time_mode``) to every HDF-backed
         reader's freeze, whether or not ``source == "directory"``."""
         from _pva.base.nodes.readers import MASFileNode
@@ -870,7 +870,6 @@ class TestFreeze:
         assert node.params.freeze() == {
             "source": "path",
             "pattern": "{var}{seq:03d}.h5",
-            "t0": "2000-01-01T00:00:00",
             "sequence_scale": "linear",
             "dt": {"value": 1.0, "unit": "FNORMT"},
             "ratio": 2.0,

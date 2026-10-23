@@ -95,8 +95,8 @@ def test_auto_param_ports_false_keeps_an_empty_catalog(type_name: str) -> None:
     class-level ``auto_param_ports = False`` opt-out (SCHEMA §
     parameter ports) keeps only the hand-declared optional+shadows
     ports in the catalog -- none for a primitive, Spacecraft, Vector
-    Field or Plotter; a directory-capable reader's two step ports
-    (``time_index``, ``time``)."""
+    Field or Plotter; a directory-capable reader's three step ports
+    (``time_index``, ``time``, ``time_value``)."""
     node = _instantiate(type_name)
     if type(node).auto_param_ports:
         pytest.skip(f"{type_name}: auto_param_ports=True")
@@ -105,7 +105,7 @@ def test_auto_param_ports_false_keeps_an_empty_catalog(type_name: str) -> None:
     }
     assert set(node.port_catalog()) == declared
     if getattr(node, "_DIRECTORY_SOURCE", False):
-        assert declared == {"time_index", "time"}
+        assert declared == {"time_index", "time", "time_value"}
 
 
 @pytest.mark.parametrize("type_name", sorted(NODE_REGISTRY))

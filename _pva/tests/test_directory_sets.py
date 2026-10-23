@@ -1,8 +1,8 @@
 """Tests for the directory-set reader surface end to end:
 ``base/nodes/readers.py``'s directory group (including the reader's
-``time_mode``/``time_index``/``time`` step rows), Read and Tracer
-consuming the sequence the reader selected, the DateTime controller,
-and Rule 3's generator-port occupancy exception.
+``time_mode``/``time_index``/``time``/``time_value`` step rows), Read
+and Tracer consuming the sequence the reader selected, the DateTime
+controller, and Rule 3's generator-port occupancy exception.
 
 Everything here runs against a *synthetic* MAS directory
 (:func:`~_pva.tests.conftest.synthetic_mas_dir`, three ``br`` sequences
@@ -47,6 +47,7 @@ def _directory_reader(directory) -> MASFileNode:
     node.params.set("source", "directory")
     node.params.set("directory", str(directory))
     node.params.set("pattern", "{var}{seq:06d}.h5")
+    node.params.set("t0", "2024-01-01T00:00:00")
     node.params.set("quantities", [{"name": "br"}])
     return node
 
@@ -93,6 +94,7 @@ def _table_directory_reader(directory) -> TableCSVNode:
     node.params.set("source", "directory")
     node.params.set("directory", str(directory))
     node.params.set("pattern", "{var}{seq:06d}.csv")
+    node.params.set("t0", "2024-01-01T00:00:00")
     node.params.set("quantities", [{"name": "pos"}])
     node.refresh_domains({})
     node.params.set("c1", "r")
@@ -107,6 +109,7 @@ def _geometry_directory_reader(directory) -> GeometryFileNode:
     node.params.set("source", "directory")
     node.params.set("directory", str(directory))
     node.params.set("pattern", "{var}{seq:06d}.h5")
+    node.params.set("t0", "2024-01-01T00:00:00")
     node.params.set("quantities", [{"name": "line"}])
     node.refresh_domains({})
     node.params.set("geometry", "pts")
@@ -169,17 +172,19 @@ class TestReaderDirectorySurface:
             ("time_mode", "value"),
             ("time_index", 2),
             ("time", "2024-01-01T00:00:00"),
+            ("time_value", 2.0),
         ):
             node = _directory_reader(synthetic_mas_dir)
             node._identity_dirty = False
             node.params.set(name, value)
             assert not node.identity_dirty, f"{name} marked identity dirty"
 
-    def test_time_mode_displays_by_sequence_and_by_time(self):
+    def test_time_mode_displays_by_sequence_by_date_and_by_time(self):
         node = MASFileNode()
         assert node.params["time_mode"].choice_labels == {
             "index": "By Sequence",
-            "value": "By Time",
+            "value": "By Date",
+            "elapsed": "By Time",
         }
         assert node.params["time_mode"].label == "Time Mode"
 
@@ -190,10 +195,19 @@ class TestReaderDirectorySurface:
         node.params.set("time_mode", "value")
         names = node.visible_params()
         assert "time" in names and "time_index" not in names
+        node.params.set("time_mode", "elapsed")
+        names = node.visible_params()
+        assert "time_value" in names
+        assert "time_index" not in names and "time" not in names
 
-    def test_catalog_is_exactly_the_two_step_ports(self):
+    def test_t0_defaults_blank(self):
         node = MASFileNode()
-        assert set(node.port_catalog()) == {"time_index", "time"}
+        assert node.params["t0"].is_blank
+        assert node.params["t0"].label == "t0 (optional)"
+
+    def test_catalog_is_exactly_the_three_step_ports(self):
+        node = MASFileNode()
+        assert set(node.port_catalog()) == {"time_index", "time", "time_value"}
 
     def test_mas_dt_unit_choices_fnormt_first(self):
         node = MASFileNode()
@@ -231,7 +245,7 @@ class TestReadNodeDirectorySet:
 
     def test_read_declares_no_time_rows(self):
         node = ReadNode()
-        for name in ("time_index", "time", "time_interp"):
+        for name in ("time_index", "time", "time_value", "time_interp"):
             assert name not in node.params
         assert not hasattr(node, "last_time_step")
 
@@ -406,6 +420,83 @@ class TestReadNodeDirectorySet:
         assert payload.values["br"].value[0, 0, 0] == pytest.approx(2.0, rel=1e-3)
         assert len(calls) == 1
 
+    def test_elapsed_mode_reads_the_sequence_at_the_time(self, synthetic_mas_dir):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = self._wired(reader)
+        reader.params.set("time_mode", "elapsed")
+        graph.evaluate([read.id])  # warm up: builds the engine, refreshes domains
+        reader.params.set("time_value", reader.params["time_value"].maximum)
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        payload = result.root_payloads[read.id]
+        assert payload.values["br"].value[0, 0, 0] == pytest.approx(3.0)
+
+    def test_elapsed_mode_off_knot_reads_exactly_one_nearer_file(
+        self, synthetic_mas_dir, monkeypatch
+    ):
+        calls = self._spy_reader_calls(monkeypatch)
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = self._wired(reader)
+        reader.params.set("time_mode", "elapsed")
+        graph.evaluate([read.id])  # warm up
+        lo = reader.params["time_value"].minimum
+        hi = reader.params["time_value"].maximum
+        reader.params.set("time_value", lo + 0.125 * (hi - lo))
+        calls.clear()
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        payload = result.root_payloads[read.id]
+        assert payload.values["br"].value[0, 0, 0] == pytest.approx(1.0, rel=1e-3)
+        assert len(calls) == 1
+        assert reader.last_time_step.sequence == 1
+
+    def test_elapsed_mode_blank_time_value_reads_first(self, synthetic_mas_dir):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = self._wired(reader)
+        reader.params.set("time_mode", "elapsed")
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        assert reader.params["time_value"].is_blank
+        assert reader.last_time_step.sequence == 1
+
+    def test_elapsed_mode_unit_change_rederives_bounds(self, synthetic_mas_dir):
+        reader = _directory_reader(synthetic_mas_dir)
+        graph, read = self._wired(reader)
+        reader.params.set("time_mode", "elapsed")
+        graph.evaluate([read.id])
+        fnormt_max = reader.params["time_value"].maximum
+        reader.params["time_value"].set_unit("h")
+        graph.mark_dirty(reader.id)
+        graph.evaluate([read.id])
+        # One FNORMT is ~1445.87 s, i.e. ~0.4 h.
+        assert reader.params["time_value"].maximum == pytest.approx(
+            fnormt_max * 1445.87 / 3600.0, rel=1e-3
+        )
+        reader.params.set("time_value", reader.params["time_value"].maximum)
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        assert reader.last_time_step.sequence == 3
+
+    def test_blank_t0_fails_by_date_but_not_by_sequence_or_time(
+        self, synthetic_mas_dir
+    ):
+        reader = _directory_reader(synthetic_mas_dir)
+        reader.params.set("t0", "")
+        graph, read = self._wired(reader)
+        reader.params.set("time_mode", "value")
+        result = graph.evaluate([read.id])
+        assert reader.id in result.failed
+        assert "t0" in str(result.failed[reader.id])
+        for mode in ("index", "elapsed"):
+            reader.params.set("time_mode", mode)
+            graph.mark_dirty(reader.id)
+            result = graph.evaluate([read.id])
+            assert read.id not in result.failed, mode
+            note = reader.last_time_step
+            assert note.iso is None
+            assert note.elapsed.startswith("t = ")
+            assert reader.params["time"].is_blank
+
     def test_ambiguous_quantity_without_component_fails(self, tmp_path, synthetic_mas_dir):
         import numpy as np
         import psi_io
@@ -498,7 +589,7 @@ class TestTracerDirectorySet:
         graph.add_node(reader)
         graph.add_node(tracer)
         assert tracer.visible_params() == ()
-        for name in ("time_mode", "time_index", "time"):
+        for name in ("time_mode", "time_index", "time", "time_value"):
             assert name not in tracer.params
         assert not hasattr(tracer, "last_time_step")
         graph.connect(reader.id, tracer.id, "br")
@@ -534,6 +625,7 @@ class TestTracerDirectorySet:
         reader.params.set("source", "directory")
         reader.params.set("directory", str(directory))
         reader.params.set("pattern", "{var}{seq:06d}.h5")
+        reader.params.set("t0", "2024-01-01T00:00:00")
         reader.params.set("quantities", [{"name": "br"}, {"name": "bt"}, {"name": "bp"}])
         tracer = TracerNode()
         graph.add_node(reader)
@@ -580,6 +672,7 @@ class TestTracerDirectorySet:
         reader.params.set("source", "directory")
         reader.params.set("directory", str(directory))
         reader.params.set("pattern", "{var}{seq:06d}.h5")
+        reader.params.set("t0", "2024-01-01T00:00:00")
         reader.params.set("quantities", [{"name": "br"}, {"name": "bt"}, {"name": "bp"}])
         tracer = TracerNode()
         graph.add_node(reader)
@@ -600,7 +693,7 @@ class TestTracerDirectorySet:
         time = reader.params["time"]
         assert time.derived == time.minimum
         assert reader.params["time_index"].label == "Sequence"
-        assert reader.params["time"].label == "Time (nearest file)"
+        assert reader.params["time"].label == "Date (nearest file)"
 
     def test_reader_time_index_is_a_sequence_number(self, tmp_path, fake_tracer):
         graph, reader, tracer = self._triplet_tracer(tmp_path)
@@ -730,6 +823,22 @@ class TestDirectoryModeParamOrder:
             "dt",
             "time_mode",
             "time",
+            "quantities",
+            "target",
+        )
+
+    def test_mas_directory_visible_order_by_elapsed_time(self, synthetic_mas_dir):
+        node = _directory_reader(synthetic_mas_dir)
+        node.params.set("time_mode", "elapsed")
+        assert node.visible_params() == (
+            "source",
+            "directory",
+            "pattern",
+            "t0",
+            "sequence_scale",
+            "dt",
+            "time_mode",
+            "time_value",
             "quantities",
             "target",
         )
@@ -1082,6 +1191,29 @@ class TestTableDirectorySet:
         assert payload.r.value == pytest.approx([1.0])
         assert reader.last_time_step.sequence == 1
 
+    def test_table_directory_elapsed_mode_nearest_picks_step(
+        self, synthetic_table_dir
+    ):
+        graph = Graph()
+        reader = _table_directory_reader(synthetic_table_dir)
+        read = ReadNode()
+        graph.add_node(reader)
+        graph.add_node(read)
+        graph.connect(reader.id, read.id, "reader")
+        reader.params.set("time_mode", "elapsed")
+        graph.evaluate([read.id])  # warm up
+        reader.params.set("time_value", reader.params["time_value"].maximum)
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        assert result.root_payloads[read.id].r.value == pytest.approx([3.0])
+        lo = reader.params["time_value"].minimum
+        hi = reader.params["time_value"].maximum
+        reader.params.set("time_value", lo + 0.125 * (hi - lo))
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        assert result.root_payloads[read.id].r.value == pytest.approx([1.0])
+        assert reader.last_time_step.sequence == 1
+
     def test_reader_sets_last_time_step_for_stack_fileset(self, synthetic_table_dir):
         graph = Graph()
         reader = _table_directory_reader(synthetic_table_dir)
@@ -1129,7 +1261,7 @@ class TestTableDirectorySet:
         reader = _table_directory_reader(synthetic_table_dir)
         assert "time_column" in reader.params
         assert reader.params["time_column"].label == "Time Column (optional)"
-        assert reader.params["time"].label == "Time (nearest file)"
+        assert reader.params["time"].label == "Date (nearest file)"
 
     def test_table_directory_narrows_column_pickers_from_first_step(
         self, synthetic_table_dir

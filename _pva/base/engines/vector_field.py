@@ -329,9 +329,15 @@ class VectorFieldEngine(Engine):
                 # or they don't -- a member genuinely offset by, say, a
                 # different `t0` must still be caught even after
                 # `rtol` has been raised to accommodate mesh
-                # staggering.
-                same = axis.sequences == first_axis.sequences and np.allclose(
-                    axis.mjd, first_axis.mjd, rtol=_TIME_AXIS_RTOL, atol=0.0
+                # staggering.  An axis with no `t0` compares its
+                # elapsed-valued `mjd`; a blank-`t0` axis never matches
+                # an anchored one.
+                same = (
+                    axis.sequences == first_axis.sequences
+                    and axis.absolute == first_axis.absolute
+                    and np.allclose(
+                        axis.mjd, first_axis.mjd, rtol=_TIME_AXIS_RTOL, atol=0.0
+                    )
                 )
                 if not same:
                     raise EngineError(

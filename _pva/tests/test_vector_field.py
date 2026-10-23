@@ -493,7 +493,7 @@ def _mas_scalar_reader_factory(file_ref: FileRef, quantity: str) -> ReaderEngine
     return ReaderEngine(file_ref, mode="mas", model="mas", name=quantity)
 
 
-def _time_spec(t0: str = "2024-01-01T00:00:00") -> TimeSpec:
+def _time_spec(t0: str | None = "2024-01-01T00:00:00") -> TimeSpec:
     return TimeSpec(
         t0=t0,
         scale="linear",
@@ -506,7 +506,10 @@ def _time_spec(t0: str = "2024-01-01T00:00:00") -> TimeSpec:
 
 
 def _fileset(
-    directory: Path, quantities: tuple[str, ...], *, t0: str = "2024-01-01T00:00:00"
+    directory: Path,
+    quantities: tuple[str, ...],
+    *,
+    t0: str | None = "2024-01-01T00:00:00",
 ) -> FileSetEngine:
     spec = DirectorySpec(
         directory=str(directory),
@@ -542,6 +545,37 @@ class TestVectorFieldFileSet:
         write_mas_file(dir_b / "rho000001.h5", scale=2.0)
         fs_a = _fileset(dir_a, ("rho",))
         fs_b = _fileset(dir_b, ("rho",), t0="2025-01-01T00:00:00")  # different origin
+        engine = VectorFieldEngine(
+            Member(fs_b, "rho"), Member(fs_a, "rho"), Member(fs_a, "rho")
+        )
+        with pytest.raises(EngineError, match="time axis"):
+            engine.build()
+
+    def test_blank_t0_members_share_an_elapsed_time_axis(self, tmp_path: Path):
+        dir_a, dir_b = tmp_path / "a", tmp_path / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        write_mas_file(dir_a / "rho000001.h5", scale=1.0)
+        write_mas_file(dir_b / "rho000001.h5", scale=2.0)
+        fs_a = _fileset(dir_a, ("rho",), t0=None)
+        fs_b = _fileset(dir_b, ("rho",), t0=None)
+        engine = VectorFieldEngine(
+            Member(fs_b, "rho"), Member(fs_a, "rho"), Member(fs_a, "rho")
+        )
+        engine.build()
+        assert engine.time_axis is not None
+        assert engine.time_axis.absolute is False
+
+    def test_blank_t0_member_against_an_anchored_one_is_rejected(
+        self, tmp_path: Path
+    ):
+        dir_a, dir_b = tmp_path / "a", tmp_path / "b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        write_mas_file(dir_a / "rho000001.h5", scale=1.0)
+        write_mas_file(dir_b / "rho000001.h5", scale=2.0)
+        fs_a = _fileset(dir_a, ("rho",))
+        fs_b = _fileset(dir_b, ("rho",), t0=None)
         engine = VectorFieldEngine(
             Member(fs_b, "rho"), Member(fs_a, "rho"), Member(fs_a, "rho")
         )

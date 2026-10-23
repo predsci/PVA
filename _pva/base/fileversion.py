@@ -30,7 +30,7 @@ __all__ = [
 
 #: The file format version written to sessions and templates; the gate
 #: compares against it, not the application version.
-FORMAT_VERSION: str = "1.5.0"
+FORMAT_VERSION: str = "1.6.0"
 
 _VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 

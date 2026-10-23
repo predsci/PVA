@@ -7,24 +7,28 @@ carries a fixed ``t0``/``sequence_scale``/``dt``/``ratio``/``deltas``/
 sequence number to a point in time -- four formulas, selected by
 ``sequence_scale``:
 
-- ``'linear'`` -- ``t0 + k · dt``.
-- ``'geometric'`` -- ``t0 + dt · (ratio**k - 1) / (ratio - 1)``
+- ``'linear'`` -- ``k · dt``.
+- ``'geometric'`` -- ``dt · (ratio**k - 1) / (ratio - 1)``
   (``ratio == 1`` degenerates to linear).
-- ``'explicit'`` -- ``t0 + sum(deltas[:k])``, one hand-entered
+- ``'explicit'`` -- ``sum(deltas[:k])``, one hand-entered
   ``deltas`` entry per step past the first on-disk sequence.
-- ``'table'`` -- ``t0 + elapsed(seq) * MAS_TIME``, elapsed times read
+- ``'table'`` -- ``elapsed(seq) * MAS_TIME``, elapsed times read
   from a MAS dump-listing text file (:func:`parse_dump_listing`),
   keyed by *absolute* sequence number (not ``k``).
 
-In every formula, ``k = seq - sequences[0]`` (the first on-disk
-sequence anchors the axis); the result is always
-converted to a plain MJD offset (``to_unit(..., u.day).value``) added
-to ``t0``'s own MJD.  :func:`from_spec` resolves one :class:`TimeSpec`
+Each formula defines the *elapsed* time of a sequence.  In every
+formula but ``'table'``, ``k = seq - sequences[0]`` (the first on-disk
+sequence anchors the axis); the result is always converted to plain
+days (``to_unit(..., u.day).value``).  ``t0`` is optional: when set,
+the axis is anchored at that epoch (``mjd = t0_mjd + elapsed``); when
+blank, the axis carries elapsed time only and is never shown as a
+date.  :func:`from_spec` resolves one :class:`TimeSpec`
 against a fileset's actual on-disk ``sequences`` into a concrete
 :class:`TimeAxis` -- a strictly increasing ``(sequences, mjd)`` pair
 supporting nearest/neighbor lookup, :meth:`TimeAxis.snap_sequence` for
 the ``time_index`` sequence number, and :func:`select_sequence`, the
-reader's one-sequence-per-evaluation rule.
+reader's one-sequence-per-evaluation rule (by sequence, by date, or
+by elapsed time).
 
 Pure and Qt-free; every failure raises
 `~_pva.base.errors.ValidationError` naming the offending sequence(s)
@@ -48,7 +52,7 @@ from .primitives import TimeStamp, iso_from_mjd, mjd_from_iso
 from .quantity import MAS_TIME, to_unit
 
 if TYPE_CHECKING:
-    from .params import ParameterSet
+    from .params import Parameter, ParameterSet
 
 __all__ = [
     "TimeSpec",
@@ -151,9 +155,11 @@ class TimeSpec:
 
     Parameters
     ----------
-    t0 : str
+    t0 : str or None
         The axis origin: a naive-UTC ISO string (``ParamKind.DATETIME``
         normalized form) -- the time of the first on-disk sequence.
+        ``None`` or blank means no epoch: the axis then carries elapsed
+        time only (:attr:`TimeAxis.absolute` is False).
     scale : {'linear', 'geometric', 'explicit', 'table'}
         Which formula maps a sequence number to elapsed time past
         ``t0`` (module docstring).
@@ -176,7 +182,7 @@ class TimeSpec:
         class time unit (``FNORMT`` for MAS/POT3D, ``h`` otherwise).
     """
 
-    t0: str
+    t0: str | None
     scale: str
     dt: u.Quantity | None
     ratio: float
@@ -191,15 +197,33 @@ class TimeAxis:
     ``sequences[i]`` (an on-disk sequence number) maps to ``mjd[i]``
     (its Modified Julian Date, UTC) -- ``mjd`` strictly increasing.
 
+    Parameters
+    ----------
+    sequences : tuple of int
+        The on-disk sequence numbers.
+    mjd : tuple of float
+        The Modified Julian Date of each sequence.
+    elapsed : tuple of float, optional
+        The per-sequence elapsed time in days (past the first on-disk
+        sequence for the linear/geometric/explicit scales, the
+        listing's absolute code time for table).  ``None`` derives it
+        as ``mjd[i] - mjd[0]``.
+    absolute : bool
+        True when ``mjd`` is anchored at a real epoch.  When False,
+        ``mjd`` equals ``elapsed`` (epoch MJD 0) and must never be
+        shown as a date.
+
     Raises
     ------
     ValidationError
-        If ``sequences`` and ``mjd`` differ in length, or ``mjd`` is
-        not strictly increasing.
+        If ``sequences``, ``mjd`` and ``elapsed`` differ in length, or
+        ``mjd`` or ``elapsed`` is not strictly increasing.
     """
 
     sequences: tuple[int, ...]
     mjd: tuple[float, ...]
+    elapsed: tuple[float, ...] | None = None
+    absolute: bool = True
 
     def __post_init__(self) -> None:
         if len(self.sequences) != len(self.mjd):
@@ -213,24 +237,50 @@ class TimeAxis:
             b > a for a, b in zip(self.mjd, self.mjd[1:])
         ):
             raise ValidationError("TimeAxis: mjd must be strictly increasing")
+        if self.elapsed is None:
+            first = self.mjd[0]
+            object.__setattr__(
+                self, "elapsed", tuple(value - first for value in self.mjd)
+            )
+        elif len(self.elapsed) != len(self.mjd):
+            raise ValidationError(
+                "TimeAxis: elapsed and mjd must have the same length; "
+                f"got {len(self.elapsed)} and {len(self.mjd)}"
+            )
+        elif len(self.elapsed) > 1 and not all(
+            b > a for a, b in zip(self.elapsed, self.elapsed[1:])
+        ):
+            raise ValidationError("TimeAxis: elapsed must be strictly increasing")
 
     @property
     def n(self) -> int:
         """The number of sequences on this axis."""
         return len(self.sequences)
 
+    @staticmethod
+    def _nearest_position(values: Sequence[float], x: float) -> int:
+        """The position in the increasing ``values`` nearest ``x``
+        (ties -> the lower one), clamped to the ends."""
+        n = len(values)
+        if n == 1:
+            return 0
+        pos = bisect.bisect_left(values, x)
+        if pos <= 0:
+            return 0
+        if pos >= n:
+            return n - 1
+        before, after = values[pos - 1], values[pos]
+        return pos - 1 if (x - before) <= (after - x) else pos
+
     def index_of(self, mjd: float) -> int:
         """The axis position (0-based, into :attr:`sequences`/
         :attr:`mjd`) nearest ``mjd``, clamped to ``[0, n - 1]``."""
-        if self.n == 1:
-            return 0
-        pos = bisect.bisect_left(self.mjd, mjd)
-        if pos <= 0:
-            return 0
-        if pos >= self.n:
-            return self.n - 1
-        before, after = self.mjd[pos - 1], self.mjd[pos]
-        return pos - 1 if (mjd - before) <= (after - mjd) else pos
+        return self._nearest_position(self.mjd, mjd)
+
+    def index_of_elapsed(self, days: float) -> int:
+        """The axis position nearest the elapsed time ``days``
+        (:attr:`elapsed`), clamped to ``[0, n - 1]``."""
+        return self._nearest_position(self.elapsed, days)  # type: ignore[arg-type]
 
     def snap_sequence(self, seq: int) -> int:
         """The on-disk sequence number nearest ``seq`` (ties -> the
@@ -298,20 +348,26 @@ class TimeStepNote:
         File basenames, one per quantity at the selected sequence.
     sequence : int
         The selected on-disk sequence number.
-    iso : str
-        The selected sequence's naive-UTC ISO time.
+    iso : str or None
+        The selected sequence's naive-UTC ISO time (``None`` on an axis
+        with no epoch).
+    elapsed : str, optional
+        The selected sequence's elapsed time as display text, e.g.
+        ``t = 12.5 FNORMT``.
     """
 
     files: tuple[str, ...]
     sequence: int
-    iso: str
+    iso: str | None
+    elapsed: str | None = None
 
     def caption(self) -> str:
         """The full one-line description, e.g.
-        ``br002045.h5, bt002045.h5 · seq 2045 · 2024-03-29T14:00``."""
-        return f"{', '.join(self.files)} · seq {self.sequence} · {self.iso}".rstrip(
-            " ·"
-        )
+        ``br002045.h5, bt002045.h5 · seq 2045 · 2024-03-29T14:00``
+        (the ISO time, then the elapsed time, whichever are present)."""
+        parts = [f"{', '.join(self.files)}", f"seq {self.sequence}"]
+        parts.extend(text for text in (self.iso, self.elapsed) if text)
+        return " · ".join(parts)
 
     def short(self) -> str:
         """The compact tag for a node-card caption: ``#2045``."""
@@ -366,14 +422,12 @@ def from_spec(
         (explicit), or a fileset sequence missing from ``table``
         (table, naming up to 5 missing sequences).
     """
-    t0_mjd = mjd_from_iso(spec.t0)
     first = sequences[0] if sequences else 0
     scale = spec.scale
     if scale == "linear":
         dt = spec.dt if spec.dt is not None else u.Quantity(0.0, spec.default_unit)
-        mjd = tuple(
-            t0_mjd + to_unit((seq - first) * dt, u.day).value
-            for seq in sequences
+        elapsed = tuple(
+            float(to_unit((seq - first) * dt, u.day).value) for seq in sequences
         )
     elif scale == "geometric":
         dt = spec.dt if spec.dt is not None else u.Quantity(0.0, spec.default_unit)
@@ -381,9 +435,9 @@ def from_spec(
         values = []
         for seq in sequences:
             k = seq - first
-            elapsed = dt * k if ratio == 1.0 else dt * (ratio**k - 1) / (ratio - 1)
-            values.append(t0_mjd + to_unit(elapsed, u.day).value)
-        mjd = tuple(values)
+            span = dt * k if ratio == 1.0 else dt * (ratio**k - 1) / (ratio - 1)
+            values.append(float(to_unit(span, u.day).value))
+        elapsed = tuple(values)
     elif scale == "explicit":
         parsed = [_parse_delta(text, spec.default_unit) for text in spec.deltas]
         max_k = max((seq - first for seq in sequences), default=0)
@@ -397,9 +451,8 @@ def from_spec(
         for delta in parsed:
             running = running + delta
             cumulative.append(running)
-        mjd = tuple(
-            t0_mjd + to_unit(cumulative[seq - first], u.day).value
-            for seq in sequences
+        elapsed = tuple(
+            float(to_unit(cumulative[seq - first], u.day).value) for seq in sequences
         )
     elif scale == "table":
         listing = table or {}
@@ -411,60 +464,121 @@ def from_spec(
                 f"table sequence_scale: no listing row for sequence(s) "
                 f"{shown}{more}"
             )
-        mjd = tuple(
-            t0_mjd + to_unit(listing[seq] * MAS_TIME, u.day).value for seq in sequences
+        elapsed = tuple(
+            float(to_unit(listing[seq] * MAS_TIME, u.day).value) for seq in sequences
         )
     else:
         raise ValidationError(f"unknown sequence_scale {scale!r}")
-    return TimeAxis(tuple(sequences), mjd)
+    if spec.t0:
+        t0_mjd = mjd_from_iso(spec.t0)
+        return TimeAxis(
+            tuple(sequences),
+            tuple(t0_mjd + value for value in elapsed),
+            elapsed,
+            True,
+        )
+    return TimeAxis(tuple(sequences), elapsed, elapsed, False)
+
+
+def _time_value_unit(param: Parameter) -> str:
+    """The current unit of the ``time_value`` row (its first declared
+    choice while none is set)."""
+    if param.unit:
+        return param.unit
+    return param.unit_choices[0]
 
 
 def set_time_param_domains(params: ParameterSet, axis: TimeAxis) -> None:
-    """Derive a node's ``time_index`` and ``time`` rows from a shared
-    time axis: ``time_index`` is bounded to the first..last on-disk
-    sequence (derived: the first), ``time`` to the first/last ISO
-    timestamp (derived: the first).  ``params`` is the node's
-    parameter set."""
+    """Derive a node's step rows from a shared time axis:
+    ``time_index`` is bounded to the first..last on-disk sequence
+    (derived: the first); ``time`` to the first/last ISO timestamp
+    (derived: the first) -- both cleared while the axis has no epoch;
+    ``time_value`` (when the node carries it) to the first/last elapsed
+    time in its current unit (derived: the first).  ``params`` is the
+    node's parameter set."""
     index_param = params["time_index"]
     index_param.set_bounds(axis.sequences[0], axis.sequences[-1])
     index_param.set_derived(axis.sequences[0])
-    first_iso = iso_from_mjd(axis.mjd[0])
-    last_iso = iso_from_mjd(axis.mjd[-1])
     time_param = params["time"]
-    time_param.set_bounds(first_iso, last_iso)
-    time_param.set_derived(first_iso)
+    if axis.absolute:
+        first_iso = iso_from_mjd(axis.mjd[0])
+        last_iso = iso_from_mjd(axis.mjd[-1])
+        time_param.set_bounds(first_iso, last_iso)
+        time_param.set_derived(first_iso)
+    else:
+        time_param.set_bounds(None, None)
+        time_param.set_derived(None)
+    if "time_value" in params:
+        value_param = params["time_value"]
+        unit = _time_value_unit(value_param)
+        first, last = (
+            float(to_unit(u.Quantity(days, u.day), unit).value)
+            for days in (axis.elapsed[0], axis.elapsed[-1])  # type: ignore[index]
+        )
+        value_param.set_bounds(first, last)
+        value_param.set_derived(first)
 
 
-def step_note(axis: TimeAxis, files: Sequence[str], sequence: int) -> TimeStepNote:
+def step_note(
+    axis: TimeAxis,
+    files: Sequence[str],
+    sequence: int,
+    *,
+    unit: str | None = None,
+) -> TimeStepNote:
     """The :class:`TimeStepNote` for ``sequence`` (an on-disk number on
-    ``axis``) read from ``files``."""
+    ``axis``) read from ``files``: the ISO time when the axis has an
+    epoch, and the elapsed time as ``t = <value> <unit>`` (``unit`` an
+    astropy unit string; ``None`` -> days) when it does not."""
+    pos = axis.sequences.index(sequence)
+    iso = iso_from_mjd(axis.mjd[pos]) if axis.absolute else None
+    elapsed = None
+    if not axis.absolute:
+        target = unit or "d"
+        days = u.Quantity(axis.elapsed[pos], u.day)  # type: ignore[index]
+        value = float(to_unit(days, target).value)
+        elapsed = f"t = {value:g} {target}"
     return TimeStepNote(
-        files=tuple(files),
-        sequence=sequence,
-        iso=iso_from_mjd(axis.mjd[axis.sequences.index(sequence)]),
+        files=tuple(files), sequence=sequence, iso=iso, elapsed=elapsed
     )
 
 
 def select_sequence(
-    axis: TimeAxis, *, mode: str, index: int | None, iso: str | None
+    axis: TimeAxis,
+    *,
+    mode: str,
+    index: int | None,
+    iso: str | None,
+    elapsed: float | None = None,
 ) -> int:
     """The one on-disk sequence a directory-set reader selects.
 
     ``mode='index'``: a blank ``index`` selects the first on-disk
     sequence; otherwise ``index`` snaps to the nearest on-disk sequence
-    (ties to the lower one).  ``mode='value'``: the on-disk sequence
-    nearest the ISO time ``iso``.
+    (ties to the lower one).  ``mode='value'`` (By Date): the on-disk
+    sequence nearest the ISO time ``iso``; needs an axis with an epoch.
+    ``mode='elapsed'`` (By Time): the on-disk sequence nearest the
+    elapsed time ``elapsed`` (days).
 
     Raises
     ------
     ValueError
-        ``index`` outside the first..last on-disk sequence, or a blank
-        ``iso`` in value mode.
+        ``index`` outside the first..last on-disk sequence, a blank
+        ``iso`` in value mode, a value mode on an axis with no epoch, or
+        a blank ``elapsed`` in elapsed mode.
     """
     if mode == "value":
+        if not axis.absolute:
+            raise ValueError("t0 is blank — set t0 for By Date, or use By Time")
         if not iso:
             raise ValueError("time is blank and no derived default is available")
         return axis.nearest(mjd_from_iso(iso)).index
+    if mode == "elapsed":
+        if elapsed is None:
+            raise ValueError(
+                "time_value is blank and no derived default is available"
+            )
+        return axis.sequences[axis.index_of_elapsed(elapsed)]
     if index is None:
         return axis.sequences[0]
     try:

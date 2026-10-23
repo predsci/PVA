@@ -794,6 +794,43 @@ class TestDirectorySetRoundTrip:
             for edge in loaded.data_edges()
         )
 
+    def test_reader_time_value_row_and_exposed_port_round_trip(
+        self, tmp_path: Path
+    ) -> None:
+        from _pva.base.nodes.readers import MASFileNode
+
+        graph = Graph()
+        reader = MASFileNode()
+        reader.params.set("source", "directory")
+        reader.params.set("directory", str(tmp_path))
+        reader.params.set("pattern", "{var}{seq:06d}.h5")
+        reader.params.set("quantities", [{"name": "br"}])
+        reader.params.set("time_mode", "elapsed")
+        reader.params.set("time_value", 7.5)
+        reader.params["time_value"].set_unit("h")
+        number = NumberNode()
+        number.params.set("value", 3.0)
+        graph.add_node(reader)
+        graph.add_node(number)
+        graph.expose_port(reader.id, "time_value")
+        graph.connect(number.id, reader.id, "time_value")
+
+        target = save_session(graph, tmp_path / "case")
+        loaded = load_session(target)
+
+        loaded_reader = loaded.node(reader.id)
+        assert loaded_reader.params["time_mode"].value == "elapsed"
+        assert loaded_reader.params["time_value"].value == 7.5
+        assert loaded_reader.params["time_value"].unit == "h"
+        assert loaded_reader.params["t0"].is_blank
+        assert "time_value" in loaded_reader.exposed_ports
+        assert any(
+            edge.src == number.id
+            and edge.dst == reader.id
+            and edge.port == "time_value"
+            for edge in loaded.data_edges()
+        )
+
     def test_datetime_node_round_trips(self, tmp_path: Path) -> None:
         from _pva.base import NODE_REGISTRY
 
