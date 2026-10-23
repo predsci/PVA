@@ -1,4 +1,4 @@
-version: 1.6.0
+version: 1.7.0
 nodes:
 - id: 0
   type: XYZ Plotter
@@ -50,11 +50,12 @@ nodes:
   title: From Mesh
   position: [960, 60]
 - id: 7
-  type: Trace Forward & Backward
-  title: Trace Forward & Backward
+  type: Trace Domain
+  title: Trace Domain
   position: [1260, 60]
   exposed: [lps]
   params:
+    direction: both
     values: polarity
 - id: 8
   type: Plot
@@ -83,11 +84,12 @@ nodes:
   title: Spherical Wedge
   position: [960, 300]
 - id: 11
-  type: Trace Forward & Backward
-  title: Trace Forward & Backward
+  type: Trace Domain
+  title: Trace Domain
   position: [1260, 300]
   exposed: [lps]
   params:
+    direction: both
     values: polarity
 - id: 12
   type: Plot
@@ -116,11 +118,12 @@ nodes:
   title: Cartesian Grid
   position: [960, 540]
 - id: 15
-  type: Trace Forward & Backward
-  title: Trace Forward & Backward
+  type: Trace Domain
+  title: Trace Domain
   position: [1260, 540]
   exposed: [lps]
   params:
+    direction: both
     values: polarity
 - id: 16
   type: Plot

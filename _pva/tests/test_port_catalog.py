@@ -317,9 +317,9 @@ class TestShadowedParamsHaveNoOwnDrivePort:
         assert "scale" in node.port_catalog()
 
     def test_tracer_n_and_r(self):
-        from _pva.base.nodes.materializers import TraceForwardNode
+        from _pva.base.nodes.materializers import TraceDomainNode
 
-        node = TraceForwardNode()
+        node = TraceDomainNode()
         catalog = node.port_catalog()
         assert "n" not in catalog
         assert "r" not in catalog

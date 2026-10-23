@@ -308,7 +308,7 @@ class TestStockGroups:
             "MASFileNode",
             "MASFileNode",
             "TracerNode",
-            f"Trace{direction}Node",
+            "TraceDomainNode",
             "PlotNode",
         ]
         assert [n.title for n in nodes[:3]] == [
@@ -319,6 +319,7 @@ class TestStockGroups:
         # The coronal trace ships polarity line values and the Plot's
         # matching polarity coloring (PlotNode.evaluate requires both).
         # Forward launches at the inner boundary.
+        assert nodes[4].params["direction"].value == "forward"
         assert nodes[4].params["r"].value == 1.0
         assert nodes[4].params["values"].value == "polarity"
         # The polarity boundaries are never pinned: they derive from the
@@ -1179,6 +1180,27 @@ class TestTemplateGroupsFromDoc:
 # ---------------------------------------------------------------------------
 # Template notes (SCHEMA, "Notes")
 # ---------------------------------------------------------------------------
+
+
+class TestLegacyTraceTemplate:
+    def test_trace_forward_instantiates_trace_domain(self):
+        from _pva.base.nodes.materializers import TraceDomainNode
+
+        doc = {
+            "version": TEMPLATE_VERSION,
+            "name": "T",
+            "nodes": [
+                {"type": "Trace Forward", "title": "Trace Forward", "position": [0, 0]}
+            ],
+            "edges": [],
+            "groups": [],
+            "notes": [],
+        }
+        template = template_from_doc(doc)
+        assert template.nodes[0].type == "Trace Domain"
+        (node,), _edges, _groups = instantiate_template(template)
+        assert isinstance(node, TraceDomainNode)
+        assert node.params["direction"].value == "forward"
 
 
 class TestTemplateNotes:

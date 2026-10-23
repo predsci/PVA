@@ -32,7 +32,7 @@ from _pva.base.nodes.abc import (
 from _pva.base.nodes.materializers import (
     ReadNode,
     SpacecraftReadNode,
-    TraceForwardNode,
+    TraceDomainNode,
     launch_points_from,
 )
 from _pva.base.nodes.snapshot import SnapshotNode
@@ -1519,7 +1519,7 @@ def tracer_rig(rig: Rig, tmp_path: Path) -> TracerNode:
 class TestMaterializerFlow:
     def test_trace_runs_on_demand(self, rig: Rig, tmp_path: Path, fake_tracer) -> None:
         tracer = tracer_rig(rig, tmp_path)
-        trace = TraceForwardNode()
+        trace = TraceDomainNode()
         rig.model.add_node(trace)
         rig.model.connect(tracer.id, trace.id, "tracer")
         trace.params.set("n", 4)
@@ -1536,7 +1536,7 @@ class TestMaterializerFlow:
         self, rig: Rig, tmp_path: Path, fake_tracer
     ) -> None:
         tracer = tracer_rig(rig, tmp_path)
-        trace = TraceForwardNode()
+        trace = TraceDomainNode()
         rig.model.add_node(trace)
         rig.model.connect(tracer.id, trace.id, "tracer")
         trace.params.set("n", 4)
@@ -1552,7 +1552,7 @@ class TestMaterializerFlow:
         self, rig: Rig, tmp_path: Path, fake_tracer
     ) -> None:
         tracer = tracer_rig(rig, tmp_path)
-        trace = TraceForwardNode()
+        trace = TraceDomainNode()
         rig.model.add_node(trace)
         rig.model.connect(tracer.id, trace.id, "tracer")
         trace.params.set("n", 4)

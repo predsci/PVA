@@ -84,9 +84,9 @@ __all__ = [
 #: The mapfl engine's own defaults (the passthrough seed; read-only).
 MAPFL_DEFAULTS: Mapping[str, Any] = DEFAULT_PARAMS
 
-#: The materialization routines this engine serves — one per Tracer
-#: materializer node (Trace Forward / Trace Backward / Trace Forward &
-#: Backward).
+#: The materialization routines this engine serves — one per
+#: direction of the Trace Domain materializer (forward / backward /
+#: forward & backward).
 ROUTINES: tuple[str, str, str] = ("trace_fwd", "trace_bwd", "trace_fbwd")
 
 

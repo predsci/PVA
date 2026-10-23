@@ -349,9 +349,9 @@ class TestPickMeshWiring:
         self._connects(AccumulatorNode(), "x")
 
     def test_connects_to_trace_lps(self):
-        from _pva.base.nodes.materializers import TraceForwardNode
+        from _pva.base.nodes.materializers import TraceDomainNode
 
-        self._connects(TraceForwardNode(), "lps")
+        self._connects(TraceDomainNode(), "lps")
 
     def test_connects_to_plot_in(self):
         from _pva.base.nodes.leaves import PlotNode

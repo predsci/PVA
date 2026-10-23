@@ -1464,7 +1464,7 @@ class TestPortShadowing:
     def test_remove_source_node_reenables(self):
         # Deleting the producer node (not just the edge) must release
         # the shadowing too -- otherwise n stays grayed out and
-        # unforwarded for good (Trace Forward's n/r after removing the
+        # unforwarded for good (Trace Domain's n/r after removing the
         # launch-points source).
         graph = Graph()
         s, node = NumberSource(), Shadowed()

@@ -37,7 +37,7 @@ group is something the user does afterward, in the file system.
 
 File format (``.pyvt``, plain YAML, key order canonical)::
 
-    version: 1.6.0
+    version: 1.7.0
     name: MAS Reader
     nodes:
       - type: File
@@ -131,6 +131,7 @@ from .session import (
     INTEGER_TWINS,
     TWIN_INTEGERS,
     ensure_plain,
+    legacy_type,
     node_recipe,
     restore_cache_policy,
     restore_display_units,
@@ -637,6 +638,7 @@ def _checked_template_node(entry: Any, index: int, source: str) -> TemplateNode:
     params = entry.get("params")
     if params is not None and not isinstance(params, dict):
         raise SessionError(f"{source}: node[{index}] 'params' must be a mapping")
+    type_name, params = legacy_type(type_name, params)
     locks = entry.get("locks", [])
     if not isinstance(locks, list) or not all(isinstance(name, str) for name in locks):
         raise SessionError(f"{source}: node[{index}] 'locks' must be a list of strings")

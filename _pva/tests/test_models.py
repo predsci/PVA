@@ -1696,7 +1696,7 @@ class TestParameterSetModelRefreshStructure:
     def test_emits_when_enabled_set_changed(self) -> None:
         # Port shadowing flips Parameter.enabled with no edit of its
         # own; the pane must rebuild so the grayed rows come back
-        # (Trace Forward's n/r after deleting the lps edge).
+        # (Trace Domain's n/r after deleting the lps edge).
         params = make_params()
         model = ParameterSetModel(params, lambda: ("count", "mode"))
         model.subscribe()

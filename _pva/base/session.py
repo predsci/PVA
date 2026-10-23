@@ -8,7 +8,7 @@ hand-editable.
 
 Document structure (top-level key order is canonical)::
 
-    version: 1.6.0
+    version: 1.7.0
     nodes:            # sorted by id
       - id: 3
         type: File            # registered type name
@@ -198,6 +198,30 @@ INTEGER_TWINS: dict[str, str] = {
     "Integer Vector": "Vector",
 }
 TWIN_INTEGERS: dict[str, str] = {twin: name for name, twin in INTEGER_TWINS.items()}
+
+#: Retired node type names an older file may carry -> the current type
+#: plus the params that reproduce it (see :func:`legacy_type`).
+LEGACY_TYPES: dict[str, tuple[str, dict[str, Any]]] = {
+    "Trace Forward": ("Trace Domain", {"direction": "forward"}),
+    "Trace Backward": ("Trace Domain", {"direction": "backward"}),
+    "Trace Forward & Backward": ("Trace Domain", {"direction": "both"}),
+}
+
+
+def legacy_type(
+    type_name: str, params: dict[str, Any] | None
+) -> tuple[str, dict[str, Any] | None]:
+    """Map a retired type name onto its current type and params.
+
+    The saved ``params`` win over the preset (an older file never stored
+    the params the preset supplies); a current type name passes through
+    unchanged, ``params`` included.
+    """
+    legacy = LEGACY_TYPES.get(type_name)
+    if legacy is None or not (params is None or isinstance(params, dict)):
+        return (legacy[0] if legacy else type_name), params
+    current, preset = legacy
+    return current, {**preset, **(params or {})}
 
 #: The session-file extension (SCHEMA, "Session file").
 EXTENSION: str = ".pyv"
@@ -1355,6 +1379,7 @@ def _restore_node(entry: dict[str, Any], base_dir: Path) -> Node:
     type_name = entry["type"]
     if entry.get("dtype") == "integer":
         type_name = TWIN_INTEGERS.get(type_name, type_name)
+    type_name, saved_params = legacy_type(type_name, entry.get("params"))
     if type_name not in NODE_REGISTRY:
         raise SessionError(f"unknown node type {type_name!r} (node {node_id})")
     cls = NODE_REGISTRY.get(type_name).cls
@@ -1389,7 +1414,6 @@ def _restore_node(entry: dict[str, Any], base_dir: Path) -> Node:
     saved_cache_policy = entry.get("cache_policy")
     if saved_cache_policy is not None:
         restore_cache_policy(node, saved_cache_policy, node_id)
-    saved_params = entry.get("params")
     if saved_params is not None:
         restore_params(node, saved_params, node_id)
     restore_locks(node, entry.get("locks"), node_id)

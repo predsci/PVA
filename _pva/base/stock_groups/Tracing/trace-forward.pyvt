@@ -1,4 +1,4 @@
-version: 1.6.0
+version: 1.7.0
 name: Trace Forward
 nodes:
 - type: MAS File
@@ -29,11 +29,12 @@ nodes:
   title: Coronal Tracer
   position: [300, 120]
   ports: {inputs: left, outputs: right}
-- type: Trace Forward
-  title: Trace Forward
+- type: Trace Domain
+  title: Trace Domain
   position: [600, 120]
   ports: {inputs: left, outputs: bottom}
   params:
+    direction: forward
     r: {value: 1.0, unit: R_sun}
     values: polarity
 - type: Plot

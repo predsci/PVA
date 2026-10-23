@@ -22,7 +22,7 @@ from _pva.base.errors import EvaluationError, ValidationError
 from _pva.base.nodes.abc import Kind
 from _pva.base.nodes.accumulator import AccumulatorNode, payload_equal
 from _pva.base.nodes.leaves import PlotNode
-from _pva.base.nodes.materializers import TraceForwardNode
+from _pva.base.nodes.materializers import TraceDomainNode
 from _pva.base.nodes.plotter import PlotterNode
 from _pva.base.nodes.shapes import SphereNode
 from _pva.base.nodes.generators import TracerNode
@@ -634,7 +634,7 @@ class TestPersistentState:
 
 
 # ---------------------------------------------------------------------------
-# Golden loop: Plotter pick_point -> Accumulator(5) -> Trace Forward
+# Golden loop: Plotter pick_point -> Accumulator(5) -> Trace Domain
 # (stub tracer) -> Plot -> Plotter scene
 # ---------------------------------------------------------------------------
 
@@ -645,7 +645,7 @@ class TestGoldenLoop:
         plotter = PlotterNode()
         accumulator = AccumulatorNode()
         tracer = TracerNode()
-        trace = TraceForwardNode()
+        trace = TraceDomainNode()
         plot = PlotNode()
         for node in (plotter, accumulator, tracer, trace, plot):
             graph.add_node(node)

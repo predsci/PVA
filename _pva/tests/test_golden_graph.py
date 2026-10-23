@@ -9,7 +9,7 @@ RenderSpecs.  Scenarios:
    holding its own path) -> Read (method=index, r window) -> Log ->
    Plot;
 2. Tracer chain — Tracer over three MAS File nodes (FakeTracerMP) ->
-   Trace Forward -> Plot; edits rerun the trace (no frozen dicts);
+   Trace Domain -> Plot; edits rerun the trace (no frozen dicts);
 3. Dirty-propagation sanity on the reloaded reader graph.
 
 This module re-tests no unit behavior: it guards the *contracts between*
@@ -30,7 +30,7 @@ from _pva.base import Graph
 from _pva.base import NODE_REGISTRY
 from _pva.base.nodes.generators import TracerNode
 from _pva.base.nodes.readers import MASFileNode
-from _pva.base.nodes.materializers import ReadNode, TraceForwardNode
+from _pva.base.nodes.materializers import ReadNode, TraceDomainNode
 from _pva.base.nodes.leaves import PlotNode, RenderSpec
 from _pva.base.session import load_session, save_session
 from _pva.tests.helpers import MAS_F as F_MAS
@@ -160,7 +160,7 @@ def _build_array_graph():
 
 
 def _build_tracer_graph(field_paths: dict[str, Path]):
-    """Three Files -> Tracer (cubic_ override) -> Trace Forward (n=4)
+    """Three Files -> Tracer (cubic_ override) -> Trace Domain (n=4)
     -> Plot."""
     graph = Graph()
     tracer = TracerNode()
@@ -170,7 +170,8 @@ def _build_tracer_graph(field_paths: dict[str, Path]):
         graph.add_node(reader)
         graph.connect(reader.id, tracer.id, name)
     tracer.params.set("cubic_", True)  # mapfl passthrough on the Tracer
-    trace = TraceForwardNode()
+    trace = TraceDomainNode()
+    trace.params.set("direction", "forward")
     trace.params.set("n", 4)
     graph.add_node(trace)
     graph.connect(tracer.id, trace.id, "tracer")
@@ -259,7 +260,7 @@ class TestTracerRoundTrip:
         # The recipe survived intact: the trace node's own params and
         # the tracer's sparse mapfl override (Rule 7 — reload re-traces).
         copy = loaded.node(trace.id)
-        assert isinstance(copy, TraceForwardNode)
+        assert isinstance(copy, TraceDomainNode)
         assert copy.params["n"].value == 4
         tracer_copy = loaded.node(tracer.id)
         assert tracer_copy.params.is_changed("cubic_")

@@ -36,9 +36,7 @@ from _pva.base.nodes.abc import Kind, PrimitiveNode, kind_of
 from _pva.base.nodes.generators import TracerNode
 from _pva.base.nodes.materializers import (
     _POLARITY_ATOL,
-    TraceBackwardNode,
-    TraceBothNode,
-    TraceForwardNode,
+    TraceDomainNode,
     TraceMultiDomainNode,
 )
 from _pva.base.nodes.readers import MASFileNode
@@ -729,20 +727,22 @@ def _tracer_engine(paths) -> TracerEngine:
     return node.evaluate(_inputs(paths))
 
 
+def _forward_node() -> TraceDomainNode:
+    node = TraceDomainNode()
+    node.params.set("direction", "forward")
+    return node
+
+
 class TestTraceMaterializers:
     def test_registered(self):
-        for name, cls, routine in (
-            ("Trace Forward", TraceForwardNode, "trace_fwd"),
-            ("Trace Backward", TraceBackwardNode, "trace_bwd"),
-            ("Trace Forward & Backward", TraceBothNode, "trace_fbwd"),
-        ):
-            spec = NODE_REGISTRY.get(name)
-            assert spec.cls is cls
-            assert spec.family == "materializers"
-            assert routine == cls._ROUTINE
+        spec = NODE_REGISTRY.get("Trace Domain")
+        assert spec.cls is TraceDomainNode
+        assert spec.family == "materializers"
+        for old in ("Trace Forward", "Trace Backward", "Trace Forward & Backward"):
+            assert old not in NODE_REGISTRY
 
     def test_ports_and_lps_shadowing(self):
-        node = TraceForwardNode()
+        node = _forward_node()
         # "tracer" is the only fixed port; lps/r0/r1/buffer_size/atol
         # are all catalog-eligible now (SCHEMA § parameter ports) --
         # n/r are shadowed by "lps" so they grow none of their own.
@@ -760,7 +760,7 @@ class TestTraceMaterializers:
         assert not lps.accepts(Kind("dataset", "bogus"))
 
     def test_params_seeded_from_settings(self):
-        node = TraceForwardNode()
+        node = _forward_node()
         settings = get_settings()
         assert node.params["n"].value == settings.get("tracer.n")
         assert node.params["r"].value == settings.get("tracer.r")
@@ -775,7 +775,7 @@ class TestTraceMaterializers:
 
     def test_evaluate_traces_and_wraps_fieldlines(self, fake_tracer, paths):
         engine = _tracer_engine(paths)
-        node = TraceForwardNode()
+        node = _forward_node()
         node.params.set("n", 4)
         node.params.set("buffer_size", 500)
         payload = node.evaluate({"tracer": engine})
@@ -790,21 +790,32 @@ class TestTraceMaterializers:
         assert (direction, buffer) == ("f", 500)
         assert lps.shape == (3, 4)
 
-    def test_directions_route(self, fake_tracer, paths):
+    def test_default_direction_is_both(self):
+        node = TraceDomainNode()
+        assert node.params["direction"].value == "both"
+        assert tuple(node.params["direction"].choices) == (
+            "forward",
+            "backward",
+            "both",
+        )
+
+    @pytest.mark.parametrize(
+        ("direction", "routine"),
+        [("forward", "f"), ("backward", "b"), ("both", "fb")],
+    )
+    def test_direction_routes(self, fake_tracer, paths, direction, routine):
         engine = _tracer_engine(paths)
-        for cls, _direction in (
-            (TraceForwardNode, "f"),
-            (TraceBackwardNode, "b"),
-            (TraceBothNode, "fb"),
-        ):
-            node = cls()
-            node.params.set("n", 4)
-            node.evaluate({"tracer": engine})
-        assert [c[0] for c in fake_tracer.instances[0].calls] == ["f", "b", "fb"]
+        node = TraceDomainNode()
+        node.params.set("direction", direction)
+        node.params.set("n", 4)
+        node.evaluate({"tracer": engine})
+        calls = fake_tracer.instances[0].calls
+        assert [c[0] for c in calls] == [routine]
+        assert "direction" not in calls[0][3]
 
     def test_lps_payload_overrides_the_lattice(self, fake_tracer, paths):
         engine = _tracer_engine(paths)
-        node = TraceForwardNode()
+        node = _forward_node()
         node.params.set("n", 99)  # would be shadowed by the port
         pts = np.arange(12, dtype=np.float64).reshape(3, 4)
         node.evaluate({"tracer": engine, "lps": Array(pts)})
@@ -814,7 +825,7 @@ class TestTraceMaterializers:
         tracer = TracerNode()
         tracer.params.set("cubic_", True)
         engine = tracer.evaluate(_inputs(paths))
-        node = TraceForwardNode()
+        node = _forward_node()
         node.params.set("n", 4)
         node.evaluate({"tracer": engine})
         assert fake_tracer.instances[0].calls[0][3]["cubic_"] is True
@@ -822,19 +833,19 @@ class TestTraceMaterializers:
     def test_failure_wrapped_as_evaluation_error(self, fake_tracer, paths):
         engine = _tracer_engine(paths)
         fake_tracer.instances[0].fail_next = True
-        node = TraceForwardNode()
+        node = _forward_node()
         node.params.set("n", 4)
         with pytest.raises(EvaluationError, match="fortran says no"):
             node.evaluate({"tracer": engine})
 
     def test_missing_engine_raises(self, fake_tracer):
-        node = TraceForwardNode()
+        node = _forward_node()
         with pytest.raises(EvaluationError, match="TracerEngine"):
             node.evaluate({})
 
     def test_deterministic_rerun(self, fake_tracer, paths):
         engine = _tracer_engine(paths)
-        node = TraceForwardNode()
+        node = _forward_node()
         node.params.set("n", 4)
         a = node.evaluate({"tracer": engine})
         b = node.evaluate({"tracer": engine})
@@ -851,7 +862,7 @@ class TestTraceMaterializers:
         # the shadowed params (evaluate() alone does not).
         graph = Graph()
         tracer = TracerNode()
-        node = TraceForwardNode()
+        node = _forward_node()
         graph.add_node(tracer)
         graph.add_node(node)
         for name, path in paths.items():
@@ -874,7 +885,7 @@ class TestTraceMaterializers:
         # so it must already be dimensionless (PSI-convention numbers);
         # a unit-bearing Array is rejected with a clear error.
         engine = _tracer_engine(paths)
-        node = TraceForwardNode()
+        node = _forward_node()
         pts = np.arange(12, dtype=np.float64).reshape(3, 4) * u.km
         with pytest.raises(EvaluationError, match="dimensionless"):
             node.evaluate({"tracer": engine, "lps": Array(pts)})
@@ -956,9 +967,7 @@ class TestTraceMultiDomainNode:
 
 class TestTraceLineValues:
     _NODE_CLASSES = (
-        TraceForwardNode,
-        TraceBackwardNode,
-        TraceBothNode,
+        TraceDomainNode,
         TraceMultiDomainNode,
     )
 
@@ -1007,7 +1016,7 @@ class TestTraceLineValues:
 
     def test_refresh_domains_derives_boundary_radii(self, fake_tracer, paths):
         engine = _tracer_engine(paths)
-        node = TraceForwardNode()
+        node = _forward_node()
         node.refresh_domains({"tracer": engine})
         assert node.params["r0"].derived == pytest.approx(1.0)
         assert node.params["r1"].derived == pytest.approx(300.0)
@@ -1114,7 +1123,7 @@ class TestTraceLineValues:
 
     def test_values_length_single_domain(self, fake_tracer, paths):
         engine = _tracer_engine(paths)
-        node = TraceForwardNode()
+        node = _forward_node()
         node.params.set("n", 4)
         node.params.set("values", "length")
         payload = node.evaluate({"tracer": engine})
@@ -1160,7 +1169,7 @@ class TestTraceLineValues:
 
         monkeypatch.setattr(mapflpy_utils, "get_fieldline_polarity", fake_polarity)
         engine = _tracer_engine(paths)
-        node = TraceForwardNode()
+        node = _forward_node()
         node.params.set("n", 4)
         node.params.set("values", "polarity")
         node.refresh_domains({"tracer": engine})
@@ -1194,7 +1203,7 @@ class TestTraceLineValues:
 
         monkeypatch.setattr(mapflpy_utils, "get_fieldline_polarity", fake_polarity)
         engine = _tracer_engine(paths)
-        node = TraceForwardNode()
+        node = _forward_node()
         node.params.set("n", 4)
         node.params.set("values", "polarity")
         node.refresh_domains({"tracer": engine})
@@ -1206,7 +1215,7 @@ class TestTraceLineValues:
 
     def test_values_polarity_unresolved_boundaries_raises(self, fake_tracer, paths):
         engine = _tracer_engine(paths)
-        node = TraceForwardNode()
+        node = _forward_node()
         node.params.set("n", 4)
         node.params.set("values", "polarity")
         # No refresh_domains call: r0/r1 stay blank, no derived default.

@@ -1,4 +1,4 @@
-version: 1.6.0
+version: 1.7.0
 name: Pick Line
 nodes:
 - type: MAS File
@@ -25,10 +25,11 @@ nodes:
 - type: Tracer
   title: Tracer
   position: [340, 300]
-- type: Trace Forward & Backward
-  title: Trace Forward & Backward
+- type: Trace Domain
+  title: Trace Domain
   position: [620, 120]
   params:
+    direction: both
     values: polarity
 - type: Plot
   title: All lines

@@ -1,4 +1,4 @@
-version: 1.6.0
+version: 1.7.0
 name: Pick to Trace
 nodes:
 - type: MAS File
@@ -32,11 +32,12 @@ nodes:
     active: true
     picker: cell
     show_point: false
-- type: Trace Forward & Backward
-  title: Trace Forward & Backward
+- type: Trace Domain
+  title: Trace Domain
   position: [620, 0]
   exposed: [lps]
   params:
+    direction: both
     values: polarity
 - type: Plot
   title: Plot

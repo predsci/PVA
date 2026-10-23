@@ -359,7 +359,7 @@ bind("macro.edit", "Ctrl+Shift+M")
 #
 # No digits; none collide with the existing set (K, ⇧K, G, ⇧G, R, ⇧R, T, L,
 # P, ⇧C, ⇧N, ⇧P, ⌥⇧P, D, ⇧D, A, ⇧H, ⌥G, ⌥S, ⌥R, comma, brackets,
-# Return/Enter, Backspace, F, B, ⇧B, ⇧O, Delete, Preferences, M, ⇧M, the
+# Return/Enter, Backspace, F, ⇧O, Delete, Preferences, M, ⇧M, the
 # ⌘/⇧⌘ arrow nudge chords, the ⌥ arrow port-side chords).
 # Z/⇧Z are free too (Undo/Redo, bound above via StandardKey only).
 
@@ -370,9 +370,7 @@ bind(add_command("Slice"), "Ctrl+L")
 bind(add_command("Plot"), "Ctrl+P")
 bind(add_command("Camera"), "Ctrl+Shift+C")
 bind(add_command("Number"), "Ctrl+Shift+N")
-bind(add_command("Trace Forward"), "Ctrl+F")
-bind(add_command("Trace Backward"), "Ctrl+B")
-bind(add_command("Trace Forward & Backward"), "Ctrl+Shift+B")
+bind(add_command("Trace Domain"), "Ctrl+F")
 bind(add_command("Read"), "Ctrl+Shift+O")
 
 

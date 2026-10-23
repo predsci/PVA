@@ -90,9 +90,7 @@ class TestMenuTree:
         }
         assert set(gens["Tracer"]["actions"]) >= {
             "Tracer",
-            "Trace Forward",
-            "Trace Backward",
-            "Trace Forward & Backward",
+            "Trace Domain",
             "Trace Multi Domain",
         }
         assert set(gens["Spacecraft"]["actions"]) >= {
@@ -1752,20 +1750,20 @@ class TestAcceptorMenu:
         from _pva.views import build_acceptor_menu
 
         # 6 PRIORITY-order matches, capped to the first 4 -- "Read"
-        # sits after Trace Forward/Backward in PRIORITY, so it (and
-        # they) land in "More" once the cap is reached.
+        # sits after Trace Domain in PRIORITY, so it (and the matches
+        # after it) land in "More" once the cap is reached.
         matches = [
             ("MAS File", "path"),
             ("Custom 3D File", "path"),
             ("Tracer", "r"),
+            ("Trace Domain", "tracer"),
             ("Read", "reader"),
-            ("Trace Forward", "tracer"),
-            ("Trace Backward", "tracer"),
+            ("Extract", "reader"),
         ]
         menu = build_acceptor_menu(matches, NODE_REGISTRY, lambda t, p: None, cap=4)
         actions = menu.actions()
         labels = [a.text() for a in actions]
-        assert labels[:4] == ["MAS File", "Custom 3D File", "Tracer", "Trace Forward"]
+        assert labels[:4] == ["MAS File", "Custom 3D File", "Tracer", "Trace Domain"]
         assert actions[4].isSeparator()
         assert labels[5] == "More"
         assert actions[5].menu() is not None
@@ -1775,8 +1773,8 @@ class TestAcceptorMenu:
 
         matches = [
             ("MAS File", "path"),
-            ("Trace Forward", "tracer"),
-            ("Trace Backward", "tracer"),
+            ("Trace Domain", "tracer"),
+            ("Trace Multi Domain", "tracer"),
         ]
         menu = build_acceptor_menu(matches, NODE_REGISTRY, lambda t, p: None, cap=1)
         # Keep every intermediate QAction/QMenu bound to a named local
@@ -1800,7 +1798,7 @@ class TestAcceptorMenu:
                 tracer_action = action
         tracer_submenu = tracer_action.menu()
         labels = [a.text() for a in tracer_submenu.actions()]
-        assert set(labels) == {"Trace Forward", "Trace Backward"}
+        assert set(labels) == {"Trace Domain", "Trace Multi Domain"}
 
     def test_acceptor_menu_without_rest_has_no_more(self, offscreen_qapp):
         from _pva.views import build_acceptor_menu

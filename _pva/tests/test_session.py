@@ -858,11 +858,11 @@ class TestDirectorySetRoundTrip:
 class TestShadowedParamsPersist:
     def test_shadowed_n_r_survive_save_load(self, tmp_path: Path) -> None:
         from _pva.base.nodes.generators import TracerNode
-        from _pva.base.nodes.materializers import TraceForwardNode
+        from _pva.base.nodes.materializers import TraceDomainNode
 
         graph = Graph()
         tracer = TracerNode()
-        trace = TraceForwardNode()
+        trace = TraceDomainNode()
         lps = _array_node("1 2 3")
         graph.add_node(tracer)
         graph.add_node(trace)
@@ -887,6 +887,62 @@ class TestShadowedParamsPersist:
         assert loaded_trace.params["n"].enabled
         assert loaded_trace.params["n"].value == 250
         assert loaded_trace.params["r"].value == 2.5
+
+
+class TestLegacyTraceTypes:
+    def _write(self, tmp_path: Path) -> Path:
+        nodes = []
+        for index, (old, extra) in enumerate(
+            (
+                ("Trace Forward", {}),
+                ("Trace Backward", {"n": 7}),
+                ("Trace Forward & Backward", {}),
+            )
+        ):
+            nodes.append(
+                {
+                    "id": index + 1,
+                    "type": old,
+                    "title": old,
+                    "position": [0.0, 120.0 * index],
+                    "params": extra,
+                }
+            )
+        doc = {
+            "version": FORMAT_VERSION,
+            "nodes": nodes,
+            "edges": [],
+            "groups": [],
+            "notes": [],
+        }
+        path = tmp_path / "legacy.pyv"
+        path.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        return path
+
+    def test_old_type_names_load_as_trace_domain(self, tmp_path: Path) -> None:
+        from _pva.base.nodes.materializers import TraceDomainNode
+
+        loaded = load_session(self._write(tmp_path))
+        nodes = [loaded.node(i) for i in (1, 2, 3)]
+        assert all(isinstance(node, TraceDomainNode) for node in nodes)
+        assert [node.params["direction"].value for node in nodes] == [
+            "forward",
+            "backward",
+            "both",
+        ]
+        assert nodes[1].params["n"].value == 7
+
+    def test_saved_trace_domain_writes_current_type(self, tmp_path: Path) -> None:
+        loaded = load_session(self._write(tmp_path))
+        target = save_session(loaded, tmp_path / "again")
+        doc = yaml.safe_load(target.read_text(encoding="utf-8"))
+        assert {entry["type"] for entry in doc["nodes"]} == {"Trace Domain"}
+        reloaded = load_session(target)
+        assert [reloaded.node(i).params["direction"].value for i in (1, 2, 3)] == [
+            "forward",
+            "backward",
+            "both",
+        ]
 
 
 # ---------------------------------------------------------------------------

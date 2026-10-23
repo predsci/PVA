@@ -2245,14 +2245,14 @@ class TestParameterPanePortCaptions:
         from PySide6.QtWidgets import QLabel
 
         from _pva.base import Graph
-        from _pva.base.nodes.materializers import TraceBothNode
+        from _pva.base.nodes.materializers import TraceDomainNode
         from _pva.base.nodes.primitives import LinspaceNode
         from _pva.models.params import ParameterSetModel
         from _pva.views.panes import ParameterPane
 
         graph = Graph()
         src = LinspaceNode()
-        trace = TraceBothNode()
+        trace = TraceDomainNode()
         graph.add_node(src)
         graph.add_node(trace)
 
@@ -2365,11 +2365,11 @@ class TestParameterPanePortToggle:
     ) -> None:
         from PySide6.QtWidgets import QLabel
 
-        from _pva.base.nodes.materializers import TraceBothNode
+        from _pva.base.nodes.materializers import TraceDomainNode
         from _pva.models.params import ParameterSetModel
         from _pva.views.panes import ParameterPane
 
-        node = TraceBothNode()
+        node = TraceDomainNode()
         model = ParameterSetModel(node.params, node.visible_params, node.port_groups)
         pane = ParameterPane()
         pane.show_node(node.id, node.title, model)

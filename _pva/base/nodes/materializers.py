@@ -21,14 +21,14 @@ primitive(array) | dataset(stack)``)
 
 Tracer materializers (``[tracer: generator(tracer), lps?] ->
 dataset(stack)``)
-    - **Trace Forward** / **Trace Backward** / **Trace Forward &
-      Backward** — one trace per launch point, yielding a `FieldLines`
-      stack.  ``lps`` optionally supplies explicit launch points (a
-      bare ``(3, N)`` array, any point stack — picked points,
-      field-line endpoints — or a grid, meshgridded and raveled to its
-      full point lattice); when
-      unconnected, a deterministic Fibonacci lattice is generated from
-      the ``n`` / ``r`` parameters (which the port shadows).
+    - **Trace Domain** — one trace per launch point, yielding a
+      `FieldLines` stack; ``direction`` picks forward, backward, or both
+      (joined per launch point).  ``lps`` optionally supplies explicit
+      launch points (a bare ``(3, N)`` array, any point stack — picked
+      points, field-line endpoints — or a grid, meshgridded and raveled
+      to its full point lattice); when unconnected, a deterministic
+      Fibonacci lattice is generated from the ``n`` / ``r`` parameters
+      (which the port shadows).
     - **Trace Multi Domain** — ``[cor, hel: generator(tracer), lps?]``:
       inter-domain tracing over **two wired Tracer generators** (one
       per domain), joined at ``r_interface``
@@ -86,9 +86,7 @@ from .abc import Kind, MaterializerNode, Port
 
 __all__ = [
     "ReadNode",
-    "TraceForwardNode",
-    "TraceBackwardNode",
-    "TraceBothNode",
+    "TraceDomainNode",
     "TraceMultiDomainNode",
     "SpacecraftReadNode",
 ]
@@ -822,7 +820,7 @@ def _broadcast(values: np.ndarray, n_points: int) -> np.ndarray:
 
 class _TraceLaunchMixin:
     """Shared launch-point kwargs assembly and line-values selection for
-    the trace materializers (``_TraceNodeBase`` and
+    the trace materializers (``TraceDomainNode`` and
     ``TraceMultiDomainNode``).
 
     A connected ``lps`` port already shadows (disables) the ``n`` / ``r``
@@ -920,8 +918,16 @@ class _TraceLaunchMixin:
         return {"polarity": _broadcast(polarity, n_points)}
 
 
-class _TraceNodeBase(_TraceLaunchMixin, MaterializerNode):
-    """Shared single-domain trace implementation."""
+@register_node(
+    family="materializers",
+    icon="mdi.arrow-up-down-bold",
+    menu_path=("Generators", "Tracer"),
+    name="Trace Domain",
+)
+class TraceDomainNode(_TraceLaunchMixin, MaterializerNode):
+    """``[tracer, lps?] -> dataset(stack)`` — trace along the field,
+    against it, or both ways (joined per launch point), per the
+    ``direction`` param."""
 
     __slots__ = ("_used_files",)
 
@@ -935,8 +941,12 @@ class _TraceNodeBase(_TraceLaunchMixin, MaterializerNode):
         """The wired Tracer's field files from the last evaluation."""
         return self._used_files
 
-    #: The engine routine this node runs.
-    _ROUTINE: ClassVar[str] = "trace_fwd"
+    #: The engine routine each ``direction`` runs.
+    _ROUTINES: ClassVar[dict[str, str]] = {
+        "forward": "trace_fwd",
+        "backward": "trace_bwd",
+        "both": "trace_fbwd",
+    }
 
     def declare_ports(self) -> Iterable[Port]:
         return (
@@ -949,7 +959,30 @@ class _TraceNodeBase(_TraceLaunchMixin, MaterializerNode):
         )
 
     def declare_params(self) -> ParameterSet:
-        return ParameterSet(tuple(_trace_params()))
+        return ParameterSet(
+            (
+                Parameter(
+                    "direction",
+                    ParamKind.CHOICE,
+                    "both",
+                    choices=["forward", "backward", "both"],
+                    choice_labels={
+                        "forward": "Forward",
+                        "backward": "Backward",
+                        "both": "Forward & Backward",
+                    },
+                    label="Direction",
+                ),
+                *_trace_params(),
+            )
+        )
+
+    def _launch_kwargs(self, inputs: dict[str, object]) -> dict[str, Any]:
+        """The shared launch kwargs minus ``direction`` (it picks the
+        routine; the engine call does not take it)."""
+        kwargs = super()._launch_kwargs(inputs)
+        kwargs.pop("direction", None)
+        return kwargs
 
     def output_kind(self) -> Kind:
         return Kind("dataset", "stack")
@@ -971,58 +1004,16 @@ class _TraceNodeBase(_TraceLaunchMixin, MaterializerNode):
         self._used_files = ()
         engine = self.require_engine(inputs, "tracer", TracerEngine)
         self._used_files = engine_files(engine)
+        routine = self._ROUTINES[self.params["direction"].value or "both"]
         kwargs = self._launch_kwargs(inputs)
         result = self.run_engine(
-            functools.partial(engine.call, self._ROUTINE),
-            f"trace routine {self._ROUTINE!r}",
+            functools.partial(engine.call, routine),
+            f"trace routine {routine!r}",
             **kwargs,
         )
         return FieldLines.from_bundle(
             result.bundle, self._line_values(result, engine.paths[0])
         )
-
-
-@register_node(
-    family="materializers",
-    icon="mdi.arrow-up-bold",
-    menu_path=("Generators", "Tracer"),
-    name="Trace Forward",
-)
-class TraceForwardNode(_TraceNodeBase):
-    """``[tracer, lps?] -> dataset(stack)`` — trace along the field."""
-
-    __slots__ = ()
-
-    _ROUTINE: ClassVar[str] = "trace_fwd"
-
-
-@register_node(
-    family="materializers",
-    icon="mdi.arrow-down-bold",
-    menu_path=("Generators", "Tracer"),
-    name="Trace Backward",
-)
-class TraceBackwardNode(_TraceNodeBase):
-    """``[tracer, lps?] -> dataset(stack)`` — trace against the field."""
-
-    __slots__ = ()
-
-    _ROUTINE: ClassVar[str] = "trace_bwd"
-
-
-@register_node(
-    family="materializers",
-    icon="mdi.arrow-up-down-bold",
-    menu_path=("Generators", "Tracer"),
-    name="Trace Forward & Backward",
-)
-class TraceBothNode(_TraceNodeBase):
-    """``[tracer, lps?] -> dataset(stack)`` — both directions, joined
-    per launch point."""
-
-    __slots__ = ()
-
-    _ROUTINE: ClassVar[str] = "trace_fbwd"
 
 
 @register_node(

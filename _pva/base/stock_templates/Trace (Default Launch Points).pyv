@@ -1,4 +1,4 @@
-version: 1.6.0
+version: 1.7.0
 nodes:
 - id: 0
   type: XYZ Plotter
@@ -37,11 +37,12 @@ nodes:
   position: [370, 240]
   ports: {inputs: left, outputs: right}
 - id: 5
-  type: Trace Forward & Backward
-  title: Trace Forward & Backward
+  type: Trace Domain
+  title: Trace Domain
   position: [650, 60]
   ports: {inputs: left, outputs: bottom}
   params:
+    direction: both
     values: polarity
 - id: 6
   type: Plot
@@ -103,7 +104,7 @@ notes:
   position: [0, -320]
   collapsed: false
   body: |-
-    The simplest tracing template: Trace Forward & Backward with no launch points wired in, so it falls back to its own n/r parameters -- a deterministic Fibonacci lattice of n points on a sphere of radius r.
+    The simplest tracing template: Trace Domain with no launch points wired in, so it falls back to its own n/r parameters -- a deterministic Fibonacci lattice of n points on a sphere of radius r.
 
     "values" is set to polarity, so each field line is colored by whether it is: Closed, Open (with polarity determined at the inner boundary), Disconnected, or raised an Error (i.e. whether the fieldline did not "reach" a boundary).
 

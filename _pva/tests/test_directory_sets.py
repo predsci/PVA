@@ -1437,7 +1437,7 @@ class TestUsedFiles:
 
     def test_trace_nodes_name_the_tracer_files(self, tmp_path, fake_tracer):
         from _pva.base.nodes.materializers import (
-            TraceForwardNode,
+            TraceDomainNode,
             TraceMultiDomainNode,
         )
 
@@ -1452,7 +1452,7 @@ class TestUsedFiles:
             "quantities", [{"name": "br"}, {"name": "bt"}, {"name": "bp"}]
         )
         tracer = TracerNode()
-        trace = TraceForwardNode()
+        trace = TraceDomainNode()
         multi = TraceMultiDomainNode()
         for node in (reader, tracer, trace, multi):
             graph.add_node(node)

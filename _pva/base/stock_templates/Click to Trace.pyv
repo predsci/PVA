@@ -1,4 +1,4 @@
-version: 1.6.0
+version: 1.7.0
 nodes:
 - id: 0
   type: XYZ Plotter
@@ -66,11 +66,12 @@ nodes:
     picker: cell
     show_point: false
 - id: 9
-  type: Trace Forward & Backward
-  title: Trace Forward & Backward
+  type: Trace Domain
+  title: Trace Domain
   position: [660, 300]
   exposed: [lps]
   params:
+    direction: both
     values: polarity
 - id: 10
   type: Plot
@@ -141,7 +142,7 @@ notes:
 
     The Pick Point holder is armed (its active flag is on) and wired to the Plotter's pick_point event; select it or click its dot on the Plotter to arm picking in the 3-D view, then right-click the gray sphere to fire it.
 
-    Each pick becomes a single-point lps input to Trace Forward & Backward, so every click replaces the previous field line rather than adding to it. A version that accumulates clicks is in the library under File ▸ Browse Templates….
+    Each pick becomes a single-point lps input to Trace Domain, so every click replaces the previous field line rather than adding to it. A version that accumulates clicks is in the library under File ▸ Browse Templates….
 
     Built from: Groups ▸ Stock ▸ Interactivity ▸ Pick to Trace; Groups ▸ Stock ▸ Maps ▸ Coronal Hole Map.
 - id: 1

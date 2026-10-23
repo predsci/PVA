@@ -385,7 +385,7 @@ class TestUserProjectTemplates:
 # Tracing / camera conventions shared by every stock file (both trees)
 # ---------------------------------------------------------------------------
 
-_CORONAL_TRACES = ("Trace Forward", "Trace Backward", "Trace Forward & Backward")
+_CORONAL_TRACES = ("Trace Domain",)
 _PSI_RSUN = lambda value: {"value": value, "unit": "PSI_rsun"}  # noqa: E731
 
 
@@ -400,6 +400,26 @@ def _stock_docs() -> list[tuple[str, dict]]:
             (f"group {label}", yaml.safe_load(path.read_text(encoding="utf-8")))
         )
     return docs
+
+
+_RETIRED_TRACE_TYPES = ("Trace Forward", "Trace Backward", "Trace Forward & Backward")
+
+
+@pytest.mark.parametrize(
+    "label, doc", _stock_docs(), ids=lambda x: x if isinstance(x, str) else ""
+)
+def test_stock_file_uses_trace_domain_with_direction(label: str, doc: dict) -> None:
+    """No stock node carries a retired trace type name; every Trace
+    Domain entry stores its ``direction`` explicitly."""
+    for node in doc["nodes"]:
+        assert node["type"] not in _RETIRED_TRACE_TYPES, (label, node["title"])
+        if node["type"] == "Trace Domain":
+            params = node.get("params") or {}
+            assert params.get("direction") in (
+                "forward",
+                "backward",
+                "both",
+            ), (label, node["title"])
 
 
 @pytest.mark.parametrize(

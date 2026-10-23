@@ -211,9 +211,7 @@ class TestKeymap:
 
 class TestNewBindings:
     _NEW_COMMAND_KEYS: dict[str, str] = {
-        keymap.add_command("Trace Forward"): "Ctrl+F",
-        keymap.add_command("Trace Backward"): "Ctrl+B",
-        keymap.add_command("Trace Forward & Backward"): "Ctrl+Shift+B",
+        keymap.add_command("Trace Domain"): "Ctrl+F",
         keymap.add_command("Read"): "Ctrl+Shift+O",
         keymap.add_command("Custom 3D File"): "Ctrl+Shift+R",
         keymap.add_command("MAS File"): "Ctrl+R",
@@ -251,6 +249,11 @@ class TestNewBindings:
                 if re.fullmatch(r"F\d+", text.rsplit("+", 1)[-1]):
                     continue  # function keys (F1 Help) are not digit chords
                 assert not text[-1].isdigit(), (command, text)
+
+    def test_trace_direction_chords_are_unbound(self):
+        # The per-direction trace chords were retired with the nodes.
+        assert keymap.bound_command("Ctrl+B") is None
+        assert keymap.bound_command("Ctrl+Shift+B") is None
 
     def test_old_fit_all_key_is_now_unbound(self):
         # view.fit_all moved off Ctrl+Shift+F -- confirms the old chord
