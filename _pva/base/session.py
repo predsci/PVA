@@ -8,7 +8,7 @@ hand-editable.
 
 Document structure (top-level key order is canonical)::
 
-    version: 1.7.0
+    version: 1.8.0
     nodes:            # sorted by id
       - id: 3
         type: File            # registered type name
@@ -93,6 +93,15 @@ Document structure (top-level key order is canonical)::
                        # x = 0 to x = 1 with y within 0..1.  Loading
                        # registers them for the session only; the desktop
                        # app also imports any name its library lacks.
+    colormaps:         # the custom colormaps the COLORMAP parameters reference
+                       # (``@name`` values), sorted by first use (nodes in id
+                       # order); optional on read -- missing -> none; the
+                       # writer always emits it
+      - {name: ember, stops: [[0.0, "#000000"], [1.0, "#ff8000"]], interp: linear}
+                       # interp is linear | step | perceptual; stops run from
+                       # position 0 to 1 with "#rrggbb" colors.  Loading
+                       # registers them for the session only; the desktop
+                       # app also imports any name its library lacks.
     camera: ...       # active Camera node id or null
     plotter: ...      # the main Plotter node id or null
 
@@ -151,6 +160,7 @@ from .nodes.plotter import PlotterNode
 from .nodes.snapshot import load_payload, save_payload
 from .nodes.leaves import PlotNode
 from .observer import FOCUS_MODES, WHEEL_MODES
+from . import custom_colormaps
 from .opacity_functions import (
     embedded_entries,
     functions_from_document,
@@ -403,6 +413,11 @@ def session_document(
             node.params["opacity"].value
             for node in sorted(graph.nodes(), key=lambda n: n.id)
             if isinstance(node, PlotNode)
+        ),
+        "colormaps": custom_colormaps.embedded_entries(
+            custom_colormaps.colormap_values(
+                sorted(graph.nodes(), key=lambda n: n.id)
+            )
         ),
         "camera": camera,
         "plotter": graph.main_plotter_id,
@@ -832,6 +847,9 @@ def read_session_document(path: PathLike) -> dict[str, Any]:
             f"{type(viewport_entries).__name__}"
         )
     functions_from_document(doc.get("opacity_functions"), f"session file {source}")
+    custom_colormaps.colormaps_from_document(
+        doc.get("colormaps"), f"session file {source}"
+    )
     return doc
 
 
@@ -964,6 +982,9 @@ def graph_from_document(doc: dict[str, Any], *, source: PathLike = "<document>")
     # the load, and the valid ones resolve for this session only.
     register_overlay(
         functions_from_document(doc.get("opacity_functions"), str(source))
+    )
+    custom_colormaps.register_overlay(
+        custom_colormaps.colormaps_from_document(doc.get("colormaps"), str(source))
     )
     graph = Graph()
     entries = [_checked_node_entry(entry) for entry in doc["nodes"]]

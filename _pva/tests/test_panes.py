@@ -463,14 +463,25 @@ class TestColormapEditor:
         model = ParameterSetModel(node.params)
         return node, model, model.row("cmap")
 
+    @staticmethod
+    def _combo(row, model):
+        """The row's editor container's combo and updater (the combo
+        sits beside the custom-colormap "Edit..." button)."""
+        from superqt.cmap import QColormapComboBox
+
+        from _pva.views.editors import make_editor
+
+        widget, updater = make_editor(row, model, on_error=lambda *_args: None)
+        return widget.findChild(QColormapComboBox), updater
+
     def test_renders_a_colormap_combo(self, qapp) -> None:
         from superqt.cmap import QColormapComboBox
 
         from _pva.views.editors import make_editor
 
         _node, model, row = self._row(qapp)
-        combo, _updater = make_editor(row, model, on_error=lambda *_args: None)
-        assert isinstance(combo, QColormapComboBox)
+        widget, _updater = make_editor(row, model, on_error=lambda *_args: None)
+        assert isinstance(widget.findChild(QColormapComboBox), QColormapComboBox)
 
     def test_closed_field_is_a_full_width_swatch(self, qapp) -> None:
         """The closed field's swatch fills
@@ -480,10 +491,10 @@ class TestColormapEditor:
         ``ColormapField`` (full width alone hides the name
         entirely, since superqt's own paint order draws the swatch over
         the text)."""
-        from _pva.views.editors import ColormapField, make_editor
+        from _pva.views.editors import ColormapField
 
         _node, model, row = self._row(qapp)
-        combo, _updater = make_editor(row, model, on_error=lambda *_args: None)
+        combo, _updater = self._combo(row, model)
         assert isinstance(combo.lineEdit(), ColormapField)
         assert combo.lineEdit().fractionalColormapWidth() == 1.0
 
@@ -538,10 +549,9 @@ class TestColormapEditor:
         from superqt.cmap._cmap_combo import CMAP_ROLE
 
         from _pva.base.colormaps import colormap_names
-        from _pva.views.editors import make_editor
 
         _node, model, row = self._row(qapp)
-        combo, _updater = make_editor(row, model, on_error=lambda *_args: None)
+        combo, _updater = self._combo(row, model)
         names = set(colormap_names())
         assert combo.count() == len(names)
         for i in range(combo.count()):
@@ -553,10 +563,8 @@ class TestColormapEditor:
     def test_selecting_a_value_commits_our_base_name(self, qapp) -> None:
         from PySide6.QtCore import Qt as _Qt
 
-        from _pva.views.editors import make_editor
-
         node, model, row = self._row(qapp)
-        combo, _updater = make_editor(row, model, on_error=lambda *_args: None)
+        combo, _updater = self._combo(row, model)
         target = combo.findData("plasma", _Qt.ItemDataRole.UserRole)
         assert target >= 0
         combo.setCurrentIndex(target)
@@ -565,10 +573,8 @@ class TestColormapEditor:
     def test_update_with_none_leaves_index_negative_one(self, qapp) -> None:
         from dataclasses import replace
 
-        from _pva.views.editors import make_editor
-
         _node, model, row = self._row(qapp)
-        combo, updater = make_editor(row, model, on_error=lambda *_args: None)
+        combo, updater = self._combo(row, model)
         assert combo.currentIndex() >= 0
         updater(replace(row, value=None))
         assert combo.currentIndex() == -1
@@ -580,10 +586,9 @@ class TestColormapEditor:
         from superqt.cmap._cmap_combo import CMAP_ROLE
 
         from _pva.base.colormaps import colormap_catalog
-        from _pva.views.editors import make_editor
 
         _node, model, row = self._row(qapp)
-        combo, _updater = make_editor(row, model, on_error=lambda *_args: None)
+        combo, _updater = self._combo(row, model)
         sunpy_names = next(
             names
             for header, names in colormap_catalog()
@@ -606,10 +611,9 @@ class TestColormapEditor:
         from dataclasses import replace
 
         from _pva.base.colormaps import colormap_catalog
-        from _pva.views.editors import make_editor
 
         _node, model, row = self._row(qapp)
-        combo, updater = make_editor(row, model, on_error=lambda *_args: None)
+        combo, updater = self._combo(row, model)
         sunpy_names = next(
             names
             for header, names in colormap_catalog()

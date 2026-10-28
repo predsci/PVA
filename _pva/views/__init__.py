@@ -15,7 +15,7 @@ Modules
   (``EDITOR_BUILDERS``).
 - ``viewport`` -- the QtInteractor-backed Plot3d viewport.
 - ``menus`` -- the File menu (New/Open/Open Recent ▸/Save/Save As/
-  Download All Assets…/Settings…), the Help menu (``HelpMenu``,
+  Download All Assets…/Settings…/About), the Help menu (``HelpMenu``,
   ``open_external_url``), the Nodes menu, the Groups menu (Group/Ungroup, Stock ▸,
   Saved ▸, Save Group…) and the canvas right-click menu (the Nodes
   tree plus Stock ▸/Saved ▸).
@@ -62,6 +62,7 @@ Modules
 - ``branding`` -- app identity: name, version, logo, window/app icon,
   and the documentation URL constants.
 - ``splash`` -- the startup splash screen (``PvaSplash``).
+- ``about`` -- the About window (``AboutDialog``).
 - ``menubar`` -- ``build_menus``: the main window's whole menu bar
   (File / Edit / Nodes / Groups / Favorites / View / Macros / Help), moved out
   of ``app.py`` for its line budget; ``on_main_plotter_changed`` -- the
@@ -202,6 +203,7 @@ _LAZY: dict[str, str] = {
     "app_version": ".branding",
     # splash screen
     "PvaSplash": ".splash",
+    "AboutDialog": ".about",
     # menu bar assembly (moved out of app.py, line budget)
     "build_menus": ".menubar",
     "on_main_plotter_changed": ".menubar",

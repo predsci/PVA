@@ -9,6 +9,7 @@ import pytest
 from astropy import units as u
 
 from _pva.base import Array, EvaluationError, Graph, NODE_REGISTRY, Number
+from _pva.base.custom_colormaps import CustomColormap, register_overlay
 from _pva.base.dataset import FieldLines, GridDataset, StackDataset
 from _pva.base.nodes.abc import Kind
 from _pva.base.nodes.functions.colors import (
@@ -218,6 +219,26 @@ class TestColormap:
         node = ColormapNode()
         with pytest.raises(EvaluationError):
             node.evaluate({"x": object()})
+
+    def test_custom_map_resolves(self):
+        register_overlay(
+            [CustomColormap("map", ((0.0, "#000000"), (1.0, "#ff0000")))]
+        )
+        node = ColormapNode()
+        node.params.set("cmap", "@map")
+        node.params.set("clim", (0.0, 10.0))
+        rgba = node.evaluate({"x": _array([0.0, 10.0])}).quantity.value
+        np.testing.assert_allclose(rgba[0, :3], (0, 0, 0), atol=1e-6)
+        np.testing.assert_allclose(rgba[1, :3], (1, 0, 0), atol=1e-6)
+        node.params.set("reverse", True)
+        rgba = node.evaluate({"x": _array([0.0, 10.0])}).quantity.value
+        np.testing.assert_allclose(rgba[0, :3], (1, 0, 0), atol=1e-6)
+
+    def test_unknown_custom_map_fails(self):
+        node = ColormapNode()
+        node.params.set("cmap", "@nope")
+        with pytest.raises(EvaluationError, match="unknown colormap '@nope'"):
+            node.evaluate({"x": _array([0.0, 10.0])})
 
     def test_refresh_domains_narrows_component_choices(self):
         node = ColormapNode()

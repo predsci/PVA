@@ -37,7 +37,7 @@ group is something the user does afterward, in the file system.
 
 File format (``.pyvt``, plain YAML, key order canonical)::
 
-    version: 1.7.0
+    version: 1.8.0
     name: MAS Reader
     nodes:
       - type: File
@@ -74,6 +74,9 @@ File format (``.pyvt``, plain YAML, key order canonical)::
     opacity_functions:    # optional; absent -> none.  The custom opacity
                           # functions the saved Plots reference (``@name``)
       - {name: ramp, points: [[0.0, 0.0], [1.0, 1.0]], interp: linear}
+    colormaps:            # optional; absent -> none.  The custom colormaps
+                          # the saved COLORMAP parameters reference (``@name``)
+      - {name: ember, stops: [[0.0, "#000000"], [1.0, "#ff8000"]], interp: linear}
 
 ``nodes`` positions are absolute scene units relative to the
 template's own minimum corner (so ``(0, 0)`` is always some member's
@@ -112,6 +115,8 @@ from ..utils.typing import PathLike
 from .errors import SessionError, ValidationError
 from .fileversion import FORMAT_VERSION, check_file_version
 from .graph import Graph
+from . import custom_colormaps
+from .custom_colormaps import CustomColormap
 from .groups import whole_groups
 from .nodes.abc import INPUT_SIDES, OUTPUT_SIDES, Node
 from .nodes.leaves import PlotNode
@@ -287,6 +292,7 @@ class Template:
     groups: tuple[TemplateGroup, ...] = ()
     notes: tuple[TemplateNote, ...] = ()
     opacity_functions: tuple[OpacityFunction, ...] = ()
+    colormaps: tuple[CustomColormap, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +408,7 @@ def template_from_graph(graph: Graph, member_ids: Iterable[int], name: str) -> T
         groups=groups,
         notes=tuple(notes),
         opacity_functions=_referenced_opacity_functions(graph, ids),
+        colormaps=_referenced_colormaps(graph, ids),
     )
 
 
@@ -420,6 +427,25 @@ def _referenced_opacity_functions(
             fn = resolve(custom_name(value))
             if fn is not None:
                 out[fn.name] = fn
+    return tuple(out.values())
+
+
+def _referenced_colormaps(
+    graph: Graph, ids: Iterable[int]
+) -> tuple[CustomColormap, ...]:
+    """The custom colormaps the COLORMAP parameters of the members among
+    ``ids`` reference (first-use order); unresolvable names are
+    skipped."""
+    out: dict[str, CustomColormap] = {}
+    for value in custom_colormaps.colormap_values(graph.node(nid) for nid in ids):
+        if not custom_colormaps.is_custom(value):
+            continue
+        name = custom_colormaps.custom_name(value)
+        if name in out:
+            continue
+        cmap = custom_colormaps.resolve(name)
+        if cmap is not None:
+            out[name] = cmap
     return tuple(out.values())
 
 
@@ -498,6 +524,7 @@ def template_to_doc(tmpl: Template) -> dict[str, Any]:
         "groups": [_template_group_entry(group) for group in tmpl.groups],
         "notes": [_template_note_entry(note) for note in tmpl.notes],
         "opacity_functions": [fn_to_entry(fn) for fn in tmpl.opacity_functions],
+        "colormaps": [custom_colormaps.cmap_to_entry(c) for c in tmpl.colormaps],
     }
 
 
@@ -601,6 +628,9 @@ def template_from_doc(doc: Any, source: str = "<template>") -> Template:
     functions = tuple(
         functions_from_document(doc.get("opacity_functions"), source)
     )
+    colormaps = tuple(
+        custom_colormaps.colormaps_from_document(doc.get("colormaps"), source)
+    )
     return Template(
         name=name,
         nodes=tuple(nodes),
@@ -608,6 +638,7 @@ def template_from_doc(doc: Any, source: str = "<template>") -> Template:
         groups=groups,
         notes=notes,
         opacity_functions=functions,
+        colormaps=colormaps,
     )
 
 
@@ -994,6 +1025,7 @@ def instantiate_template(
         a saved param/lock could not be restored.
     """
     register_overlay(tmpl.opacity_functions)
+    custom_colormaps.register_overlay(tmpl.colormaps)
     nodes: list[Node] = []
     for i, tnode in enumerate(tmpl.nodes):
         if tnode.type not in NODE_REGISTRY:

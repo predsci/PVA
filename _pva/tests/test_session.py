@@ -3568,3 +3568,93 @@ class TestEdgeRoutePersistence:
         target.write_text(yaml.safe_dump(doc), encoding="utf-8")
         with pytest.raises(SessionError, match=rf"edge {array.id} -> {camera.id}"):
             load_session(target)
+
+
+class TestColormapsEmbedding:
+    @staticmethod
+    def _graph(plot_value: str = "@ember", node_value: str | None = None):
+        from _pva.base.nodes.functions.colors import ColormapNode
+        from _pva.base.nodes.leaves import PlotNode
+
+        graph = Graph()
+        plot = PlotNode()
+        plot.params.set("cmap", plot_value)
+        graph.add_node(plot)
+        if node_value is not None:
+            node = ColormapNode()
+            node.params.set("cmap", node_value)
+            graph.add_node(node)
+        return graph
+
+    @staticmethod
+    def _ember(name: str = "ember"):
+        from _pva.base.custom_colormaps import CustomColormap
+
+        return CustomColormap(
+            name, ((0.0, "#000000"), (0.4, "#aa2200"), (1.0, "#ffcc00")), "perceptual"
+        )
+
+    def test_writer_embeds_referenced_maps_from_plot_and_colormap_nodes(self) -> None:
+        from _pva.base.custom_colormaps import CustomColormaps, set_library
+
+        set_library(
+            CustomColormaps(
+                [self._ember(), self._ember("other"), self._ember("unused")],
+                autosave=False,
+            )
+        )
+        doc = session_document(self._graph("@ember", "@other"))
+        assert [e["name"] for e in doc["colormaps"]] == ["ember", "other"]
+        assert doc["colormaps"][0]["interp"] == "perceptual"
+
+    def test_unresolvable_name_is_skipped(self) -> None:
+        doc = session_document(self._graph("@missing"))
+        assert doc["colormaps"] == []
+
+    def test_stock_names_are_not_embedded(self) -> None:
+        assert session_document(self._graph("viridis"))["colormaps"] == []
+
+    def test_round_trip_registers_overlay_without_touching_disk(
+        self, tmp_path: Path, pva_home: Path
+    ) -> None:
+        from _pva.base.custom_colormaps import (
+            CustomColormaps,
+            clear_overlay,
+            custom_colormaps_path,
+            resolve,
+            set_library,
+        )
+
+        set_library(CustomColormaps([self._ember()], autosave=False))
+        target = save_session(self._graph(), tmp_path / "scene")
+        set_library(CustomColormaps([], autosave=False))
+        clear_overlay()
+        assert resolve("ember") is None
+        load_session(target)
+        assert resolve("ember") == self._ember()
+        assert not custom_colormaps_path().exists()
+
+    def test_missing_key_is_tolerated(self, tmp_path: Path) -> None:
+        doc = _empty_doc()
+        doc.pop("colormaps", None)
+        assert load_session(_write_doc(tmp_path, doc)) is not None
+
+    def test_bad_entry_is_refused(self, tmp_path: Path) -> None:
+        doc = _empty_doc()
+        doc["colormaps"] = [{"name": "x", "stops": [[0, "red"]], "interp": "linear"}]
+        with pytest.raises(SessionError, match=r"colormaps\[0\]"):
+            load_session(_write_doc(tmp_path, doc))
+
+    def test_non_list_is_refused(self, tmp_path: Path) -> None:
+        doc = _empty_doc()
+        doc["colormaps"] = {"a": 1}
+        with pytest.raises(SessionError, match="'colormaps' must be a list"):
+            load_session(_write_doc(tmp_path, doc))
+
+    def test_byte_stable_save_load_save(self, tmp_path: Path) -> None:
+        from _pva.base.custom_colormaps import CustomColormaps, set_library
+
+        set_library(CustomColormaps([self._ember()], autosave=False))
+        first = save_session(self._graph(), tmp_path / "a")
+        second = save_session(load_session(first), tmp_path / "a2")
+        assert first.read_text(encoding="utf-8") == second.read_text(encoding="utf-8")

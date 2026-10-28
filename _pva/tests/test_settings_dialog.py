@@ -278,6 +278,25 @@ class TestMakeSettingEditor:
             == "viridis"
         )
 
+    def test_colormap_editor_lists_no_custom_names(self, offscreen_qapp):
+        """Settings defaults keep the stock catalog, so a deleted custom
+        map can never wipe a setting on load."""
+        from _pva.base import custom_colormaps
+
+        custom_colormaps.register_overlay(
+            [
+                custom_colormaps.CustomColormap(
+                    "Mine", ((0.0, "#000000"), (1.0, "#ffffff"))
+                )
+            ]
+        )
+        spec = SETTING_SPECS["render.colormap"]
+        widget, _setter = make_setting_editor(spec, "viridis", lambda v: None)
+        names = [
+            widget.itemData(i, Qt.ItemDataRole.UserRole) for i in range(widget.count())
+        ]
+        assert names and not any(str(n).startswith("@") for n in names)
+
     def test_colormap_editor_is_a_full_width_swatch(self, offscreen_qapp):
         """``_make_colormap_setting_editor`` builds through
         ``new_colormap_combo`` too, so the Settings window's own

@@ -43,6 +43,22 @@ class TestDrawContents:
             painter.end()
         assert image != before
 
+    def test_paint_identity_draws_name_and_version(self, offscreen_qapp):
+        from PySide6.QtGui import QColor, QImage, QPainter
+
+        from _pva.views.splash import paint_identity
+
+        image = QImage(300, 200, QImage.Format.Format_ARGB32)
+        image.fill(QColor("white"))
+        before = image.copy()
+        painter = QPainter(image)
+        try:
+            end_y = paint_identity(painter, 300.0, 10.0)
+        finally:
+            painter.end()
+        assert image != before
+        assert end_y > 10.0
+
     def test_app_version_matches_pva_dunder_version(self):
         assert branding.app_version() == _pva.__version__
         assert re.match(r"^\d+\.\d+\.\d+", branding.app_version())

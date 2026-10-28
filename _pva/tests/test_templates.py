@@ -1689,3 +1689,60 @@ class TestOpacityFunctionTemplates:
         instantiate_template(tmpl)
         assert resolve("ramp") == self._ramp()
         assert not opacity_functions_path().exists()
+
+
+class TestColormapTemplates:
+    @staticmethod
+    def _ember(name: str = "ember"):
+        from _pva.base.custom_colormaps import CustomColormap
+
+        return CustomColormap(name, ((0.0, "#000000"), (1.0, "#ffcc00")), "step")
+
+    @staticmethod
+    def _graph():
+        from _pva.base.nodes.leaves import PlotNode
+
+        graph = Graph()
+        plot = PlotNode()
+        plot.params.set("cmap", "@ember")
+        graph.add_node(plot)
+        return graph, plot
+
+    def test_snapshot_embeds_the_referenced_map(self):
+        from _pva.base.custom_colormaps import CustomColormaps, set_library
+
+        set_library(CustomColormaps([self._ember(), self._ember("x")], autosave=False))
+        graph, plot = self._graph()
+        tmpl = template_from_graph(graph, [plot.id], "T")
+        assert tmpl.colormaps == (self._ember(),)
+        doc = template_to_doc(tmpl)
+        assert [e["name"] for e in doc["colormaps"]] == ["ember"]
+        assert template_from_doc(doc) == tmpl
+
+    def test_missing_key_is_tolerated_and_empty(self):
+        doc = TestTemplateFromDoc()._valid_doc()
+        assert template_from_doc(doc).colormaps == ()
+
+    def test_bad_entry_is_refused(self):
+        doc = TestTemplateFromDoc()._valid_doc()
+        doc["colormaps"] = [{"name": "x"}]
+        with pytest.raises(SessionError, match=r"colormaps\[0\]"):
+            template_from_doc(doc)
+
+    def test_instantiation_registers_the_overlay_only(self, pva_home: Path):
+        from _pva.base.custom_colormaps import (
+            CustomColormaps,
+            clear_overlay,
+            custom_colormaps_path,
+            resolve,
+            set_library,
+        )
+
+        set_library(CustomColormaps([self._ember()], autosave=False))
+        graph, plot = self._graph()
+        tmpl = template_from_graph(graph, [plot.id], "T")
+        set_library(CustomColormaps([], autosave=False))
+        clear_overlay()
+        instantiate_template(tmpl)
+        assert resolve("ember") == self._ember()
+        assert not custom_colormaps_path().exists()

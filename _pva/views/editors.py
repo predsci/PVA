@@ -62,6 +62,7 @@ from superqt.cmap import QColormapComboBox, QColormapLineEdit
 from superqt.cmap._cmap_combo import CMAP_ROLE
 from superqt.cmap._cmap_utils import pick_font_color
 
+from ..base import custom_colormaps
 from ..base.colormaps import colormap_names, compose_cmap
 from ..base.errors import ValidationError
 from ..base.opacity_functions import library
@@ -82,6 +83,7 @@ from ..base.units import (
     to_display_seq,
 )
 from ..models.params import ParameterSetModel, ParamRow
+from .colormap_dialog import open_colormap_editor
 from .datetime_edit import OptionalDateTimeEdit
 from .opacity_dialog import open_opacity_editor
 from .pattern_dialog import open_pattern_editor
@@ -256,6 +258,31 @@ def _resolved_colormap(name: str) -> Colormap:
     return Colormap(samples, name=name)
 
 
+def resolved_colormap(name: str) -> Colormap:
+    """The :class:`cmap.Colormap` for ``name``: a stock name through the
+    cached :func:`_resolved_colormap`, a custom ``@name`` (or its
+    ``@name_r`` twin) built fresh from the library or session overlay on
+    every call so an edited map never shows a stale swatch.
+
+    Raises
+    ------
+    KeyError
+        If ``name`` is a custom name that resolves nowhere.
+    """
+    if not custom_colormaps.is_custom(name):
+        return _resolved_colormap(name)
+    base = custom_colormaps.custom_name(name)
+    cmap = custom_colormaps.resolve(base)
+    flip = False
+    if cmap is None and base.endswith("_r"):
+        cmap = custom_colormaps.resolve(base[:-2])
+        flip = True
+    if cmap is None:
+        raise KeyError(name)
+    samples = cmap.sample(custom_colormaps.SAMPLES)
+    return Colormap(samples[::-1] if flip else samples, name=name)
+
+
 def fill_colormap_combo(
     combo: QColormapComboBox, names: Sequence[str], current: str | None
 ) -> None:
@@ -276,7 +303,7 @@ def fill_colormap_combo(
     """
     combo.clear()
     for name in names:
-        combo.addColormap(_resolved_colormap(name))
+        combo.addColormap(resolved_colormap(name))
         combo.setItemData(combo.count() - 1, name, Qt.ItemDataRole.UserRole)
     index = (
         combo.findData(current, Qt.ItemDataRole.UserRole) if current is not None else -1
@@ -304,6 +331,15 @@ class ColormapField(QColormapLineEdit):
     it.  When there is no current colormap, the base class's own
     missing-icon path already covers it -- nothing extra to draw.
 
+    Built with ``allow_invalid=True``: superqt's ``allow_invalid=False``
+    hooks ``editingFinished`` to a validator that treats an empty field
+    as invalid and writes the completer's first entry (or the last valid
+    map) into it, which Qt then matches to an item -- so a blank combo
+    (index -1, the Based-on picker after a flip or at dialog open) would
+    silently select a colormap the moment its popup took focus.  Blank
+    is a legitimate state here, and every combo built on this field
+    commits through ``currentIndexChanged``, never typed text.
+
     ``mouseReleaseEvent`` mirrors superqt's own private
     ``_PopupColormapLineEdit`` (``superqt.cmap._cmap_combo``):
     :meth:`~superqt.cmap.QColormapComboBox.setLineEdit`
@@ -314,7 +350,7 @@ class ColormapField(QColormapLineEdit):
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent, allow_invalid=False, fractional_colormap_width=1.0)
+        super().__init__(parent, allow_invalid=True, fractional_colormap_width=1.0)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 (Qt API)
         super().paintEvent(event)
@@ -945,14 +981,20 @@ def _make_colormap_editor(
 ) -> tuple[QWidget, Callable[[ParamRow], None]]:
     """The COLORMAP editor: a :class:`~superqt.cmap.QColormapComboBox`
     (gradient swatches, type-to-filter) populated by
-    :func:`fill_colormap_combo` over the current catalog
-    (:func:`~_pva.base.colormaps.colormap_names`) -- commits read the
-    combo's stored base name (``Qt.ItemDataRole.UserRole``), never the
-    cmap-namespaced ``.name`` on the resolved ``Colormap`` itself."""
+    :func:`fill_colormap_combo` over the stock catalog
+    (:func:`~_pva.base.colormaps.colormap_names`) followed by the custom
+    ``@name`` colormaps, beside an "Edit..." button that opens the
+    custom-colormap editor.  Commits read the combo's stored name
+    (``Qt.ItemDataRole.UserRole``), never the cmap-namespaced ``.name``
+    on the resolved ``Colormap`` itself."""
     name = row.name
     commit = partial(_commit, model, on_error)
+
+    def all_names() -> list[str]:
+        return [*colormap_names(), *custom_colormaps.custom_colormap_names()]
+
     combo = new_colormap_combo()
-    fill_colormap_combo(combo, colormap_names(), row.value)
+    fill_colormap_combo(combo, all_names(), row.value)
     combo.currentIndexChanged.connect(
         lambda i, w=combo: (
             commit(name, w.itemData(i, Qt.ItemDataRole.UserRole))
@@ -962,9 +1004,9 @@ def _make_colormap_editor(
         )
     )
 
-    def update(r: ParamRow, w=combo) -> None:
+    def refill(value: object, w=combo) -> None:
         w.blockSignals(True)
-        fill_colormap_combo(w, colormap_names(), r.value)
+        fill_colormap_combo(w, all_names(), value if isinstance(value, str) else None)
         # fill_colormap_combo's own setCurrentIndex fires while signals
         # are blocked, so QColormapComboBox's own currentIndexChanged
         # handler (which paints the line edit's swatch) never runs --
@@ -974,9 +1016,37 @@ def _make_colormap_editor(
         # icon) instead of the freshly selected one.
         w.lineEdit().setColormap(w.currentData(CMAP_ROLE))
         w.blockSignals(False)
-        w.setEnabled(r.enabled)
 
-    return combo, update
+    container = QWidget()
+    box = QHBoxLayout(container)
+    box.setContentsMargins(0, 0, 0, 0)
+    edit_button = QPushButton("Edit…", container)
+    edit_button.setAutoDefault(False)
+    box.addWidget(combo, 1)
+    box.addWidget(edit_button)
+
+    def open_editor(*_args: object) -> None:
+        current = model.row(name).value
+        chosen = open_colormap_editor(
+            container,
+            current if isinstance(current, str) else None,
+            custom_colormaps.library(),
+        )
+        if chosen is not None:
+            commit(name, chosen)
+        # The editor may have added, renamed or deleted library
+        # colormaps even on Cancel: rebuild the list from the live
+        # names either way.
+        value = model.row(name).value
+        refill(value if isinstance(value, str) else None)
+
+    edit_button.clicked.connect(open_editor)
+
+    def update(r: ParamRow, c=container) -> None:
+        refill(r.value)
+        c.setEnabled(r.enabled)
+
+    return container, update
 
 
 def _make_choice_editor(

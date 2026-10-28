@@ -46,7 +46,7 @@ import contextlib
 from collections.abc import Callable, Iterable, Sequence
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QPointF, QRectF, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QIcon, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QGraphicsItem,
@@ -436,6 +436,11 @@ class GroupCardItem(_CardPaintMixin, QGraphicsObject):
     def mouseDoubleClickEvent(  # noqa: N802 (Qt API)
         self, event: QGraphicsSceneMouseEvent
     ) -> None:
+        """Double-click on the title text renames; anywhere else on the
+        collapsed card expands the group."""
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
         if self._title_rect().contains(event.pos()) and self._editor is None:
             self._editor = _TitleEditor(self, self.group_model.name)
             self._editor.setPos(
@@ -444,9 +449,9 @@ class GroupCardItem(_CardPaintMixin, QGraphicsObject):
             self._editor.setTextWidth(self._title_rect().width())
             self._editor.setFocus()
             self.update()
-            event.accept()
-            return
-        super().mouseDoubleClickEvent(event)
+        elif not self._expand_rect().contains(event.pos()):
+            self.expandClicked.emit(self.group_id)
+        event.accept()
 
     def _drop_editor(self) -> _TitleEditor | None:
         editor, self._editor = self._editor, None
@@ -637,6 +642,11 @@ class GroupBoxItem(_CardPaintMixin, QGraphicsObject):
             _M["title_h"],
         )
 
+    def _band_rect(self) -> QRectF:
+        """The full header strip (``_title_rect`` is only its text area)."""
+        _, _, w, _ = self._frame
+        return QRectF(0, 0, w, _M["title_h"])
+
     def _collapse_rect(self) -> QRectF:
         size = _M["control_size"]
         _, _, w, _ = self._frame
@@ -714,6 +724,12 @@ class GroupBoxItem(_CardPaintMixin, QGraphicsObject):
     def mouseDoubleClickEvent(  # noqa: N802 (Qt API)
         self, event: QGraphicsSceneMouseEvent
     ) -> None:
+        """Double-click on the title text renames; elsewhere in the
+        title band (outside the minus control) collapses the group.
+        Points below the band are left to the scene."""
+        if event.button() != Qt.MouseButton.LeftButton:
+            event.ignore()
+            return
         if self._title_rect().contains(event.pos()) and self._editor is None:
             self._editor = _TitleEditor(self, self.group_model.name)
             self._editor.setPos(
@@ -722,9 +738,13 @@ class GroupBoxItem(_CardPaintMixin, QGraphicsObject):
             self._editor.setTextWidth(self._title_rect().width())
             self._editor.setFocus()
             self.update()
-            event.accept()
+        elif self._band_rect().contains(event.pos()):
+            if not self._collapse_rect().contains(event.pos()):
+                self.collapseClicked.emit(self.group_id)
+        else:
+            event.ignore()
             return
-        event.ignore()
+        event.accept()
 
     def _drop_editor(self) -> _TitleEditor | None:
         editor, self._editor = self._editor, None

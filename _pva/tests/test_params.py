@@ -303,6 +303,23 @@ class TestColormapKind:
         with pytest.raises(ValidationError):
             Parameter("cmap", ParamKind.COLORMAP, 3)
 
+    def test_accepts_a_custom_name_verbatim(self):
+        p = Parameter("cmap", ParamKind.COLORMAP, "viridis")
+        p.set("@my map")
+        assert p.value == "@my map"
+        p.set("@missing_from_every_library")
+        assert p.value == "@missing_from_every_library"
+
+    @pytest.mark.parametrize("bad", ["@", "@  "])
+    def test_rejects_a_bare_prefix(self, bad):
+        with pytest.raises(ValidationError):
+            Parameter("cmap", ParamKind.COLORMAP, bad)
+
+    def test_stock_behavior_is_unchanged(self):
+        p = Parameter("cmap", ParamKind.COLORMAP, "plasma")
+        with pytest.raises(ValidationError):
+            p.set("viridis_r_r_nope")
+
     def test_none_is_blank(self):
         p = Parameter("cmap", ParamKind.COLORMAP)
         assert p.value is None

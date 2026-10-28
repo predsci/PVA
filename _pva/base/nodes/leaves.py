@@ -72,6 +72,7 @@ from ..observer import (
     VIEW_MODE_ORDER,
     fov_to_los,
 )
+from .. import custom_colormaps
 from ..opacity_functions import (
     custom_name,
     is_custom,
@@ -1505,9 +1506,18 @@ class PlotNode(Node):
                 m = max(abs(float(np.nanmin(array))), abs(float(np.nanmax(array))))
                 if np.isfinite(m):
                     passthrough = {**passthrough, "clim": (-m, m)}
-        composed_cmap = compose_cmap(
-            self.params["cmap"].value, bool(self.params["reverse"].value)
-        )
+        cmap_value = self.params["cmap"].value
+        if (
+            "cmap" in relevant
+            and custom_colormaps.is_custom(cmap_value)
+            and custom_colormaps.resolve(custom_colormaps.custom_name(cmap_value))
+            is None
+        ):
+            self._fail(
+                f"unknown colormap {cmap_value!r}: not in the library or "
+                "this session"
+            )
+        composed_cmap = compose_cmap(cmap_value, bool(self.params["reverse"].value))
         if composed_cmap is not None and "cmap" in relevant:
             passthrough = {**passthrough, "cmap": composed_cmap}
         return RenderSpec(

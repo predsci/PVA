@@ -480,6 +480,15 @@ QListWidget[role="settings_nav"]::item:selected {
     color: @highlight_text;
 }
 
+/* -- Opacity / Colormap editors' saved-library list ----------------------- */
+
+/* Row height comes from each item's sizeHint (METRICS combo_row_h), set by
+   views/opacity_dialog.py's fill_library_list -- see settings_nav above for
+   why vertical ::item padding would make neighboring row boxes overlap. */
+QListWidget[role="library_list"]::item {
+    padding: 0 @chrome_padding_wide;
+}
+
 /* -- Macro editor: cards + keycaps ---------------------------------------- */
 
 QScrollArea[role="macro_cards"] {

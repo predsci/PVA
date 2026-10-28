@@ -1,11 +1,14 @@
-"""Tests for the opacity-function "Edit..." button of the NUMCHOICE
-editor in ``views/editors.py``."""
+"""Tests for the "Edit..." buttons of the NUMCHOICE (opacity function)
+and COLORMAP (custom colormap) editors in ``views/editors.py``."""
 
 from __future__ import annotations
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLineEdit, QPushButton
+from superqt.cmap import QColormapComboBox
 
+from _pva.base import custom_colormaps
 from _pva.base.nodes.abc import FunctionNode, Kind
 from _pva.base.opacity_functions import OpacityFunctions, library, set_library
 from _pva.base.params import Parameter, ParameterSet, ParamKind
@@ -31,6 +34,7 @@ class _Stub(FunctionNode):
                 ),
                 Parameter("plain", ParamKind.NUMCHOICE, 0.5, choices=["linear"]),
                 Parameter("cmap", ParamKind.STR, "viridis"),
+                Parameter("colormap", ParamKind.COLORMAP, "viridis"),
                 Parameter("named", ParamKind.STR, "", editor="suffix:.h5"),
                 Parameter("reverse", ParamKind.BOOL, False),
                 Parameter("clim", ParamKind.STR),
@@ -173,3 +177,133 @@ class TestVectorEditorSpins:
         node.params["ivec"].set((4, 5, 6))
         update(model.row("ivec"))
         assert [s.optional_value() for s in spins] == [4, 5, 6]
+
+
+@pytest.mark.gui
+class TestColormapEditorButton:
+    @staticmethod
+    def _names(combo: QColormapComboBox) -> list[str]:
+        return [
+            combo.itemData(i, Qt.ItemDataRole.UserRole) for i in range(combo.count())
+        ]
+
+    def test_button_on_every_colormap_row(self, qapp) -> None:
+        _n, _m, widget, _u = _build("colormap")
+        assert widget.findChild(QColormapComboBox) is not None
+        assert len(widget.findChildren(QPushButton)) == 1
+        assert widget.findChild(QPushButton).text() == "Edit…"
+
+    def test_chosen_value_is_committed(self, qapp, monkeypatch) -> None:
+        custom_colormaps.set_library(
+            custom_colormaps.CustomColormaps(
+                [
+                    custom_colormaps.CustomColormap(
+                        "ember", ((0.0, "#000000"), (1.0, "#ff8000"))
+                    )
+                ],
+                autosave=False,
+            )
+        )
+        seen: dict[str, object] = {}
+
+        def fake_open(parent, current, store):
+            seen.update(current=current, store=store)
+            return "@ember"
+
+        monkeypatch.setattr(editors, "open_colormap_editor", fake_open)
+        node, _model, widget, _u = _build("colormap")
+        widget.findChild(QPushButton).click()
+        assert node.params["colormap"].value == "@ember"
+        combo = widget.findChild(QColormapComboBox)
+        assert combo.currentData(Qt.ItemDataRole.UserRole) == "@ember"
+        assert seen["store"] is custom_colormaps.library()
+        assert seen["current"] == "viridis"
+
+    def test_cancel_changes_nothing(self, qapp, monkeypatch) -> None:
+        monkeypatch.setattr(editors, "open_colormap_editor", lambda *a: None)
+        node, _model, widget, _u = _build("colormap")
+        widget.findChild(QPushButton).click()
+        assert node.params["colormap"].value == "viridis"
+
+    def test_cancel_after_delete_drops_the_name(self, qapp, monkeypatch) -> None:
+        store = custom_colormaps.CustomColormaps(
+            [
+                custom_colormaps.CustomColormap(
+                    "ember", ((0.0, "#000000"), (1.0, "#ff8000"))
+                )
+            ],
+            autosave=False,
+        )
+        custom_colormaps.set_library(store)
+        node, _model, widget, _u = _build("colormap")
+        combo = widget.findChild(QColormapComboBox)
+        assert "@ember" in self._names(combo)
+
+        def delete_then_cancel(parent, current, store):
+            store.remove("ember")
+            return None
+
+        monkeypatch.setattr(editors, "open_colormap_editor", delete_then_cancel)
+        widget.findChild(QPushButton).click()
+        assert node.params["colormap"].value == "viridis"
+        assert "@ember" not in self._names(combo)
+        assert combo.currentData(Qt.ItemDataRole.UserRole) == "viridis"
+
+    def test_custom_names_follow_the_stock_ones(self, qapp) -> None:
+        from _pva.base.colormaps import colormap_names
+
+        custom_colormaps.register_overlay(
+            [
+                custom_colormaps.CustomColormap(
+                    "ember", ((0.0, "#000000"), (1.0, "#ff8000"))
+                )
+            ]
+        )
+        _n, _m, widget, _u = _build("colormap")
+        names = self._names(widget.findChild(QColormapComboBox))
+        assert names == [*colormap_names(), "@ember"]
+
+    def test_updater_lists_a_newly_added_map(self, qapp) -> None:
+        node, model, widget, update = _build("colormap")
+        combo = widget.findChild(QColormapComboBox)
+        assert "@fresh" not in self._names(combo)
+        custom_colormaps.register_overlay(
+            [custom_colormaps.CustomColormap("fresh", ((0.0, "red"), (1.0, "blue")))]
+        )
+        node.params["colormap"].set("@fresh")
+        update(model.row("colormap"))
+        assert combo.currentData(Qt.ItemDataRole.UserRole) == "@fresh"
+
+    def test_swatch_reflects_an_edited_map(self, qapp) -> None:
+        def table():
+            return editors.resolved_colormap("@ember").lut(256)
+
+        store = custom_colormaps.CustomColormaps(
+            [
+                custom_colormaps.CustomColormap(
+                    "ember", ((0.0, "#000000"), (1.0, "#ff0000"))
+                )
+            ],
+            autosave=False,
+        )
+        custom_colormaps.set_library(store)
+        before = table()[-1].copy()
+        store.replace(
+            custom_colormaps.CustomColormap(
+                "ember", ((0.0, "#000000"), (1.0, "#0000ff"))
+            )
+        )
+        after = table()[-1]
+        assert tuple(before[:3]) != tuple(after[:3])
+        assert tuple(after[:3]) == pytest.approx((0.0, 0.0, 1.0))
+
+    def test_resolved_colormap_reverse_twin_and_unknown(self, qapp) -> None:
+        custom_colormaps.register_overlay(
+            [custom_colormaps.CustomColormap("ember", ((0.0, "#000000"), (1.0, "#ff0000")))]
+        )
+        forward = editors.resolved_colormap("@ember").lut(256)
+        reverse = editors.resolved_colormap("@ember_r").lut(256)
+        assert tuple(reverse[0][:3]) == pytest.approx(tuple(forward[-1][:3]))
+        with pytest.raises(KeyError):
+            editors.resolved_colormap("@nope")
+        assert editors.resolved_colormap("viridis") is editors.resolved_colormap("viridis")

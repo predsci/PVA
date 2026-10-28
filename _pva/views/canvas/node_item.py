@@ -1490,6 +1490,11 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
     def mouseDoubleClickEvent(  # noqa: N802 (Qt API)
         self, event: QGraphicsSceneMouseEvent
     ) -> None:
+        """Double-click on the title text renames; anywhere else on the
+        card (except the cache radio) toggles the payload dropdown."""
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseDoubleClickEvent(event)
+            return
         if self._title_rect().contains(event.pos()) and self._editor is None:
             self._editor = _TitleEditor(self, self.model.title)
             self._editor.setPos(
@@ -1500,7 +1505,9 @@ class NodeItem(_CardPaintMixin, QGraphicsObject):
             self.update()
             event.accept()
             return
-        super().mouseDoubleClickEvent(event)
+        if not self._cache_toggle_rect().contains(event.pos()) and self.expandable:
+            self.set_expanded(not self._expanded)
+        event.accept()
 
     def _drop_editor(self) -> _TitleEditor | None:
         """Detach (and return) the current inline title editor, if any

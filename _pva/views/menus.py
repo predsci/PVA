@@ -24,14 +24,15 @@ is New Session / **New from Template ▸** / Browse Templates… / Open
 Session… / Open Recent ▸ / Save Session / Save Session As… / **Save as Template…**
 (writes the live session as a new project template) / Export ▸ /
 **Download All Assets…** (the confirm dialog and Terminal progress live
-in ``views/datafiles_ui.py``) / PVA Home / Settings…, every entry a signal only -- file dialogs, recents
-persistence, the unsaved-changes prompt, and the Settings dialog's
-lifecycle all belong to ``views/session_ui.py``'s ``SessionFiles``.
+in ``views/datafiles_ui.py``) / PVA Home / Settings… / About PyVisual Application, every entry a signal only -- file dialogs, recents
+persistence, the unsaved-changes prompt, and the Settings and About windows'
+lifecycles all belong to ``views/session_ui.py``'s ``SessionFiles``.
 Open Recent rebuilds
 itself from :attr:`FileMenu.recents_provider` on every ``aboutToShow``
 (:func:`recent_entries` is the pure, headless-testable half), showing a
 disabled placeholder/Clear Recent pair when the list is empty.
-Settings… carries ``QAction.MenuRole.PreferencesRole`` so macOS moves it
+Settings… carries ``QAction.MenuRole.PreferencesRole`` and About
+PyVisual Application ``QAction.MenuRole.AboutRole``, so macOS moves both
 into the application menu.
 
 **New from Template ▸** (project templates -- distinct from
@@ -147,6 +148,7 @@ from ..base.templates import (
     user_groups,
 )
 from ..utils.registry import Registry
+from .branding import APP_NAME
 from .keymap import add_command, apply_shortcut
 
 if TYPE_CHECKING:
@@ -417,13 +419,13 @@ class FileMenu(QMenu):
     Groups | Favorites | View | Macros | Help): New Session / New from
     Template ▸ / Browse Templates… / Open Session… / Open Recent ▸ /
     Save Session / Save Session As… / Save as Template… / Export ▸ / Download All Assets… / PVA Home /
-    Settings…, in separator-delimited blocks.  Export ▸ is the
+    Settings… / About PyVisual Application, in separator-delimited blocks.  Export ▸ is the
     optional ``export_menu`` keyword (built by :class:`~_pva.views.
     capture_ui.ExportMenu`); without one a disabled "Export"
     placeholder takes its place.  Every entry is a signal only --
     ``views/session_ui.py``'s ``SessionFiles`` owns the file dialogs,
-    recents persistence, the unsaved-changes prompt, and the Settings
-    dialog's lifecycle.
+    recents persistence, the unsaved-changes prompt, and the Settings and
+    About windows' lifecycles.
 
     New from Template ▸ is a Stock ▸ / Saved ▸ pair of
     ``.pyv`` project templates (:mod:`~_pva.base.project_templates`),
@@ -460,6 +462,9 @@ class FileMenu(QMenu):
         "PVA Home" was picked (opens the PVA home folder in the system
         file browser).
     settingsRequested()
+    aboutRequested()
+        "About PyVisual Application" was picked.  On macOS Qt moves
+        both Settings… and About into the application menu by role.
     clearRecentRequested()
 
     Attributes
@@ -486,6 +491,7 @@ class FileMenu(QMenu):
     downloadAssetsRequested = Signal()
     pvaHomeRequested = Signal()
     settingsRequested = Signal()
+    aboutRequested = Signal()
     clearRecentRequested = Signal()
 
     def __init__(
@@ -576,6 +582,11 @@ class FileMenu(QMenu):
         apply_shortcut(settings_action, "settings.open")
         settings_action.triggered.connect(lambda *_a: self.settingsRequested.emit())
         self.addAction(settings_action)
+
+        about_action = QAction(f"About {APP_NAME}", self)
+        about_action.setMenuRole(QAction.MenuRole.AboutRole)
+        about_action.triggered.connect(lambda *_a: self.aboutRequested.emit())
+        self.addAction(about_action)
 
     def set_download_running(self, running: bool) -> None:
         """Flip the download entry between "Download All Assets…" and

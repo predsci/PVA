@@ -1447,6 +1447,7 @@ class TestFileMenu:
             "Download All Assets…",
             "PVA Home",
             "Settings…",
+            "About PyVisual Application",
         ]
         actions = menu.actions()
 
@@ -1461,6 +1462,20 @@ class TestFileMenu:
         assert before("Download All Assets…")
         assert not before("PVA Home")
         assert before("Settings…")
+        assert not before("About PyVisual Application")
+
+    def test_about_has_about_role(self, offscreen_qapp):
+        from PySide6.QtGui import QAction
+
+        action = _find_action(FileMenu(), "About PyVisual Application")
+        assert action.menuRole() == QAction.MenuRole.AboutRole
+
+    def test_about_emits(self, offscreen_qapp):
+        menu = FileMenu()
+        seen: list[bool] = []
+        menu.aboutRequested.connect(lambda: seen.append(True))
+        _find_action(menu, "About PyVisual Application").trigger()
+        assert seen == [True]
 
     def test_browse_templates_emits(self, offscreen_qapp):
         menu = FileMenu()

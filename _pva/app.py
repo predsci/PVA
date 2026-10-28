@@ -20,6 +20,7 @@ from PySide6.QtGui import QCursor
 from PySide6.QtWidgets import QApplication, QSplitter, QWidget
 from pyvistaqt import MainWindow
 
+from .base import custom_colormaps
 from .base.camera_views import CameraViews
 from .base.favorites import Favorites
 from .base.graph import Graph
@@ -309,6 +310,7 @@ class PvaMainWindow(MainWindow):
         notify = stage_hook or (lambda: None)
         self.camera_views = CameraViews.load()
         set_library(OpacityFunctions.load())
+        custom_colormaps.set_library(custom_colormaps.CustomColormaps.load())
         self.core = build_core(camera_views=self.camera_views)
         notify()
         self.core.viewport_ctrl.auto_evaluate = True

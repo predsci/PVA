@@ -68,6 +68,7 @@ from ..base.nodes import primitives as _primitives  # noqa: F401
 from ..base.graph import Graph
 from ..base.nodes.leaves import CameraNode
 from ..base.nodes.plotter import XYZPlotterNode
+from ..base import custom_colormaps
 from ..base.opacity_functions import functions_from_document, library
 from ..base.session import (
     ViewportCamera,
@@ -286,6 +287,7 @@ class SessionController(Controller):
             graph = graph_from_document(doc, source=path)
             viewports = viewports_from_document(doc, graph, source=path)
             self._import_opacity_functions(doc, path)
+            self._import_colormaps(doc, path)
             camera = graph.active_camera_id
             fresh = self._replace_graph(graph)
             if viewports and self.restore_viewports is not None:
@@ -319,6 +321,15 @@ class SessionController(Controller):
         )
         if added:
             self.log("info", "imported opacity functions: " + ", ".join(added))
+
+    def _import_colormaps(self, doc: dict, path: PathLike) -> None:
+        """Add the document's embedded custom colormaps the library
+        lacks, logging the imported names on one line."""
+        added = custom_colormaps.library().import_missing(
+            custom_colormaps.colormaps_from_document(doc.get("colormaps"), str(path))
+        )
+        if added:
+            self.log("info", "imported colormaps: " + ", ".join(added))
 
     # -- new session ---------------------------------------------------------
 

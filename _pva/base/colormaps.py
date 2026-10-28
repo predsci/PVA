@@ -40,6 +40,8 @@ import logging
 from functools import cache
 from pathlib import Path
 
+from .opacity_functions import CUSTOM_PREFIX
+
 __all__ = [
     "colormap_catalog",
     "colormap_names",
@@ -265,7 +267,12 @@ def colormap_catalog() -> Categories:
     matplotlib-registered base name (no ``_r`` suffix, no known alias)
     not already listed -- omitted when empty.  Every name is a **base**
     (non-reversed) name; :func:`compose_cmap` builds the ``_r`` variant
-    on demand.
+    on demand.  Custom ``@name`` colormaps
+    (:mod:`~_pva.base.custom_colormaps`) register with matplotlib too
+    but never enter this catalog: their set changes as the user edits
+    the library, while this catalog is fixed for the process, so
+    :func:`~_pva.base.custom_colormaps.custom_colormap_names` lists
+    them live instead.
 
     Cached (:func:`functools.cache`): built once per process -- the
     first call pays the sunpy import cost (~2.3 s), every later call
@@ -295,7 +302,10 @@ def colormap_catalog() -> Categories:
         sorted(
             name
             for name in registered
-            if not name.endswith("_r") and name not in listed and name not in _ALIASES
+            if not name.endswith("_r")
+            and not name.startswith(CUSTOM_PREFIX)
+            and name not in listed
+            and name not in _ALIASES
         )
     )
     if other:

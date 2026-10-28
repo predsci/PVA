@@ -44,6 +44,8 @@ from _pva.base import NODE_REGISTRY
 from _pva.base import get_settings
 from _pva.base.paths import canonical_path, exports_dir
 from _pva.base.session import restore_params
+from _pva.base import custom_colormaps
+from _pva.base.custom_colormaps import CustomColormap
 from _pva.base.opacity_functions import (
     OpacityFunction,
     OpacityFunctions,
@@ -1711,6 +1713,49 @@ class TestPlotWiredDrivePorts:
         np.testing.assert_allclose(alpha[:3], 0.0, atol=1e-6)
         np.testing.assert_allclose(alpha[6:], 1.0, atol=1e-6)
         np.testing.assert_allclose(alpha[4], 0.5, atol=1e-6)
+
+
+class TestPlotCustomColormap:
+    @staticmethod
+    def _map(name: str = "map") -> CustomColormap:
+        return CustomColormap(name, ((0.0, "#000000"), (1.0, "#ff0000")))
+
+    def test_overlay_map_forwards_as_a_string(self):
+        custom_colormaps.register_overlay([self._map()])
+        node = PlotNode()
+        node.params.set("cmap", "@map")
+        spec = node.evaluate({"in": _valued_grid(np.arange(12.0))})
+        assert spec.passthrough["cmap"] == "@map"
+
+    def test_reverse_forwards_the_twin(self):
+        custom_colormaps.register_overlay([self._map()])
+        node = PlotNode()
+        node.params.set("cmap", "@map")
+        node.params.set("reverse", True)
+        spec = node.evaluate({"in": _valued_grid(np.arange(12.0))})
+        assert spec.passthrough["cmap"] == "@map_r"
+
+    def test_renders_through_the_call_kwargs(self):
+        import matplotlib
+
+        from _pva.base.plot3d import render_call_kwargs
+
+        custom_colormaps.register_overlay([self._map()])
+        node = PlotNode()
+        node.params.set("cmap", "@map")
+        spec = node.evaluate({"in": _valued_grid(np.arange(12.0))})
+        kwargs = render_call_kwargs(spec, first_actor=True)
+        assert kwargs["cmap"] == "@map"
+        assert matplotlib.colormaps[kwargs["cmap"]](1.0)[:3] == pytest.approx((1, 0, 0))
+
+    def test_unknown_name_fails(self):
+        node = PlotNode()
+        node.params.set("cmap", "@x")
+        with pytest.raises(
+            EvaluationError,
+            match="unknown colormap '@x': not in the library or this session",
+        ):
+            node.evaluate({"in": _valued_grid(np.arange(12.0))})
 
 
 class TestPlotCustomOpacity:

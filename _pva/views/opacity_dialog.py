@@ -18,6 +18,8 @@ instead of driving the dialog loop.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import numpy as np
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QPushButton,
     QSpinBox,
     QToolButton,
@@ -57,7 +60,34 @@ from ..base.opacity_shapes import (
 from .opacity_curve import OpacityCurve
 from .style import METRICS, qta_icon
 
-__all__ = ["OpacityFunctionDialog", "open_opacity_editor"]
+__all__ = [
+    "OpacityFunctionDialog",
+    "fill_library_list",
+    "library_list",
+    "open_opacity_editor",
+]
+
+
+def library_list(parent: QWidget) -> QListWidget:
+    """The editors' saved-library list (chrome role ``library_list``):
+    rows padded horizontally only, their height fixed per item by
+    :func:`fill_library_list`, so the painted row box is exactly the
+    row the view reserves and neighboring rows never overlap."""
+    listw = QListWidget(parent)
+    listw.setProperty("role", "library_list")
+    listw.setMaximumWidth(180)
+    return listw
+
+
+def fill_library_list(listw: QListWidget, names: Iterable[str]) -> None:
+    """Replace ``listw``'s rows with ``names``, one fixed-height
+    (``METRICS["combo_row_h"]``) row each."""
+    row_h = int(METRICS["combo_row_h"])
+    listw.clear()
+    for name in names:
+        item = QListWidgetItem(name)
+        item.setSizeHint(QSize(0, row_h))
+        listw.addItem(item)
 
 
 class OpacityFunctionDialog(QDialog):
@@ -96,8 +126,7 @@ class OpacityFunctionDialog(QDialog):
         self._result: str | None = None
 
         outer = QHBoxLayout(self)
-        self._list = QListWidget(self)
-        self._list.setMaximumWidth(180)
+        self._list = library_list(self)
         outer.addWidget(self._list)
 
         right = QVBoxLayout()
@@ -271,8 +300,7 @@ class OpacityFunctionDialog(QDialog):
     def _refresh_list(self) -> None:
         keep = self._list.currentItem().text() if self._list.currentItem() else None
         self._list.blockSignals(True)
-        self._list.clear()
-        self._list.addItems(self._store.names())
+        fill_library_list(self._list, self._store.names())
         self._list.blockSignals(False)
         if keep is not None:
             self._select_in_list(keep, load=False)
@@ -385,9 +413,9 @@ def _colormap_colors(cmap: str | None) -> np.ndarray | None:
     if not cmap:
         return None
     # Deferred: `.editors` imports this module.
-    from .editors import _resolved_colormap
+    from .editors import resolved_colormap
 
     try:
-        return np.asarray(_resolved_colormap(cmap).lut(256), dtype=float)
+        return np.asarray(resolved_colormap(cmap).lut(256), dtype=float)
     except Exception:
         return None

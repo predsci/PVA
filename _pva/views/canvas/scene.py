@@ -1865,9 +1865,8 @@ class GraphScene(QGraphicsScene):
     ) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.scenePos()
-            item = (
-                self._edge_at(pos) if self._target_at(pos) is None else None
-            )
+            target = self._target_at(pos)
+            item = self._edge_at(pos) if target is None else None
             if item is not None and item.geometry is not None:
                 waypoints = item.waypoints()
                 index = item.waypoint_at(pos)
@@ -1888,7 +1887,27 @@ class GraphScene(QGraphicsScene):
                     self.routeEditRequested.emit(item.edge, tuple(edited))
                     event.accept()
                     return
+            if target is None and item is None:
+                gid = self._box_at(pos)
+                if gid is not None:
+                    QTimer.singleShot(
+                        0, lambda: self.groupCollapseToggled.emit(gid, True)
+                    )
+                    event.accept()
+                    return
         super().mouseDoubleClickEvent(event)
+
+    def _box_at(self, scene_pos: QPointF) -> int | None:
+        """The id of the innermost expanded group box whose frame
+        contains ``scene_pos``, or ``None``."""
+        best: tuple[float, int] | None = None
+        for gid, box in self._group_boxes.items():
+            rect = box._card_rect()
+            if rect.contains(box.mapFromScene(scene_pos)):
+                area = rect.width() * rect.height()
+                if best is None or area < best[0]:
+                    best = (area, gid)
+        return None if best is None else best[1]
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 (Qt API)
         if event.key() == Qt.Key.Key_Escape and self._cancel_gestures():

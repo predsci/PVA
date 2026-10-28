@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+import shiboken6
 from PySide6.QtCore import Qt
 
 from _pva.base.opacity_functions import (
@@ -30,6 +31,7 @@ def dialog(offscreen_qapp, store):
     dlg = OpacityFunctionDialog(store, None)
     yield dlg
     dlg.close()
+    shiboken6.delete(dlg)
 
 
 class TestDialog:
@@ -50,6 +52,7 @@ class TestDialog:
         assert dlg.curve().interp() == "step"
         assert dlg.curve().points() == ((0.0, 0.0), (1.0, 0.5))
         dlg.close()
+        shiboken6.delete(dlg)
 
     def test_current_value_from_the_session_overlay(
         self, offscreen_qapp, store
@@ -59,6 +62,7 @@ class TestDialog:
         assert dlg.name() == "Embedded"
         assert dlg.curve().points()[-1] == (1.0, 0.3)
         dlg.close()
+        shiboken6.delete(dlg)
         clear_overlay()
 
     def test_selecting_a_row_loads_it(self, dialog) -> None:

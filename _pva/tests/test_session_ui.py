@@ -550,6 +550,23 @@ class TestUnsavedPrompt:
 # ---------------------------------------------------------------------------
 
 
+class TestOpenAbout:
+    def test_open_about_single_instance(
+        self, files: SessionFiles, offscreen_qapp
+    ) -> None:
+        files.open_about()
+        first = files._about_dialog
+        assert first is not None
+        files.open_about()
+        assert files._about_dialog is first
+        first.close()
+        offscreen_qapp.processEvents()
+        assert files._about_dialog is None
+        files.open_about()
+        assert files._about_dialog is not None
+        assert files._about_dialog is not first
+
+
 class TestOpenSettings:
     def test_single_instance(self, files: SessionFiles) -> None:
         files.open_settings()

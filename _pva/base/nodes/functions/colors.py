@@ -30,6 +30,7 @@ from collections.abc import Iterable
 import numpy as np
 from astropy import units as u
 
+from ... import custom_colormaps
 from ...colormaps import colormap_names, compose_cmap
 from ...dataset import FieldLines, GridDataset, StackDataset
 from ...mesh import MeshDataset
@@ -196,6 +197,15 @@ class ColormapNode(FunctionNode):
                 self.params["cmap"].value, bool(self.params["reverse"].value)
             )
             require(self, cmap_name is not None, "no colormap selected")
+            cmap_value = self.params["cmap"].value
+            if custom_colormaps.is_custom(cmap_value):
+                require(
+                    self,
+                    custom_colormaps.resolve(custom_colormaps.custom_name(cmap_value))
+                    is not None,
+                    f"unknown colormap {cmap_value!r}: not in the library or "
+                    "this session",
+                )
             cmap = matplotlib.colormaps[cmap_name]
             rgba = np.array(cmap(norm(values)), dtype=np.float64)
             alpha_value = self.params["alpha"].value

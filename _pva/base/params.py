@@ -103,8 +103,8 @@ class ParamKind(enum.Enum):
     #: ``_r``-suffixed twin (the domain-widening CHOICE session loading
     #: used to admit); blank is ``None``, like CHOICE.  Picked by
     #: ``views/editors.py``'s ``QColormapComboBox`` editor (gradient
-    #: swatches, type-to-filter) -- replaces the former "CHOICE +
-    #: choice_groups" grouped-picker encoding.
+    #: swatches, type-to-filter) beside an "Edit..." button that opens
+    #: the custom-colormap editor; a custom map is stored as ``@name``.
     COLORMAP = "colormap"
     #: An ordered tuple of per-quantity mappings -- one card per
     #: directory-set quantity (SCHEMA, "directory sets", Stage
@@ -216,7 +216,8 @@ class Parameter:
     editor : str, optional
         Names a specialized editor the parameter form offers beside the
         generic one (``"opacity_function"`` adds an "Edit..." button to a
-        NUMCHOICE).  Presentation only.
+        NUMCHOICE; every COLORMAP gets one for the custom-colormap
+        editor).  Presentation only.
     minimum, maximum : int, float, or str, optional
         Inclusive bounds for numeric kinds (applied per-endpoint on
         RANGE, per-component on VECTOR); for DATETIME these are ISO
@@ -996,17 +997,26 @@ class Parameter:
         """COLORMAP validator: a str member of :func:`~_pva.base.
         colormaps.colormap_names` or its legacy ``_r``-suffixed twin
         (the same domain-widening CHOICE session loading used to
-        admit) -- blank (``None``) passes through untouched via
-        :meth:`_validate`'s own top-of-method check, exactly like
-        CHOICE.  ``colormap_names`` is imported lazily, here, so this
-        module never pays the sunpy catalog-build cost at import time."""
+        admit), or a custom ``@name`` kept verbatim (its existence is
+        checked when the node evaluates) -- blank (``None``) passes
+        through untouched via :meth:`_validate`'s own top-of-method
+        check, exactly like CHOICE.  ``colormap_names`` is imported lazily,
+        here, so this module never pays the sunpy catalog-build cost at
+        import time."""
         from .colormaps import colormap_names
+        from .custom_colormaps import custom_name, is_custom
 
         name = self.name
         if not isinstance(value, str):
             raise ValidationError(
                 f"parameter {name!r}: expected str, got {type(value).__name__}"
             )
+        if is_custom(value):
+            if not custom_name(value).strip():
+                raise ValidationError(
+                    f"parameter {name!r}: a custom colormap needs a name after '@'"
+                )
+            return value
         names = colormap_names()
         base = value[:-2] if value not in names and value.endswith("_r") else value
         if base not in names:

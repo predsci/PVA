@@ -7036,3 +7036,50 @@ class TestSessionLoadImportsOpacityFunctions:
         assert not [
             r for r in rig.terminal.records() if "imported opacity" in r.message
         ]
+
+
+class TestSessionLoadImportsColormaps:
+    @staticmethod
+    def _saved_with_map(tmp_path: Path):
+        from _pva.base.custom_colormaps import (
+            CustomColormap,
+            CustomColormaps,
+            clear_overlay,
+            set_library,
+        )
+
+        cmap = CustomColormap("ember", ((0.0, "#000000"), (1.0, "#ffcc00")), "linear")
+        set_library(CustomColormaps([cmap], autosave=False))
+        rig, _editing, session = TestSessionCurrentPathAndModified()._build_rig()
+        plot = PlotNode()
+        plot.params.set("cmap", "@ember")
+        rig.add(plot)
+        written = session.save(tmp_path / "scene")
+        set_library(CustomColormaps([], autosave=False))
+        clear_overlay()
+        return rig, session, written, cmap
+
+    def test_missing_embedded_map_joins_the_library_and_is_logged(
+        self, tmp_path: Path
+    ) -> None:
+        from _pva.base import custom_colormaps
+
+        rig, session, written, cmap = self._saved_with_map(tmp_path)
+        assert session.load(written) is not None
+        assert custom_colormaps.library().get("ember") == cmap
+        infos = [r.message for r in rig.terminal.records() if r.severity == "info"]
+        assert [m for m in infos if "imported colormaps: ember" in m]
+
+    def test_existing_library_map_is_kept_and_not_logged(self, tmp_path: Path) -> None:
+        from _pva.base import custom_colormaps
+
+        rig, session, written, _cmap = self._saved_with_map(tmp_path)
+        mine = custom_colormaps.CustomColormap(
+            "ember", ((0.0, "#ffffff"), (1.0, "#000000")), "step"
+        )
+        custom_colormaps.set_library(
+            custom_colormaps.CustomColormaps([mine], autosave=False)
+        )
+        assert session.load(written) is not None
+        assert custom_colormaps.library().get("ember") == mine
+        assert not [r for r in rig.terminal.records() if "imported colormaps" in r.message]

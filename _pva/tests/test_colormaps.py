@@ -103,6 +103,26 @@ class TestNoDuplicates:
         assert len(names) == len(set(names))
 
 
+class TestCustomNamesStayOut:
+    def test_registered_custom_colormap_never_enters_the_catalog(self):
+        # A library '@name' registered with matplotlib before the
+        # catalog is first built must not be swept into "Other": the
+        # catalog is cached for the process, so it would outlive the
+        # colormap's deletion and the picker would then resolve a name
+        # that no longer exists.
+        from matplotlib.colors import ListedColormap
+
+        name = "@catalog_probe"
+        matplotlib.colormaps.register(ListedColormap(["#000000", "#ffffff"]), name=name)
+        colormap_catalog.cache_clear()
+        try:
+            assert name not in colormap_names()
+            assert not any(n.startswith("@") for n in colormap_names())
+        finally:
+            matplotlib.colormaps.unregister(name)
+            colormap_catalog.cache_clear()
+
+
 class TestIsColormap:
     def test_known_name(self):
         assert is_colormap("viridis") is True

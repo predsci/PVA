@@ -56,6 +56,7 @@ from ..base.recents import (
 from ..base.session import EXTENSION
 from ..base.settings import get_settings
 from ..utils.typing import PathLike
+from .about import AboutDialog
 from .menus import FileMenu, ask_save_name
 from .settings import SettingsDialog
 from .style_refresh import refresh_plotter_theme, refresh_style
@@ -105,7 +106,8 @@ def ask_discard(parent: QWidget | None) -> str:
 
 class SessionFiles(QObject):
     """Owns the File menu's file-system side: dialogs, recents, the
-    window title, the unsaved-changes prompt, and the Settings dialog.
+    window title, the unsaved-changes prompt, and the Settings and About
+    windows (each a single live instance).
 
     Parameters
     ----------
@@ -148,6 +150,7 @@ class SessionFiles(QObject):
         self._recents_path = recents_path
         self.before_replace: Callable[[], None] | None = None
         self._settings_dialog: SettingsDialog | None = None
+        self._about_dialog: AboutDialog | None = None
         #: Called with ``(key, value)`` for every setting the dialog
         #: applies (:meth:`open_settings` wires the dialog's own
         #: ``settingApplied``) -- the assembly injects ``self.
@@ -175,6 +178,7 @@ class SessionFiles(QObject):
         menu.saveTemplateRequested.connect(self.save_project_template)
         menu.clearRecentRequested.connect(self.clear_recents)
         menu.settingsRequested.connect(self.open_settings)
+        menu.aboutRequested.connect(self.open_about)
 
     # -- recents ---------------------------------------------------------------
 
@@ -370,6 +374,21 @@ class SessionFiles(QObject):
         # `destroyed` (fires regardless of how the window closed),
         # never `finished` (not reliably emitted for every close path).
         self._settings_dialog = None
+
+    def open_about(self) -> None:
+        """Open the About window: a single live instance (raised, not
+        duplicated, on a repeat request)."""
+        if self._about_dialog is not None:
+            self._about_dialog.raise_()
+            self._about_dialog.activateWindow()
+            return
+        dialog = AboutDialog(parent=self._window)
+        dialog.destroyed.connect(self._on_about_dialog_destroyed)
+        self._about_dialog = dialog
+        dialog.show()
+
+    def _on_about_dialog_destroyed(self, *_args: object) -> None:
+        self._about_dialog = None
 
     def confirm_settings_close(self) -> bool:
         """Whether it is safe to quit the app right now: ``True`` with

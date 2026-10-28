@@ -26,7 +26,7 @@ from PySide6.QtWidgets import QApplication, QSplashScreen, QWidget
 from .branding import APP_NAME, app_version, logo_pixmap
 from .style import APP, CHROME, FONTS, METRICS
 
-__all__ = ["PvaSplash"]
+__all__ = ["PvaSplash", "paint_identity", "paint_logo"]
 
 #: The widest variant of the loading line (three dots) -- the loading
 #: text's fixed-width rect is sized to this so the animation never
@@ -42,6 +42,52 @@ _PUMP_SLICE_MS = 50
 #: ms -- a safety valve in case the platform never delivers one. Not a
 #: visual value, so not a style key.
 _FIRST_PAINT_WAIT_MS = 250
+
+
+def paint_logo(painter: QPainter, width: float) -> float:
+    """Draw the logo centered in ``width`` at the top padding and
+    return the y just below it (plus the line gap).  A missing logo
+    draws nothing but still advances.  Shared by the splash card and
+    the About window."""
+    pad = float(METRICS["splash_pad"])
+    logo_size = int(METRICS["splash_logo_size"])
+    logo = logo_pixmap(logo_size)
+    if not logo.isNull():
+        x = (width - logo.width()) / 2.0
+        painter.drawPixmap(int(x), int(pad), logo)
+    return pad + logo_size + pad / 4.0
+
+
+def paint_identity(painter: QPainter, width: float, y: float) -> float:
+    """Paint the app name and ``v<version>`` centered in ``width``,
+    starting at ``y``; return the y below the version line plus the
+    line gap.  Shared by the splash and the About window."""
+    gap = float(METRICS["splash_pad"]) / 4.0
+
+    title_font = QFont()
+    title_font.setBold(bool(FONTS["splash_title_bold"]))
+    title_font.setPointSizeF(float(FONTS["splash_title_size"]))
+    title_h = QFontMetrics(title_font).height()
+    painter.setFont(title_font)
+    painter.setPen(QColor(CHROME["text"]))
+    painter.drawText(
+        QRectF(0.0, y, width, title_h),
+        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+        APP_NAME,
+    )
+    y += title_h + gap
+
+    version_font = QFont()
+    version_font.setPointSizeF(float(FONTS["splash_version_size"]))
+    version_h = QFontMetrics(version_font).height()
+    painter.setFont(version_font)
+    painter.setPen(QColor(CHROME["text_muted"]))
+    painter.drawText(
+        QRectF(0.0, y, width, version_h),
+        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+        f"v{app_version()}",
+    )
+    return y + version_h + gap
 
 
 class PvaSplash(QSplashScreen):
@@ -85,12 +131,7 @@ class PvaSplash(QSplashScreen):
             painter.setBrush(QBrush(QColor(CHROME["window"])))
             painter.drawPath(path)
 
-            logo_size = int(METRICS["splash_logo_size"])
-            pad = float(METRICS["splash_pad"])
-            logo = logo_pixmap(logo_size)
-            if not logo.isNull():
-                x = (width - logo.width()) / 2.0
-                painter.drawPixmap(int(x), int(pad), logo)
+            paint_logo(painter, float(width))
         finally:
             painter.end()
         return pixmap
@@ -158,7 +199,7 @@ class PvaSplash(QSplashScreen):
 
     def drawContents(self, painter: QPainter) -> None:  # noqa: N802 (Qt API)
         """Paint the app name, version, and animated loading line below
-        the logo, each centerc; the loading line's rect is sized to the
+        the logo, each centered; the loading line's rect is sized to the
         widest dot count so the line's start position never shifts."""
         width = float(METRICS["splash_width"])
         pad = float(METRICS["splash_pad"])
@@ -166,32 +207,7 @@ class PvaSplash(QSplashScreen):
         gap = pad / 4.0
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        y = pad + logo_size + gap
-
-        title_font = QFont()
-        title_font.setBold(bool(FONTS["splash_title_bold"]))
-        title_font.setPointSizeF(float(FONTS["splash_title_size"]))
-        title_h = QFontMetrics(title_font).height()
-        painter.setFont(title_font)
-        painter.setPen(QColor(CHROME["text"]))
-        painter.drawText(
-            QRectF(0.0, y, width, title_h),
-            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-            APP_NAME,
-        )
-        y += title_h + gap
-
-        version_font = QFont()
-        version_font.setPointSizeF(float(FONTS["splash_version_size"]))
-        version_h = QFontMetrics(version_font).height()
-        painter.setFont(version_font)
-        painter.setPen(QColor(CHROME["text_muted"]))
-        painter.drawText(
-            QRectF(0.0, y, width, version_h),
-            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-            f"v{app_version()}",
-        )
-        y += version_h + gap
+        y = paint_identity(painter, width, pad + logo_size + gap)
 
         status_font = QFont()
         status_font.setPointSizeF(float(FONTS["splash_status_size"]))

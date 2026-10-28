@@ -5095,3 +5095,262 @@ class TestGridSnapping:
         assert len(requests) == 1
         snapped_x = round(mid / 24.0) * 24.0
         assert any(abs(p[0] - snapped_x) < 1e-9 and abs(p[1] - y0) < 1e-9 for p in requests[0])
+
+
+# -----------------------------------------------------------------------------
+# double-click: node payload dropdown, group collapse
+# -----------------------------------------------------------------------------
+
+
+class TestNodeDoubleClick:
+    """Double-click on a node card toggles the payload dropdown; the
+    title text still renames and the cache radio never toggles."""
+
+    @staticmethod
+    def _item():
+        return TestToggleChevron._make_expandable_item()
+
+    def test_body_double_click_flips_expansion(self, qapp) -> None:
+        item = self._item()
+        expanded: list[bool] = []
+        drags: list[int] = []
+        cache: list[object] = []
+        item.expandedChanged.connect(lambda *a: expanded.append(True))
+        item.dragStarted.connect(drags.append)
+        item.cacheToggled.connect(lambda *a: cache.append(a))
+        event = _FakeMouseEvent(item._toggle_rect().center())
+        item.mouseDoubleClickEvent(event)
+        assert event.accepted is True
+        assert item.expanded is True
+        assert len(expanded) == 1
+        assert drags == []
+        assert cache == []
+
+    def test_second_double_click_flips_back(self, qapp) -> None:
+        item = self._item()
+        item.mouseDoubleClickEvent(_FakeMouseEvent(item._toggle_rect().center()))
+        item.mouseDoubleClickEvent(_FakeMouseEvent(item._toggle_rect().center()))
+        assert item.expanded is False
+
+    def test_title_double_click_renames_without_toggling(self, qapp) -> None:
+        item = self._item()
+        event = _FakeMouseEvent(item._title_rect().center())
+        item.mouseDoubleClickEvent(event)
+        assert item._editor is not None
+        assert event.accepted is True
+        assert item.expanded is False
+
+    def test_cache_radio_double_click_does_nothing(self, qapp) -> None:
+        item = self._item()
+        cache: list[object] = []
+        item.cacheToggled.connect(lambda *a: cache.append(a))
+        event = _FakeMouseEvent(item._cache_toggle_rect().center())
+        item.mouseDoubleClickEvent(event)
+        assert event.accepted is True
+        assert item.expanded is False
+        assert cache == []
+
+    def test_node_without_payload_is_a_no_op(self, qapp) -> None:
+        from _pva.base import Graph
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.node_item import NodeItem
+
+        gmodel = GraphModel(Graph())
+        nid = gmodel.add_node(_NoteHostNode())
+        item = NodeItem(gmodel.node_model(nid))
+        assert item.expandable is False
+        event = _FakeMouseEvent(item._toggle_rect().center())
+        item.mouseDoubleClickEvent(event)
+        assert item.expanded is False
+
+
+class TestGroupDoubleClick:
+    """Double-click expands a collapsed card, collapses an expanded
+    box from its title band or its empty interior, and leaves rename
+    and the +/- controls alone."""
+
+    @staticmethod
+    def _build(*, collapsed: bool):
+        gmodel, node_id, scene = TestSceneItemLifetime._one_node_scene()
+        gid = gmodel.add_group("G", [node_id], collapsed=collapsed)
+        seen: list[tuple[int, bool]] = []
+        scene.groupCollapseToggled.connect(lambda g, c: seen.append((g, c)))
+        return gmodel, node_id, scene, gid, seen
+
+    # -- collapsed card ------------------------------------------------
+
+    def test_card_body_expands_after_the_event_returns(self, offscreen_qapp) -> None:
+        _g, _n, scene, gid, seen = self._build(collapsed=True)
+        card = scene.group_card(gid)
+        from PySide6.QtCore import QPointF
+
+        point = QPointF(card._card_rect().center().x(), card._card_rect().bottom() - 2)
+        assert not card._title_rect().contains(point)
+        assert not card._expand_rect().contains(point)
+        event = _FakeMouseEvent(point)
+        card.mouseDoubleClickEvent(event)
+        assert event.accepted is True
+        assert seen == []
+        offscreen_qapp.processEvents()
+        assert seen == [(gid, False)]
+
+    def test_card_title_renames_without_toggling(self, offscreen_qapp) -> None:
+        _g, _n, scene, gid, seen = self._build(collapsed=True)
+        card = scene.group_card(gid)
+        card.mouseDoubleClickEvent(_FakeMouseEvent(card._title_rect().center()))
+        offscreen_qapp.processEvents()
+        assert card._editor is not None
+        assert seen == []
+
+    def test_card_plus_control_does_not_toggle(self, offscreen_qapp) -> None:
+        _g, _n, scene, gid, seen = self._build(collapsed=True)
+        card = scene.group_card(gid)
+        event = _FakeMouseEvent(card._expand_rect().center())
+        card.mouseDoubleClickEvent(event)
+        offscreen_qapp.processEvents()
+        assert event.accepted is True
+        assert seen == []
+
+    # -- expanded box --------------------------------------------------
+
+    def test_box_band_collapses_after_the_event_returns(self, offscreen_qapp) -> None:
+        _g, _n, scene, gid, seen = self._build(collapsed=False)
+        box = scene.group_box(gid)
+        from PySide6.QtCore import QPointF
+
+        band = box._band_rect()
+        point = QPointF(band.left() + 1, band.center().y())
+        assert not box._title_rect().contains(point)
+        assert not box._collapse_rect().contains(point)
+        event = _FakeMouseEvent(point)
+        box.mouseDoubleClickEvent(event)
+        assert event.accepted is True
+        assert seen == []
+        offscreen_qapp.processEvents()
+        assert seen == [(gid, True)]
+
+    def test_box_title_renames_without_toggling(self, offscreen_qapp) -> None:
+        _g, _n, scene, gid, seen = self._build(collapsed=False)
+        box = scene.group_box(gid)
+        box.mouseDoubleClickEvent(_FakeMouseEvent(box._title_rect().center()))
+        offscreen_qapp.processEvents()
+        assert box._editor is not None
+        assert seen == []
+
+    def test_box_minus_control_does_not_toggle(self, offscreen_qapp) -> None:
+        _g, _n, scene, gid, seen = self._build(collapsed=False)
+        box = scene.group_box(gid)
+        event = _FakeMouseEvent(box._collapse_rect().center())
+        box.mouseDoubleClickEvent(event)
+        offscreen_qapp.processEvents()
+        assert event.accepted is True
+        assert seen == []
+
+    def test_box_body_is_ignored(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import QPointF
+
+        _g, _n, scene, gid, seen = self._build(collapsed=False)
+        box = scene.group_box(gid)
+        event = _FakeMouseEvent(QPointF(box._band_rect().center().x(), box._band_rect().bottom() + 5))
+        event.accepted = True
+        box.mouseDoubleClickEvent(event)
+        offscreen_qapp.processEvents()
+        assert event.accepted is False
+        assert seen == []
+
+
+class TestSceneInteriorDoubleClick:
+    """Double-click on empty canvas inside an expanded box collapses
+    the innermost such box."""
+
+    @staticmethod
+    def _double(scene, point):
+        from PySide6.QtCore import Qt
+
+        event = _RouteRig.event("double", (point.x(), point.y()), Qt.MouseButton.LeftButton)
+        scene.mouseDoubleClickEvent(event)
+        return event
+
+    @staticmethod
+    def _corner(box):
+        """A point just inside the box's lower-left corner, in scene
+        coordinates -- empty frame, clear of the member node."""
+        from PySide6.QtCore import QPointF
+
+        rect = box._card_rect()
+        return box.mapToScene(QPointF(rect.left() + 2, rect.bottom() - 2))
+
+    def test_interior_collapses_box(self, offscreen_qapp) -> None:
+        gmodel, node_id, scene = TestSceneItemLifetime._one_node_scene()
+        gid = gmodel.add_group("G", [node_id], collapsed=False)
+        seen: list[tuple[int, bool]] = []
+        scene.groupCollapseToggled.connect(lambda g, c: seen.append((g, c)))
+        point = self._corner(scene.group_box(gid))
+        assert scene._target_at(point) is None
+        event = self._double(scene, point)
+        assert event.isAccepted()
+        assert seen == []
+        offscreen_qapp.processEvents()
+        assert seen == [(gid, True)]
+
+    def test_nested_groups_toggle_only_the_inner(self, offscreen_qapp) -> None:
+        gmodel, scene, outer, inner, a_id, b_id = TestNestedGroupsScene._build(
+            outer_collapsed=False, inner_collapsed=False
+        )
+        gmodel.node_model(a_id).set_position(0.0, 0.0)
+        gmodel.node_model(b_id).set_position(900.0, 0.0)
+        seen: list[tuple[int, bool]] = []
+        scene.groupCollapseToggled.connect(lambda g, c: seen.append((g, c)))
+        inner_box = scene.group_box(inner)
+        outer_box = scene.group_box(outer)
+        point = self._corner(inner_box)
+        assert outer_box._card_rect().contains(outer_box.mapFromScene(point))
+        assert scene._target_at(point) is None
+        self._double(scene, point)
+        offscreen_qapp.processEvents()
+        assert seen == [(inner, True)]
+
+    def test_outside_every_box_does_nothing(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import QPointF
+
+        gmodel, node_id, scene = TestSceneItemLifetime._one_node_scene()
+        gid = gmodel.add_group("G", [node_id], collapsed=False)
+        seen: list[tuple[int, bool]] = []
+        scene.groupCollapseToggled.connect(lambda g, c: seen.append((g, c)))
+        box = scene.group_box(gid)
+        far = box.mapToScene(
+            QPointF(box.boundingRect().right() + 500, box.boundingRect().bottom() + 500)
+        )
+        self._double(scene, far)
+        offscreen_qapp.processEvents()
+        assert seen == []
+
+    def test_shadow_halo_does_not_toggle(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import QPointF
+
+        gmodel, node_id, scene = TestSceneItemLifetime._one_node_scene()
+        gid = gmodel.add_group("G", [node_id], collapsed=False)
+        seen: list[tuple[int, bool]] = []
+        scene.groupCollapseToggled.connect(lambda g, c: seen.append((g, c)))
+        box = scene.group_box(gid)
+        frame = box._card_rect()
+        point = box.mapToScene(QPointF(frame.left() - 8, frame.center().y()))
+        assert box.boundingRect().contains(box.mapFromScene(point))
+        assert not frame.contains(box.mapFromScene(point))
+        assert scene._target_at(point) is None
+        self._double(scene, point)
+        offscreen_qapp.processEvents()
+        assert seen == []
+
+    def test_member_node_receives_the_double_click(self, offscreen_qapp) -> None:
+        gmodel, node_id, scene = TestSceneItemLifetime._one_node_scene()
+        gid = gmodel.add_group("G", [node_id], collapsed=False)
+        seen: list[tuple[int, bool]] = []
+        scene.groupCollapseToggled.connect(lambda g, c: seen.append((g, c)))
+        node = scene.node_item(node_id)
+        point = node.mapToScene(node._title_rect().center())
+        assert scene._target_at(point) is node
+        self._double(scene, point)
+        offscreen_qapp.processEvents()
+        assert seen == []
+        assert gid in scene._group_boxes

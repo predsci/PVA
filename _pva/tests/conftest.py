@@ -34,6 +34,7 @@ import numpy as np
 import psi_io
 import pytest
 
+from _pva.base import custom_colormaps
 from _pva.base.opacity_functions import clear_overlay, set_library
 from _pva.tests.helpers import (
     MAS_F,
@@ -50,15 +51,20 @@ from _pva.tests.helpers import (
 def pva_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Point ``PVA_HOME`` at a fresh ``tmp_path`` subdirectory for every
     test (autouse) -- tests must never touch the real PVA home.  The
-    process-wide opacity-function library and session overlay are reset
-    around each test so none leaks a store loaded from another home."""
+    process-wide opacity-function and colormap libraries and session
+    overlays are reset around each test so none leaks a store loaded
+    from another home."""
     home = tmp_path / "pva_home"
     monkeypatch.setenv("PVA_HOME", str(home))
     set_library(None)
     clear_overlay()
+    custom_colormaps.set_library(None)
+    custom_colormaps.clear_overlay()
     yield home
     set_library(None)
     clear_overlay()
+    custom_colormaps.set_library(None)
+    custom_colormaps.clear_overlay()
 
 
 #: Local directories real MAS sample data might live under, in the
