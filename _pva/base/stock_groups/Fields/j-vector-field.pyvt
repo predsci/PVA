@@ -1,0 +1,29 @@
+version: 1.0.0
+name: J Vector Field
+nodes:
+- type: MAS File
+  title: Coronal run
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils-run
+    dataset: MAS corona
+    quantities:
+    - {name: jr, quantity: ''}
+    - {name: jt, quantity: ''}
+    - {name: jp, quantity: ''}
+- type: Vector Field
+  title: J field
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+- type: Read
+  title: Read All
+  position: [600, 0]
+  ports: {inputs: left, outputs: right}
+edges:
+- {src: 0, dst: 1, port: r, component: jr}
+- {src: 0, dst: 1, port: t, component: jt}
+- {src: 0, dst: 1, port: p, component: jp}
+- {src: 1, dst: 2, port: reader}
+groups: []
+notes: []

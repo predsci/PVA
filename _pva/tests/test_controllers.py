@@ -1669,6 +1669,31 @@ class TestAutoExport:
         assert any(str(target) in r.message for r in infos)
         assert src.count == 1
 
+    def test_unwritable_folder_logs_an_error_and_the_pass_completes(
+        self, rig: Rig, tmp_path: Path
+    ) -> None:
+        blocker = tmp_path / "blocker"
+        blocker.write_text("x")
+        _, exporter, _, completed = self._setup(rig, tmp_path)
+        exporter.params.set("directory", str(blocker / "deeper"))
+        rig.scheduler.request_pass()
+        assert completed == []
+        errors = [r for r in rig.terminal.records() if r.severity == "error"]
+        assert any(r.message.startswith("export: ") for r in errors)
+
+    def test_unwritable_folder_through_run_export(
+        self, rig: Rig, tmp_path: Path
+    ) -> None:
+        blocker = tmp_path / "blocker"
+        blocker.write_text("x")
+        _, exporter, _, completed = self._setup(rig, tmp_path)
+        exporter.params.set("auto", False)
+        exporter.params.set("directory", str(blocker / "deeper"))
+        assert rig.scheduler.run_export(exporter.id) is None
+        assert completed == []
+        errors = [r for r in rig.terminal.records() if r.severity == "error"]
+        assert any(r.message.startswith("export: ") for r in errors)
+
     def test_clean_pass_writes_nothing(self, rig: Rig, tmp_path: Path) -> None:
         _, _, _, completed = self._setup(rig, tmp_path)
         rig.scheduler.request_pass()

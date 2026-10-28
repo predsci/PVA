@@ -891,14 +891,21 @@ class TestGroupsMenu:
         menu = GroupsMenu()
         assert menu._stock_menu.actions()  # at least the shipped stock templates
 
-    def test_stock_menu_nests_readers(self, qapp) -> None:
+    def test_stock_menu_nests_folders(self, qapp) -> None:
         from PySide6.QtWidgets import QMenu
 
         menu = GroupsMenu()
         submenus = {m.title(): m for m in menu._stock_menu.findChildren(QMenu)}
-        assert "Readers" in submenus
-        reader_labels = {a.text() for a in submenus["Readers"].actions()}
-        assert reader_labels == {"MAS Reader", "POT3D Reader"}
+        assert "Fields" in submenus
+        assert "Readers" not in submenus
+        field_labels = {a.text() for a in submenus["Fields"].actions()}
+        assert field_labels == {
+            "B Vector Field",
+            "J Vector Field",
+            "J over B",
+            "Null Points",
+            "V Vector Field",
+        }
         top_level = [a.text() for a in menu._stock_menu.actions() if a.menu() is None]
         assert top_level == []
 
@@ -1051,12 +1058,12 @@ class TestBuildCanvasMenu:
         submenus = {m.title(): m for m in menu.findChildren(QMenu)}
         assert "Stock" in submenus and "Saved" in submenus
         stock_submenus = {m.title(): m for m in submenus["Stock"].findChildren(QMenu)}
-        assert "Readers" in stock_submenus
+        assert "Slices" in stock_submenus
         mas_action = next(
-            a for a in stock_submenus["Readers"].actions() if a.text() == "MAS Reader"
+            a for a in stock_submenus["Slices"].actions() if a.text() == "Radial Slice"
         )
         mas_action.trigger()
-        assert picked == [stock.flat()["Readers / MAS Reader"]]
+        assert picked == [stock.flat()["Slices / Radial Slice"]]
 
     def test_canvas_menu_add_note_entry_calls_back(self, qapp) -> None:
         """SCHEMA, "Notes": the empty-canvas menu's "Add Note" entry,
@@ -1103,7 +1110,7 @@ class TestBuildCanvasMenu:
 
         added: list[str] = []
         templates: list[Path] = []
-        path = Path("/tmp/mas_reader.pyvt")
+        path = Path("/tmp/radial-slice.pyvt")
         menu = build_canvas_menu(
             NODE_REGISTRY,
             added.append,
@@ -1111,14 +1118,14 @@ class TestBuildCanvasMenu:
             TemplateTree(),
             TemplateTree(),
             favorite_nodes=["Slice"],
-            favorite_groups=[("Readers / MAS Reader", path)],
+            favorite_groups=[("Slices / Radial Slice", path)],
             favorites_shown=True,
         )
         favorites = next(m for m in menu.findChildren(QMenu) if m.title() == "Favorites")
         actions = favorites.actions()
         assert [a.text() for a in actions if not a.isSeparator()] == [
             "Slice",
-            "Readers / MAS Reader",
+            "Slices / Radial Slice",
         ]
         assert actions[1].isSeparator()
         actions[0].trigger()
@@ -1168,8 +1175,8 @@ class TestFavoritesMenu:
     def _mas_row():
         from _pva.base.templates import stock_groups_dir
 
-        path = stock_groups_dir() / "Readers" / "mas_reader.pyvt"
-        return ("stock:Readers/mas_reader", "Readers / MAS Reader", path)
+        path = stock_groups_dir() / "Slices" / "radial-slice.pyvt"
+        return ("stock:Slices/radial-slice", "Slices / Radial Slice", path)
 
     def test_title_and_none_placeholder(self, offscreen_qapp):
         menu = self._menu()
@@ -1188,7 +1195,7 @@ class TestFavoritesMenu:
         assert [a.text() for a in actions if not a.isSeparator()] == [
             "Slice",
             "Tracer",
-            "Readers / MAS Reader",
+            "Slices / Radial Slice",
             "Clear Favorites",
         ]
         assert actions[2].isSeparator()
@@ -1208,7 +1215,7 @@ class TestFavoritesMenu:
         got: list = []
         menu.templateRequested.connect(got.append)
         menu.actions()[0].trigger()
-        assert [t.name for t in got] == ["MAS Reader"]
+        assert [t.name for t in got] == ["Radial Slice"]
 
     def test_bad_group_reports_error(self, offscreen_qapp, tmp_path):
         menu = self._menu()
@@ -1293,8 +1300,8 @@ class TestFavoriteHelpers:
             [
                 ("node", "Slice"),
                 ("node", "NoSuchType"),
-                ("group", "stock:Readers/mas_reader"),
-                ("group", "stock:Readers/missing"),
+                ("group", "stock:Slices/radial-slice"),
+                ("group", "stock:Slices/missing"),
             ],
             autosave=False,
         )
@@ -1303,7 +1310,7 @@ class TestFavoriteHelpers:
         )
         assert nodes == ["Slice"]
         assert [(k, label) for k, label, _p in groups] == [
-            ("stock:Readers/mas_reader", "Readers / MAS Reader")
+            ("stock:Slices/radial-slice", "Slices / Radial Slice")
         ]
 
 

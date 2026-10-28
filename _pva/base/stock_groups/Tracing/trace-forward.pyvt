@@ -2,36 +2,23 @@ version: 1.7.0
 name: Trace Forward
 nodes:
 - type: MAS File
-  title: cor br file
+  title: Coronal run
   position: [0, 0]
   ports: {inputs: left, outputs: right}
   params:
-    source: psi-data-utils
+    source: psi-data-utils-run
     dataset: MAS corona
-    file: br002
-- type: MAS File
-  title: cor bt file
-  position: [0, 120]
-  ports: {inputs: left, outputs: right}
-  params:
-    source: psi-data-utils
-    dataset: MAS corona
-    file: bt002
-- type: MAS File
-  title: cor bp file
-  position: [0, 240]
-  ports: {inputs: left, outputs: right}
-  params:
-    source: psi-data-utils
-    dataset: MAS corona
-    file: bp002
+    quantities:
+    - {name: br, quantity: ''}
+    - {name: bt, quantity: ''}
+    - {name: bp, quantity: ''}
 - type: Tracer
   title: Coronal Tracer
-  position: [300, 120]
+  position: [300, 0]
   ports: {inputs: left, outputs: right}
 - type: Trace Domain
   title: Trace Domain
-  position: [600, 120]
+  position: [600, 0]
   ports: {inputs: left, outputs: bottom}
   params:
     direction: forward
@@ -39,7 +26,7 @@ nodes:
     values: polarity
 - type: Plot
   title: Plot
-  position: [600, 240]
+  position: [600, 120]
   ports: {inputs: top, outputs: right}
   params:
     show: true
@@ -48,10 +35,10 @@ nodes:
     axis: 1
     polarity: true
 edges:
-- {src: 0, dst: 3, port: br}
-- {src: 1, dst: 3, port: bt}
-- {src: 2, dst: 3, port: bp}
-- {src: 3, dst: 4, port: tracer}
-- {src: 4, dst: 5, port: in}
+- {src: 0, dst: 1, port: br, component: br}
+- {src: 0, dst: 1, port: bt, component: bt}
+- {src: 0, dst: 1, port: bp, component: bp}
+- {src: 1, dst: 2, port: tracer}
+- {src: 2, dst: 3, port: in}
 groups: []
 notes: []

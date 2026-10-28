@@ -691,7 +691,7 @@ class EvaluationScheduler:
         protected = self._graph.files_read_upstream(node_id)
         try:
             result = node.perform_export(payload, viewport, protected=protected)
-        except PvaError as exc:
+        except (PvaError, OSError) as exc:
             self._notify_log(
                 LogRecord("error", node_id, self._title_for(node_id), f"export: {exc}")
             )

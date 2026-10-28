@@ -22,6 +22,10 @@ machinery and fixes its own engine configuration:
   over a psi-data-utils run's cache folder -- ``dataset`` picks the
   run, ``quantities`` lists its catalog variables, and missing files
   are fetched on evaluate.
+- Every directory-capable reader also offers ``cache``: the directory
+  group's rows over the export cache folder (``data.export_directory``,
+  or the exports folder under the PVA home), so files an exporter
+  writes there are read back by the same graph.
 - **Custom 3D File** -- the full interpretation surface: mas
   mode (PsiData, ``model='custom'``) when ``scales == 'attached'`` and
   ``mesh`` is set, else the generic raw backend (any other
@@ -86,7 +90,9 @@ from ..engines.reader import DIMENSIONLESS_TEXT, ReaderEngine
 from ..engines.table import TABLE_FORMATS, TIME_UNITS, TableEngine
 from ..errors import EvaluationError, ValidationError
 from ..params import ParamKind, Parameter, ParameterSet
+from ..paths import canonical_path
 from ..primitives import FileRef
+from ..psi_export import export_directory
 from ..quantity import to_unit
 from ..registries import register_node
 from ..settings import get_settings
@@ -145,9 +151,10 @@ class _FileSourceMixin:
     every reader node folds in (module docstring): ``source`` picks
     between a hand-typed ``path``, a ``psi-data-utils`` ``dataset``/
     ``file`` picker pair, or (``_DIRECTORY_SOURCE``-gated) a
-    pattern-matched directory of
-    on-disk sequences, or (``_PSI_RUN_SOURCE``-gated) a directory set
-    over a psi-data-utils run's cache folder; :meth:`resolve_file` is the ``FileNode.
+    pattern-matched directory of on-disk sequences -- a typed folder
+    (``directory``) or the export cache folder (``cache``) -- or
+    (``_PSI_RUN_SOURCE``-gated) a directory set over a psi-data-utils
+    run's cache folder; :meth:`resolve_file` is the ``FileNode.
     evaluate`` body, returning the resolved
     :class:`~_pva.base.primitives.FileRef` instead of yielding one as a
     separate node's payload, and :meth:`resolve_source` is its
@@ -230,10 +237,13 @@ class _FileSourceMixin:
         choices = ["path", "psi-data-utils"]
         if self._DIRECTORY_SOURCE:
             choices.append("directory")
+            choices.append("cache")
         labels = None
+        if self._DIRECTORY_SOURCE:
+            labels = {"cache": "Cache Directory"}
         if self._DIRECTORY_SOURCE and self._PSI_RUN_SOURCE:
             choices.append("psi-data-utils-run")
-            labels = {"psi-data-utils-run": "psi-data-utils (run)"}
+            labels["psi-data-utils-run"] = "psi-data-utils (run)"
         entries = [
             Parameter(
                 "source",
@@ -366,7 +376,9 @@ class _FileSourceMixin:
         ``file`` picker pair for ``source == "psi-data-utils"``, or the
         directory group's own rows for ``source == "directory"`` --
         never more than one of the three.  ``"psi-data-utils-run"``
-        shows ``dataset``, the step rows and ``quantities`` only."""
+        shows ``dataset``, the step rows and ``quantities`` only, and
+        ``"cache"`` the directory group's rows without ``directory``
+        (the folder is the export cache)."""
         source = self.params["source"].value  # type: ignore[attr-defined]
         if source == "path":
             return ("source", "path")
@@ -374,6 +386,10 @@ class _FileSourceMixin:
             return ("source", "dataset") + self._step_visible() + ("quantities",)
         if self._DIRECTORY_SOURCE and source == "directory":
             return ("source",) + self._directory_visible()
+        if self._DIRECTORY_SOURCE and source == "cache":
+            return ("source",) + tuple(
+                name for name in self._directory_visible() if name != "directory"
+            )
         return ("source", "dataset", "file")
 
     def _directory_visible(self) -> tuple[str, ...]:
@@ -397,13 +413,41 @@ class _FileSourceMixin:
         return tuple(names)
 
     def _in_directory_mode(self) -> bool:
-        """True while ``source == "directory"`` on a reader that admits
-        it -- the gate for every directory-mode-only behavior (the
-        QUANTITIES rescan, hiding the shared per-quantity params)."""
+        """True while ``source`` is ``"directory"`` or ``"cache"`` on a
+        reader that admits them -- the gate for every directory-mode-only
+        behavior (the QUANTITIES rescan, hiding the shared per-quantity
+        params)."""
         return (
             self._DIRECTORY_SOURCE
-            and self.params["source"].value == "directory"  # type: ignore[attr-defined]
+            and self.params["source"].value in ("directory", "cache")  # type: ignore[attr-defined]
         )
+
+    def _in_cache_mode(self) -> bool:
+        """True while ``source == "cache"`` on a reader that admits it."""
+        return (
+            self._DIRECTORY_SOURCE
+            and self.params["source"].value == "cache"  # type: ignore[attr-defined]
+        )
+
+    def _scan_directory(self) -> str:
+        """The folder a directory-mode reader scans: the export cache
+        folder in ``cache`` mode, else the ``directory`` parameter."""
+        if self._in_cache_mode():
+            return str(export_directory(get_settings()))
+        return self.params["directory"].value or ""  # type: ignore[attr-defined]
+
+    def watched_directory(self) -> str | None:
+        """The canonical path of the folder this reader scans while in
+        ``directory`` or ``cache`` mode (``None`` otherwise, or when
+        the folder is blank) -- :meth:`~_pva.base.graph.Graph.
+        files_changed` dirties a reader whose folder contains a written
+        file, even before it has read anything."""
+        if not self._in_directory_mode():
+            return None
+        folder = self._scan_directory()
+        if not folder.strip():
+            return None
+        return canonical_path(folder)
 
     def _in_psi_run_mode(self) -> bool:
         """True while ``source == "psi-data-utils-run"`` on a reader that
@@ -427,13 +471,14 @@ class _FileSourceMixin:
 
     def _rescan_quantities(self) -> None:
         """Re-derive ``quantities``' CHOICE domain from an on-disk scan
-        of ``directory``/``pattern``, quietly --
+        of ``directory`` (the export cache folder in ``cache`` mode)
+        and ``pattern``, quietly --
         the entries' own values are left untouched (no pruning on
         rescan).  A no-op on a reader with no
         ``quantities`` param."""
         if "quantities" not in self.params:  # type: ignore[attr-defined]
             return
-        directory = self.params["directory"].value or ""  # type: ignore[attr-defined]
+        directory = self._scan_directory()
         pattern = self.params["pattern"].value or ""  # type: ignore[attr-defined]
         self.params["quantities"].narrow_choices(  # type: ignore[attr-defined]
             scan_quantities(directory, pattern)
@@ -463,16 +508,24 @@ class _FileSourceMixin:
         """``dataset`` re-narrows ``file``'s domain, quietly, to its
         own catalog entries (and, in run mode, ``quantities``' to the
         run's variables); ``directory``/``pattern`` re-narrow
-        ``quantities``' domain to a fresh on-disk scan; ``source`` swaps
-        ``dataset``'s domain between the run datasets and the full
-        catalog."""
+        ``quantities``' domain to a fresh on-disk scan (a ``directory``
+        edit is ignored in cache and run mode, where the folder is not
+        the typed one); ``source`` swaps ``dataset``'s domain between
+        the run datasets and the full catalog, and entering cache mode
+        rescans the export folder."""
         if param.name == "dataset":
             self._narrow_files(param.value)
             if self._in_psi_run_mode():
                 self._narrow_run_domains()
-        elif param.name in ("directory", "pattern") and not self._in_psi_run_mode():
+        elif param.name == "directory" and not (
+            self._in_psi_run_mode() or self._in_cache_mode()
+        ):
             self._rescan_quantities()
-        elif param.name == "source" and self._DIRECTORY_SOURCE and self._PSI_RUN_SOURCE:
+        elif param.name == "pattern" and not self._in_psi_run_mode():
+            self._rescan_quantities()
+        elif param.name == "source" and self._in_cache_mode():
+            self._rescan_quantities()
+        if param.name == "source" and self._DIRECTORY_SOURCE and self._PSI_RUN_SOURCE:
             if self._in_psi_run_mode():
                 self._narrow_run_domains()
             else:
@@ -560,7 +613,7 @@ class _FileSourceMixin:
             not a run, or a failed fetch.
         """
         source = self.params["source"]  # type: ignore[attr-defined]
-        if self._DIRECTORY_SOURCE and source.value == "directory":
+        if self._DIRECTORY_SOURCE and source.value in ("directory", "cache"):
             return self._resolve_directory()
         if self._in_psi_run_mode():
             return self._resolve_psi_run()
@@ -617,8 +670,12 @@ class _FileSourceMixin:
 
     def _resolve_directory(self) -> DirectorySpec:
         directory = self.params["directory"]  # type: ignore[attr-defined]
-        if directory.is_blank:
-            self._fail("directory is blank — choose a folder")  # type: ignore[attr-defined]
+        if self._in_cache_mode():
+            folder = self._scan_directory()
+        else:
+            if directory.is_blank:
+                self._fail("directory is blank — choose a folder")  # type: ignore[attr-defined]
+            folder = directory.value
         pattern = self.params["pattern"]  # type: ignore[attr-defined]
         if pattern.is_blank:
             self._fail("pattern is blank — enter a filename pattern")  # type: ignore[attr-defined]
@@ -642,7 +699,7 @@ class _FileSourceMixin:
             default_unit=u.Unit(self._DEFAULT_TIME_UNIT),
         )
         return DirectorySpec(
-            directory=directory.value,
+            directory=folder,
             pattern=pattern.value,
             quantities=tuple(entry["name"] for entry in entries),
             time=time_spec,

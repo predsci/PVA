@@ -2,64 +2,38 @@ version: 1.0.0
 name: Inter-Domain Trace
 nodes:
 - type: MAS File
-  title: cor br file
+  title: Coronal run
   position: [40, 60]
   ports: {inputs: left, outputs: right}
   params:
-    source: psi-data-utils
+    source: psi-data-utils-run
     dataset: MAS corona
-    file: br002
-- type: MAS File
-  title: cor bt file
-  position: [40, 180]
+    quantities:
+    - {name: br, quantity: ''}
+    - {name: bt, quantity: ''}
+    - {name: bp, quantity: ''}
+- type: Tracer
+  title: Coronal Tracer
+  position: [340, 60]
   ports: {inputs: left, outputs: right}
-  params:
-    source: psi-data-utils
-    dataset: MAS corona
-    file: bt002
 - type: MAS File
-  title: cor bp file
+  title: Heliospheric run
   position: [40, 300]
   ports: {inputs: left, outputs: right}
   params:
-    source: psi-data-utils
-    dataset: MAS corona
-    file: bp002
-- type: Tracer
-  title: Coronal Tracer
-  position: [340, 180]
-  ports: {inputs: left, outputs: right}
-- type: MAS File
-  title: hel br file
-  position: [40, 540]
-  ports: {inputs: left, outputs: right}
-  params:
-    source: psi-data-utils
+    source: psi-data-utils-run
     dataset: MAS heliosphere
-    file: br002
-- type: MAS File
-  title: hel bt file
-  position: [40, 660]
-  ports: {inputs: left, outputs: right}
-  params:
-    source: psi-data-utils
-    dataset: MAS heliosphere
-    file: bt002
-- type: MAS File
-  title: hel bp file
-  position: [40, 780]
-  ports: {inputs: left, outputs: right}
-  params:
-    source: psi-data-utils
-    dataset: MAS heliosphere
-    file: bp002
+    quantities:
+    - {name: br, quantity: ''}
+    - {name: bt, quantity: ''}
+    - {name: bp, quantity: ''}
 - type: Tracer
   title: Heliospheric Tracer
-  position: [340, 660]
+  position: [340, 300]
   ports: {inputs: left, outputs: right}
 - type: Trace Multi Domain
   title: Trace Multi Domain
-  position: [620, 240]
+  position: [630, 120]
   ports: {inputs: left, outputs: top}
   params:
     r: {value: 1.0, unit: R_sun}
@@ -68,7 +42,7 @@ nodes:
     r_interface: {value: 30.0, unit: R_sun}
 - type: Plot
   title: Plot
-  position: [620, 120]
+  position: [630, 0]
   ports: {inputs: bottom, outputs: right}
   params:
     show: true
@@ -77,16 +51,16 @@ nodes:
     axis: 1
     polarity: true
 edges:
-- {src: 0, dst: 3, port: br}
-- {src: 1, dst: 3, port: bt}
-- {src: 2, dst: 3, port: bp}
-- {src: 4, dst: 7, port: br}
-- {src: 5, dst: 7, port: bt}
-- {src: 6, dst: 7, port: bp}
-- {src: 3, dst: 8, port: cor}
-- {src: 7, dst: 8, port: hel}
-- {src: 8, dst: 9, port: in}
+- {src: 0, dst: 1, port: br, component: br}
+- {src: 0, dst: 1, port: bt, component: bt}
+- {src: 0, dst: 1, port: bp, component: bp}
+- {src: 2, dst: 3, port: br, component: br}
+- {src: 2, dst: 3, port: bt, component: bt}
+- {src: 2, dst: 3, port: bp, component: bp}
+- {src: 1, dst: 4, port: cor}
+- {src: 3, dst: 4, port: hel}
+- {src: 4, dst: 5, port: in}
 groups:
-- {name: Coronal Tracer, members: [0, 1, 2, 3], collapsed: true, parent: null}
-- {name: Heliospheric Tracer, members: [4, 5, 6, 7], collapsed: true, parent: null}
+- {name: Coronal Tracer, members: [0, 1], collapsed: true, parent: null}
+- {name: Heliospheric Tracer, members: [2, 3], collapsed: true, parent: null}
 notes: []

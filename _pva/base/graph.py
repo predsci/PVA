@@ -1635,6 +1635,23 @@ class Graph:
         except Exception:  # noqa: BLE001 -- the walk must be total
             return []
 
+    @staticmethod
+    def _watches_any(node: Node, wanted: set[str]) -> bool:
+        """True when ``node`` reports a watched folder
+        (``watched_directory()``) containing any canonical path in
+        ``wanted`` (False when it has none or the call raises)."""
+        watched = getattr(node, "watched_directory", None)
+        if not callable(watched):
+            return False
+        try:
+            folder = watched()
+        except Exception:  # noqa: BLE001 -- the walk must be total
+            return False
+        if not folder:
+            return False
+        prefix = folder.rstrip(os.sep) + os.sep
+        return any(path.startswith(prefix) for path in wanted)
+
     def files_read_upstream(self, node_id: int) -> dict[str, str]:
         """Canonical path -> node title for every file read by a node
         upstream of ``node_id`` (the node itself excluded) -- an
@@ -1663,7 +1680,9 @@ class Graph:
         For files on disk replaced after an export: generators rebuild
         their engine at the next access (closing the handle to the old
         inode) and descendants follow by the ordinary dirty walk; other
-        readers are marked dirty.  Fires :attr:`on_dirtied`, so in the
+        readers are marked dirty.  A directory or cache reader that
+        has read nothing yet is hit too when it watches a folder
+        containing one of ``paths``.  Fires :attr:`on_dirtied`, so in the
         app it runs on the GUI thread.
         """
         wanted = {canonical_path(p) for p in paths}
@@ -1671,6 +1690,7 @@ class Graph:
             node
             for node in self.nodes()
             if wanted.intersection(self._used_paths(node))
+            or self._watches_any(node, wanted)
         ]
         for node in hits:
             if isinstance(node, GeneratorNode):

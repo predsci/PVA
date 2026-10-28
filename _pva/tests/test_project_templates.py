@@ -76,6 +76,7 @@ _STOCK_PROJECT_TEMPLATES: tuple[str, ...] = (
     "First Axis Slice",
     "In Situ vs Model",
     "Inter-Domain Trace",
+    "Longitude-Latitude Grid",
     "RTP Slices (Index)",
     "RTP Slices (Value)",
     "Trace (Default Launch Points)",

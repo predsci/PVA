@@ -1,0 +1,80 @@
+version: 1.0.0
+name: J over B
+nodes:
+- type: MAS File
+  title: Coronal run
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils-run
+    dataset: MAS corona
+    quantities:
+    - {name: br, quantity: ''}
+    - {name: bt, quantity: ''}
+    - {name: bp, quantity: ''}
+    - {name: jr, quantity: ''}
+    - {name: jt, quantity: ''}
+    - {name: jp, quantity: ''}
+- type: Vector Field
+  title: B field
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+- type: Vector Field
+  title: J field
+  position: [300, 240]
+  ports: {inputs: left, outputs: right}
+- type: Read
+  title: Shell
+  position: [600, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    method: index
+    r_index: [117, 117]
+  locks:
+  - r_index
+- type: Read
+  title: Shell
+  position: [600, 240]
+  ports: {inputs: left, outputs: right}
+  params:
+    method: index
+    r_index: [117, 117]
+  locks:
+  - r_index
+- type: Magnitude
+  title: Magnitude
+  position: [900, 0]
+  ports: {inputs: left, outputs: right}
+- type: Magnitude
+  title: Magnitude
+  position: [900, 240]
+  ports: {inputs: left, outputs: right}
+- type: Divide
+  title: J over B
+  position: [1200, 120]
+  ports: {inputs: left, outputs: right}
+  params:
+    rtol: 0.005
+- type: Plot
+  title: Plot
+  position: [1500, 120]
+  params:
+    slice_type: slices
+    log_scale: true
+    cmap: viridis
+edges:
+- {src: 0, dst: 1, port: r, component: br}
+- {src: 0, dst: 1, port: t, component: bt}
+- {src: 0, dst: 1, port: p, component: bp}
+- {src: 0, dst: 2, port: r, component: jr}
+- {src: 0, dst: 2, port: t, component: jt}
+- {src: 0, dst: 2, port: p, component: jp}
+- {src: 1, dst: 3, port: reader}
+- {src: 2, dst: 4, port: reader}
+- {src: 3, dst: 5, port: v}
+- {src: 4, dst: 6, port: v}
+- {src: 6, dst: 7, port: a}
+- {src: 5, dst: 7, port: b}
+- {src: 7, dst: 8, port: in}
+groups: []
+notes: []

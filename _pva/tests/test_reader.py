@@ -1082,6 +1082,7 @@ class TestFileSourceMixin:
             "path",
             "psi-data-utils",
             "directory",
+            "cache",
             "psi-data-utils-run",
         ]
         assert node.params["source"].value == "path"
@@ -1222,7 +1223,10 @@ class TestPsiRunSource:
     def test_only_mas_file_offers_the_choice(self):
         mas = MASFileNode().params["source"]
         assert "psi-data-utils-run" in mas.choices
-        assert mas.choice_labels == {"psi-data-utils-run": "psi-data-utils (run)"}
+        assert mas.choice_labels == {
+            "cache": "Cache Directory",
+            "psi-data-utils-run": "psi-data-utils (run)",
+        }
         for cls in (POT3DFileNode, Custom3DFileNode):
             assert "psi-data-utils-run" not in cls().params["source"].choices
 

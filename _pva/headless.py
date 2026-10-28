@@ -26,7 +26,11 @@ The rest of the stdout protocol is ``PVA_PROGRESS <done> <total>``,
 per-root dispatch (RenderSpec -> execute, CameraSpec -> apply, ``None``
 -> remove) over a :class:`~_pva.base.plot3d.OffscreenViewport` instead
 of the live Qt viewport, with no pending/opacity bookkeeping -- a
-headless render either shows a node's actor or does not.
+headless render either shows a node's actor or does not.  Besides the
+render roots (Plots and Cameras), every frame first writes each
+Exporter with Auto Export on that is dirty (:func:`export_roots`), as
+the live app does after a pass, so a session whose readers consume an
+Auto Export's files renders the same headless.
 """
 
 from __future__ import annotations
@@ -69,7 +73,7 @@ from .base.camera_views import CameraView, load_camera_views
 from .base.capture import capture_directory
 from .base.errors import PvaError
 from .base.graph import Graph
-from .base.nodes.leaves import CameraNode, PlotNode
+from .base.nodes.leaves import CameraNode, ExporterNode, PlotNode
 from .base.nodes.plotter import PlotterNode
 from .base.plot3d import (
     CameraPose,
@@ -192,7 +196,8 @@ def render_roots(graph: Graph, plotter_id: int) -> list[int]:
     demand_roots`, a Camera node needs no connected producer here --
     its own parameters drive it entirely (no live interactive camera
     to fall back on headless), so an active, wired Camera is always a
-    root regardless of what (if anything) feeds its ports.
+    root regardless of what (if anything) feeds its ports.  Exporters
+    are not render roots; :func:`export_roots` lists them.
     """
     roots: list[int] = []
     seen: set[int] = set()
@@ -207,6 +212,18 @@ def render_roots(graph: Graph, plotter_id: int) -> list[int]:
             seen.add(node.id)
             roots.append(node.id)
     return roots
+
+
+def export_roots(graph: Graph) -> list[int]:
+    """Every Exporter with Auto Export on and a connected ``x``
+    producer, in graph order -- the headless twin of
+    :meth:`~_pva.controllers.worker.EvaluationScheduler.demand_roots`'
+    exporter branch."""
+    return [
+        node.id
+        for node in graph.nodes()
+        if isinstance(node, ExporterNode) and node.auto and graph.producers(node.id)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -274,13 +291,25 @@ class HeadlessScene:
         )
         self.pose = pose
         self.letterbox = letterbox
+        self.export_roots = export_roots(graph)
         self.last_payloads: dict[int, object] = {}
         self._params_applied = False
         self._last_camera: CameraSpec | None = None
 
     def render_frame(self, assignments: Iterable[Any] = ()) -> Any:
-        """Apply ``assignments``, evaluate this scene's demand roots,
-        and commit every changed root payload to the viewport.
+        """Apply ``assignments``, write the dirty Auto Export
+        exporters, evaluate this scene's demand roots, and commit every
+        changed root payload to the viewport.
+
+        Each exporter in :attr:`export_roots` that is dirty is
+        evaluated with its producer and written (one ``export:`` line
+        on stderr per exporter); the written files then dirty any
+        reader watching them, which the render evaluation that follows
+        picks up.  A clean exporter writes nothing, so an animation
+        writes only when a driver dirties the chain -- per process:
+        every parallel animation worker reloads the session, so each
+        writes once on its first frame, and a driver that reaches an
+        export root makes workers write the same files concurrently.
 
         Camera commits are held until every render spec and the
         one-shot plotter params (:func:`~_pva.base.plot3d.
@@ -295,10 +324,11 @@ class HeadlessScene:
         Raises
         ------
         PvaError
-            Any root failed to evaluate -- named by the failing node's
-            current title and its recorded message.
+            Any root, or an auto export, failed -- named by the failing
+            node's current title and its recorded message.
         """
         apply_assignments(self.graph, assignments)
+        self._run_auto_exports()
         result = self.graph.evaluate(self.roots)
         if result.failed:
             nid, message = next(iter(result.failed.items()))
@@ -340,6 +370,52 @@ class HeadlessScene:
                 apply_pose(self.viewport.plotter, self.pose)
         self.viewport.plotter.render()
         return result
+
+    def _run_auto_exports(self) -> None:
+        """Write each dirty exporter in :attr:`export_roots`, then
+        dirty the readers of the files written.
+
+        Raises
+        ------
+        PvaError
+            An exporter's input failed to evaluate (named by the failing
+            node's title) or the write failed, including an unwritable
+            folder (named by the exporter's title).
+        """
+        graph = self.graph
+        for nid in self.export_roots:
+            if nid not in graph:
+                continue
+            node = graph.node(nid)
+            if not isinstance(node, ExporterNode) or not node.dirty:
+                continue
+            producers = graph.producers(nid)
+            if not producers:
+                continue
+            src = producers[0].src
+            result = graph.evaluate([nid, src])
+            if result.failed:
+                failed_id, message = next(iter(result.failed.items()))
+                title = (
+                    graph.node(failed_id).title if failed_id in graph else str(failed_id)
+                )
+                raise PvaError(f"{title}: {message}")
+            if src not in result.root_payloads:
+                raise PvaError(
+                    f"{node.title}: export aborted: the exporter's input "
+                    "could not be evaluated"
+                )
+            try:
+                written = node.perform_export(
+                    result.root_payloads[src],
+                    None,
+                    protected=graph.files_read_upstream(nid),
+                )
+            except (PvaError, OSError) as exc:
+                raise PvaError(f"{node.title}: {exc}") from exc
+            print(f"export: {written.message}", file=sys.stderr, flush=True)
+            if written.paths:
+                graph.files_changed(written.paths)
 
     def screenshot(self, path: Any, **kwargs: Any) -> Path:
         """Capture the current frame to ``path`` (PNG)."""

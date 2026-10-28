@@ -1361,7 +1361,7 @@ class TestGroupsTab:
         assert path_labels
 
         stock_labels = [w.text() for w in tab._stock_box.findChildren(QLabel)]
-        assert "Readers / MAS Reader" in stock_labels
+        assert "Slices / Radial Slice" in stock_labels
         assert "Tracing / Trace Forward" in stock_labels
 
     def test_nested_user_template_shows_own_name_and_full_path(

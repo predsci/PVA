@@ -1,0 +1,43 @@
+version: 1.0.0
+name: Null Points
+nodes:
+- type: MAS File
+  title: Coronal run
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils-run
+    dataset: MAS corona
+    quantities:
+    - {name: br, quantity: ''}
+    - {name: bt, quantity: ''}
+    - {name: bp, quantity: ''}
+- type: Vector Field
+  title: B field
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+- type: Read
+  title: Read All
+  position: [600, 0]
+  ports: {inputs: left, outputs: right}
+- type: Null Points
+  title: Null Points
+  position: [900, 0]
+  ports: {inputs: left, outputs: right}
+- type: Plot
+  title: Plot
+  position: [1200, 0]
+  params:
+    point_size: 10.0
+    render_points_as_spheres: true
+    cmap: coolwarm
+    clim: [-1.0, 1.0]
+edges:
+- {src: 0, dst: 1, port: r, component: br}
+- {src: 0, dst: 1, port: t, component: bt}
+- {src: 0, dst: 1, port: p, component: bp}
+- {src: 1, dst: 2, port: reader}
+- {src: 2, dst: 3, port: v}
+- {src: 3, dst: 4, port: in}
+groups: []
+notes: []

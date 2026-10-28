@@ -10,6 +10,7 @@ from _pva.base import NODE_REGISTRY, EvaluationError, Graph
 from _pva.base.dataset import StackDataset, SurfaceDataset
 from _pva.base.geometry import rtp_to_xyz, stack_from_xyz, xyz_to_rtp
 from _pva.base.nodes.abc import Kind, PrimitiveNode
+from _pva.base.nodes._vectors import _POSITION_KINDS
 from _pva.base.nodes.leaves import PlotNode
 from _pva.base.params import ParamKind
 from _pva.base.primitives import Array, Number
@@ -18,6 +19,7 @@ from _pva.base.nodes.shapes import (
     CircleNode,
     ConeNode,
     CubeNode,
+    CurtainNode,
     CylinderNode,
     DiscNode,
     GridLinesNode,
@@ -881,3 +883,84 @@ def _surface_points(ds) -> np.ndarray:
             ]
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# Curtain
+# ---------------------------------------------------------------------------
+
+
+def _path_stack(radii=(2.0, 2.0, 2.0), colats=(1.0, 1.2, 1.4), lons=(0.1, 0.2, 0.3)):
+    return StackDataset(
+        u.Quantity(radii, u.R_sun),
+        u.Quantity(colats, u.rad),
+        u.Quantity(lons, u.rad),
+        {},
+    )
+
+
+class TestCurtain:
+    def test_registered_under_shapes_with_a_required_path_port(self):
+        spec = NODE_REGISTRY.get("Curtain")
+        assert spec.cls is CurtainNode
+        assert spec.family == "datasets"
+        assert spec.menu_path == ("Datasets", "Shapes")
+        node = CurtainNode()
+        assert node.output_kind() == Kind("dataset", "surface")
+        port = node.inputs["path"]
+        assert not port.optional
+        assert port.accepted == _POSITION_KINDS
+        assert port.doc
+
+    def test_rows_span_the_inner_radius_to_the_path(self):
+        node = CurtainNode()
+        out = node.evaluate({"path": _path_stack()})
+        assert isinstance(out, SurfaceDataset)
+        assert out.r.value.size == 3 * 2
+        r = out.r.value
+        np.testing.assert_allclose(r[:3], 1.0, atol=1e-6)
+        np.testing.assert_allclose(r[3:], 2.0, atol=1e-6)
+        assert out.n_faces == 2
+
+    def test_path_order_is_preserved(self):
+        node = CurtainNode()
+        out = node.evaluate({"path": _path_stack()})
+        np.testing.assert_allclose(out.t.value[3:], (1.0, 1.2, 1.4), atol=1e-6)
+        np.testing.assert_allclose(out.p.value[3:], (0.1, 0.2, 0.3), atol=1e-6)
+        np.testing.assert_allclose(out.t.value[:3], out.t.value[3:], atol=1e-6)
+
+    def test_radial_resolution_adds_rows(self):
+        node = CurtainNode()
+        node.params.set("radial_res", 3)
+        node.params.set("r_min", 0.5)
+        out = node.evaluate({"path": _path_stack()})
+        assert out.r.value.size == 3 * 4
+        np.testing.assert_allclose(
+            out.r.value.reshape(4, 3)[:, 0], (0.5, 1.0, 1.5, 2.0), atol=1e-6
+        )
+        assert out.n_faces == 3 * 2
+
+    def test_a_single_point_is_refused(self):
+        node = CurtainNode()
+        stack = _path_stack(radii=(2.0,), colats=(1.0,), lons=(0.1,))
+        with pytest.raises(EvaluationError, match="at least two points"):
+            node.evaluate({"path": stack})
+
+    def test_a_surface_payload_is_accepted(self):
+        node = CurtainNode()
+        surface = SphereNode().evaluate({})
+        out = node.evaluate({"path": surface})
+        assert out.r.value.size == surface.r.value.size * 2
+
+    def test_an_array_payload_is_accepted(self):
+        node = CurtainNode()
+        array = Array(np.array([[2.0, 2.0], [1.0, 1.1], [0.0, 0.1]]))
+        out = node.evaluate({"path": array})
+        assert out.r.value.size == 4
+
+    def test_a_point_inside_the_inner_radius_is_a_degenerate_column(self):
+        node = CurtainNode()
+        node.params.set("r_min", 3.0)
+        out = node.evaluate({"path": _path_stack()})
+        assert out.r.value.size == 6
+        assert np.all(np.isfinite(out.r.value))

@@ -142,11 +142,11 @@ def _entry(kind: str, key: str, name: str, path=("X",)) -> palette.PaletteEntry:
 class TestGroupEntries:
     def test_stock_tree_yields_group_entries(self):
         entries = palette.palette_group_entries(stock_groups(), user_groups())
-        mas = next(e for e in entries if e.key == "stock:Readers/mas_reader")
+        mas = next(e for e in entries if e.key == "stock:Slices/radial-slice")
         assert mas.kind == "group"
-        assert mas.name == "MAS Reader"
-        assert mas.menu_path == ("Stock", "Readers")
-        assert mas.favorite_key == ("group", "stock:Readers/mas_reader")
+        assert mas.name == "Radial Slice"
+        assert mas.menu_path == ("Stock", "Slices")
+        assert mas.favorite_key == ("group", "stock:Slices/radial-slice")
 
     def test_saved_template_under_saved(self):
         directory = groups_dir()

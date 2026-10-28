@@ -1,0 +1,29 @@
+version: 1.0.0
+name: V Vector Field
+nodes:
+- type: MAS File
+  title: Coronal run
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils-run
+    dataset: MAS corona
+    quantities:
+    - {name: vr, quantity: ''}
+    - {name: vt, quantity: ''}
+    - {name: vp, quantity: ''}
+- type: Vector Field
+  title: V field
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+- type: Read
+  title: Read All
+  position: [600, 0]
+  ports: {inputs: left, outputs: right}
+edges:
+- {src: 0, dst: 1, port: r, component: vr}
+- {src: 0, dst: 1, port: t, component: vt}
+- {src: 0, dst: 1, port: p, component: vp}
+- {src: 1, dst: 2, port: reader}
+groups: []
+notes: []

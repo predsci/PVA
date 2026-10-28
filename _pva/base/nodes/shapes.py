@@ -2,7 +2,8 @@
 
 SCHEMA (Datasets > Shapes): a menu of basic pyvista meshes -- Sphere,
 Cube, Plane, Rectangle, Line, Circle, Disc, Cylinder, Cone, Arrow -- plus a
-Thomson Sphere with an observer position and a Grid Lines constructor,
+Thomson Sphere with an observer position, a Curtain spanned from a
+path, and a Grid Lines constructor,
 each carried through the graph as a faces-bearing ``dataset(surface)``
 (`SurfaceDataset`,
 ``base/dataset.py``) and rendered with its real faces (Leaves' Plot
@@ -88,6 +89,7 @@ from ..params import Parameter, ParameterSet, ParamKind
 from ..quantity import to_unit
 from ..registries import register_node
 from ._vectors import (
+    _POSITION_KINDS,
     _direction_frame_param,
     _direction_param,
     _direction_port,
@@ -111,6 +113,7 @@ __all__ = [
     "ConeNode",
     "ArrowNode",
     "ThomsonSphereNode",
+    "CurtainNode",
 ]
 
 #: The shared Nodes-menu path -- every Shape registers here so they group
@@ -878,4 +881,85 @@ class ThomsonSphereNode(_ShapeNode):
             float(z),
             theta_resolution=self._int("phi_resolution"),
             phi_resolution=self._int("theta_resolution"),
+        )
+
+
+@register_node(
+    family="datasets",
+    icon="mdi.view-column",
+    menu_path=_MENU_PATH,
+    name="Curtain",
+)
+class CurtainNode(_ShapeNode):
+    """``path -> dataset(surface)`` -- the ribbon between an inner
+    radius and a path: every path point is spanned radially from
+    ``r_min`` out to its own radius along its own colatitude and
+    longitude.
+
+    ``path`` takes every point of a ``primitive(array)`` ``(3, N)``, a
+    ``dataset(stack)`` or a ``dataset(surface)`` (r in R_sun, θ and φ
+    in radians), in order -- a spacecraft ephemeris gives a curtain
+    hanging below the trajectory.  ``radial_res`` sets the number of
+    quads between the inner radius and the path.  Sample the surface
+    through a field to color it.  A path point at or inside ``r_min``
+    gives a degenerate column, which is allowed.
+    """
+
+    __slots__ = ()
+
+    def declare_ports(self) -> Iterable[Port]:
+        return (
+            Port(
+                "path",
+                _POSITION_KINDS,
+                label="Path",
+                doc="Ordered (r, t, p) points the curtain is spanned from",
+            ),
+        )
+
+    def declare_params(self) -> ParameterSet:
+        return ParameterSet(
+            (
+                Parameter(
+                    "r_min", ParamKind.FLOAT, 1.0, unit="R_sun", label="Inner radius"
+                ),
+                Parameter(
+                    "radial_res",
+                    ParamKind.INT,
+                    1,
+                    minimum=1,
+                    label="Radial resolution",
+                ),
+            )
+        )
+
+    def _build_mesh(self, pv: Any, inputs: dict[str, object]) -> Any:
+        payload = inputs.get("path")
+        if payload is None:
+            self._fail("port 'path' is not connected")
+        try:
+            points = points_from_payload(payload)
+        except EvaluationError as exc:
+            self._fail(f"port 'path': {exc}", cause=exc)
+        n = points.shape[1]
+        if n < 2:
+            self._fail("Curtain needs a path of at least two points")
+        r_min = self._float("r_min")
+        res = max(self._int("radial_res"), 1)
+        fractions = np.arange(res + 1, dtype=np.float64)[:, None] / res
+        radii = r_min + (points[0][None, :] - r_min) * fractions
+        rows = np.stack(
+            (
+                radii,
+                np.broadcast_to(points[1], radii.shape),
+                np.broadcast_to(points[2], radii.shape),
+            )
+        )
+        xyz = rtp_to_xyz(rows.reshape(3, -1))
+        base = (np.arange(n - 1)[None, :] + n * np.arange(res)[:, None]).ravel()
+        quads = np.stack(
+            (np.full(base.shape, 4), base, base + 1, base + 1 + n, base + n), axis=1
+        )
+        return pv.PolyData(
+            np.ascontiguousarray(xyz.T), faces=quads.astype(np.int64).ravel()
         )

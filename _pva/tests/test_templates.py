@@ -131,26 +131,21 @@ class TestStockGroups:
         tree = stock_groups()
         assert [name for name, _ in tree.entries] == []
         assert [name for name, _ in tree.folders] == [
+            "Fields",
             "Interactivity",
             "Maps",
-            "Readers",
             "Slices",
             "Spacecraft",
             "Surfaces",
             "Tracing",
         ]
-        interactivity = tree.folders[0][1]
+        interactivity = tree.folders[1][1]
         assert [name for name, _ in interactivity.entries] == [
             "Pick Line",
             "Pick to Trace",
         ]
-        maps = tree.folders[1][1]
+        maps = tree.folders[2][1]
         assert [name for name, _ in maps.entries] == ["Coronal Hole Map"]
-        readers = tree.folders[2][1]
-        assert [name for name, _ in readers.entries] == [
-            "MAS Reader",
-            "POT3D Reader",
-        ]
         slices = tree.folders[3][1]
         assert [name for name, _ in slices.entries] == [
             "Phi Slice (Scaled)",
@@ -171,7 +166,7 @@ class TestStockGroups:
             "Trace Forward",
             "Trace Forward & Backward",
         ]
-        assert len(tree.flat()) == 15
+        assert len(tree.flat()) == 18
         for path in tree.flat().values():
             assert path.suffix == TEMPLATE_EXTENSION
 
@@ -268,69 +263,41 @@ class TestStockGroups:
                 nodes[src].id, nodes[dst].id, port, component, src_port=src_port
             )
 
-    @pytest.mark.parametrize(
-        "label, node_cls",
-        [
-            ("Readers / MAS Reader", MASFileNode),
-            ("Readers / POT3D Reader", POT3DFileNode),
-        ],
-    )
-    def test_reader_template_loads_and_instantiates(self, label, node_cls):
-        # The stock rewrite folds the former File + Reader pair into
-        # one reader node holding its own path -- a single-node group,
-        # no edges at all.
-        tmpl = load_template(stock_groups().flat()[label])
-        nodes, edges, groups = instantiate_template(tmpl)
-        assert [type(n) for n in nodes] == [node_cls]
-        assert edges == []
-        graph = Graph()
-        for node in nodes:
-            graph.add_node(node)
-        assert graph.producers(nodes[0].id) == []
-
     def test_stock_template_loads_with_default_port_sides(self):
-        # No stock .pyvt carries a "ports" key -- every node parses
-        # with the node class's own constructor defaults.
-        tmpl = load_template(stock_groups().flat()["Readers / MAS Reader"])
+        # A stock .pyvt without a "ports" key parses every node with
+        # the node class's own constructor defaults.
+        tmpl = load_template(stock_groups().flat()["Surfaces / Isosurfaces"])
         assert all(n.input_side == "left" for n in tmpl.nodes)
         assert all(n.output_side == "right" for n in tmpl.nodes)
 
     def test_trace_loads_and_instantiates(self):
         direction = "Forward"
-        # A tracer-only File (no other consumer) converts in
-        # place to `type: MAS File` (the stock rewrite script) -- the
-        # three field sources are MASFileNode directly, no separate
-        # File node/edge.
+        # One MAS File on the run source feeds the Tracer through
+        # component edges.
         tmpl = load_template(stock_groups().flat()[f"Tracing / Trace {direction}"])
         nodes, edges, groups = instantiate_template(tmpl)
         assert [type(n).__name__ for n in nodes] == [
-            "MASFileNode",
-            "MASFileNode",
             "MASFileNode",
             "TracerNode",
             "TraceDomainNode",
             "PlotNode",
         ]
-        assert [n.title for n in nodes[:3]] == [
-            "cor br file",
-            "cor bt file",
-            "cor bp file",
-        ]
+        assert nodes[0].title == "Coronal run"
         # The coronal trace ships polarity line values and the Plot's
         # matching polarity coloring (PlotNode.evaluate requires both).
         # Forward launches at the inner boundary.
-        assert nodes[4].params["direction"].value == "forward"
-        assert nodes[4].params["r"].value == 1.0
-        assert nodes[4].params["values"].value == "polarity"
+        assert nodes[2].params["direction"].value == "forward"
+        assert nodes[2].params["r"].value == 1.0
+        assert nodes[2].params["values"].value == "polarity"
         # The polarity boundaries are never pinned: they derive from the
         # wired Tracer's main mesh (PSI_rsun) at refresh time.
-        assert nodes[4].params["r0"].value is None
-        assert nodes[4].params["r1"].value is None
-        assert nodes[4].params["r0"].unit == "PSI_rsun"
-        assert nodes[5].params["form"].value == "splines"
-        assert nodes[5].params["fieldlines"].value is True
-        assert nodes[5].params["polarity"].value is True
-        assert nodes[5].params["axis"].value == 1
+        assert nodes[2].params["r0"].value is None
+        assert nodes[2].params["r1"].value is None
+        assert nodes[2].params["r0"].unit == "PSI_rsun"
+        assert nodes[3].params["form"].value == "splines"
+        assert nodes[3].params["fieldlines"].value is True
+        assert nodes[3].params["polarity"].value is True
+        assert nodes[3].params["axis"].value == 1
         graph = Graph()
         for node in nodes:
             graph.add_node(node)
@@ -338,11 +305,45 @@ class TestStockGroups:
             graph.connect(
                 nodes[src].id, nodes[dst].id, port, component, src_port=src_port
             )
-        assert {(e.src, e.port) for e in graph.producers(nodes[3].id)} == {
+        assert {(e.src, e.port) for e in graph.producers(nodes[1].id)} == {
             (nodes[0].id, "br"),
-            (nodes[1].id, "bt"),
-            (nodes[2].id, "bp"),
+            (nodes[0].id, "bt"),
+            (nodes[0].id, "bp"),
         }
+
+    def test_stock_groups_have_no_readers_folder_and_a_fields_folder(self):
+        tree = stock_groups()
+        folders = dict(tree.folders)
+        assert "Fields" in folders
+        assert "Readers" not in folders
+        assert [name for name, _ in folders["Fields"].entries] == [
+            "B Vector Field",
+            "J Vector Field",
+            "J over B",
+            "Null Points",
+            "V Vector Field",
+        ]
+
+    def test_stock_groups_use_the_run_source_for_fields(self):
+        checked = 0
+        for label, path in stock_groups().flat().items():
+            tmpl = load_template(path)
+            types = {n.type for n in tmpl.nodes}
+            if not types & {"Tracer", "Vector Field"}:
+                continue
+            checked += 1
+            for node in tmpl.nodes:
+                if node.type != "MAS File":
+                    continue
+                assert node.params["source"] == "psi-data-utils-run", label
+                assert node.params["quantities"], label
+            field_idx = {
+                i for i, n in enumerate(tmpl.nodes) if n.type in ("Tracer", "Vector Field")
+            }
+            field_edges = [e for e in tmpl.edges if e.dst in field_idx]
+            assert field_edges, label
+            assert all(e.component for e in field_edges), label
+        assert checked == 10
 
     def test_inter_domain_trace_ships_polarity(self):
         tmpl = load_template(stock_groups().flat()["Tracing / Inter-Domain Trace"])
@@ -1565,7 +1566,7 @@ class TestRenameTemplate:
         assert path.exists()
 
     def test_stock_template_refused(self, tmp_path: Path):
-        stock_path = stock_groups().flat()["Readers / MAS Reader"]
+        stock_path = stock_groups().flat()["Slices / Radial Slice"]
         with pytest.raises(ValidationError, match="outside"):
             rename_template(stock_path, "Hacked", tmp_path)
 

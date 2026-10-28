@@ -144,7 +144,7 @@ class TestNodeRegistry:
 
     def test_shapes_menu_group_count(self):
         # Datasets > Shapes (SCHEMA): ten pyvista primitives plus the
-        # Thomson Sphere and Grid Lines, all sharing one menu_path so they group under
+        # Thomson Sphere, Curtain and Grid Lines, all sharing one menu_path so they group under
         # one submenu (the single-entry flattening gotcha).
         names = [
             name
@@ -156,6 +156,7 @@ class TestNodeRegistry:
             "Circle",
             "Cone",
             "Cube",
+            "Curtain",
             "Cylinder",
             "Disc",
             "Grid Lines",

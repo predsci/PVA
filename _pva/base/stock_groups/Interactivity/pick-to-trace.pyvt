@@ -2,29 +2,18 @@ version: 1.7.0
 name: Pick to Trace
 nodes:
 - type: MAS File
-  title: cor br file
+  title: Coronal run
   position: [40, 180]
   params:
-    source: psi-data-utils
+    source: psi-data-utils-run
     dataset: MAS corona
-    file: br002
-- type: MAS File
-  title: cor bt file
-  position: [40, 300]
-  params:
-    source: psi-data-utils
-    dataset: MAS corona
-    file: bt002
-- type: MAS File
-  title: cor bp file
-  position: [40, 420]
-  params:
-    source: psi-data-utils
-    dataset: MAS corona
-    file: bp002
+    quantities:
+    - {name: br, quantity: ''}
+    - {name: bt, quantity: ''}
+    - {name: bp, quantity: ''}
 - type: Tracer
   title: Tracer
-  position: [340, 300]
+  position: [340, 180]
 - type: Pick Point
   title: Pick Point
   position: [0, 0]
@@ -34,26 +23,26 @@ nodes:
     show_point: false
 - type: Trace Domain
   title: Trace Domain
-  position: [620, 0]
+  position: [630, 0]
   exposed: [lps]
   params:
     direction: both
     values: polarity
 - type: Plot
   title: Plot
-  position: [920, 0]
+  position: [930, 0]
   params:
     form: splines
     fieldlines: true
     axis: 1
     polarity: true
 edges:
-- {src: 0, dst: 3, port: br}
-- {src: 1, dst: 3, port: bt}
-- {src: 2, dst: 3, port: bp}
-- {src: 3, dst: 5, port: tracer}
-- {src: 4, dst: 5, port: lps}
-- {src: 5, dst: 6, port: in}
+- {src: 0, dst: 1, port: br, component: br}
+- {src: 0, dst: 1, port: bt, component: bt}
+- {src: 0, dst: 1, port: bp, component: bp}
+- {src: 1, dst: 3, port: tracer}
+- {src: 2, dst: 3, port: lps}
+- {src: 3, dst: 4, port: in}
 groups:
-- {name: Tracer, members: [0, 1, 2, 3], collapsed: true, parent: null}
+- {name: Tracer, members: [0, 1], collapsed: true, parent: null}
 notes: []

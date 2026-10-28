@@ -1,0 +1,29 @@
+version: 1.0.0
+name: B Vector Field
+nodes:
+- type: MAS File
+  title: Coronal run
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    source: psi-data-utils-run
+    dataset: MAS corona
+    quantities:
+    - {name: br, quantity: ''}
+    - {name: bt, quantity: ''}
+    - {name: bp, quantity: ''}
+- type: Vector Field
+  title: B field
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+- type: Read
+  title: Read All
+  position: [600, 0]
+  ports: {inputs: left, outputs: right}
+edges:
+- {src: 0, dst: 1, port: r, component: br}
+- {src: 0, dst: 1, port: t, component: bt}
+- {src: 0, dst: 1, port: p, component: bp}
+- {src: 1, dst: 2, port: reader}
+groups: []
+notes: []

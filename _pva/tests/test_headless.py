@@ -27,10 +27,12 @@ from PIL import Image
 
 from _pva.base.animation import Animation, Driver, animation_entry
 from _pva.base.graph import Graph, PassResult
-from _pva.base.nodes.leaves import CameraNode, PlotNode
+from _pva.base.errors import PvaError
+from _pva.base.nodes.leaves import CameraNode, CsvExporterNode, PlotNode
 from _pva.base.nodes.functions.stack_slice import StackSliceNode
 from _pva.base.nodes.materializers import ReadNode
 from _pva.base.nodes.plotter import XYZPlotterNode
+from _pva.base.nodes.primitives import VectorNode
 from _pva.base.nodes.readers import MASFileNode
 from _pva.base.nodes.shapes import SphereNode
 from _pva.base.plot3d import CameraPose
@@ -40,6 +42,7 @@ from _pva.cli import HeadlessArgs
 from _pva.headless import (
     HeadlessScene,
     _worker_pool,
+    export_roots,
     frame_footprint_bytes,
     render_roots,
     resolve_jobs,
@@ -304,6 +307,120 @@ class TestRenderRoots:
         graph.add_node(XYZPlotterNode())
         assert render_roots(graph, 999) == []
         assert cid not in render_roots(graph, 999)
+
+
+# ---------------------------------------------------------------------------
+# export_roots and Auto Export during render_frame
+# ---------------------------------------------------------------------------
+
+
+def _auto_export_graph(folder: Path, *, auto: bool = True, wired: bool = True):
+    """Sphere -> Plot -> Plotter plus Vector -> CSV Exporter writing
+    ``folder/out.csv``; returns ``(graph, exporter_id, plotter_id)``."""
+    graph, _sid, _pid, ptid = _sphere_plot_graph()
+    vid = graph.add_node(VectorNode())
+    eid = graph.add_node(CsvExporterNode())
+    exporter = graph.node(eid)
+    exporter.params.set("destination", "browse")
+    exporter.params.set("directory", str(folder))
+    exporter.params.set("filename", "out")
+    exporter.params.set("auto", auto)
+    if wired:
+        graph.connect(vid, eid, "x")
+    return graph, eid, ptid
+
+
+class TestAutoExport:
+    def test_export_roots_picks_auto_wired_exporters_only(self, tmp_path):
+        graph, eid, _ptid = _auto_export_graph(tmp_path)
+        assert export_roots(graph) == [eid]
+        graph.node(eid).params.set("auto", False)
+        assert export_roots(graph) == []
+        unwired, _eid, _ptid = _auto_export_graph(tmp_path, wired=False)
+        assert export_roots(unwired) == []
+
+    def test_writes_on_first_frame_only(self, tmp_path, capsys):
+        graph, eid, ptid = _auto_export_graph(tmp_path)
+        scene = HeadlessScene(
+            graph,
+            graph.node(ptid),
+            render_roots(graph, ptid),
+            window_size=(64, 64),
+            viewport=FakeViewport(),
+        )
+        assert scene.export_roots == [eid]
+        scene.render_frame()
+        target = tmp_path / "out.csv"
+        assert target.exists()
+        assert f"export: {target}" in capsys.readouterr().err
+        target.unlink()
+        scene.render_frame()
+        assert not target.exists()
+
+    def test_written_file_dirties_a_cache_reader_evaluated_in_the_same_frame(
+        self, tmp_path, monkeypatch
+    ):
+        import _pva.base.nodes.readers as readers_mod
+        from _pva.base.settings import Settings
+        from _pva.tests.helpers import write_mas_file
+
+        settings = Settings(tmp_path / "settings.yaml")
+        folder = tmp_path / "exports"
+        folder.mkdir()
+        settings.set("data.export_directory", str(folder))
+        monkeypatch.setattr(readers_mod, "get_settings", lambda: settings)
+        write_mas_file(folder / "br001.h5")
+
+        graph, eid, ptid = _auto_export_graph(folder)
+        reader = MASFileNode()
+        reader.params.set("source", "cache")
+        reader.params.set("quantities", [{"name": "br"}])
+        rid = graph.add_node(reader)
+        read = graph.add_node(ReadNode())
+        plot = graph.add_node(PlotNode())
+        graph.connect(rid, read, "reader")
+        graph.connect(read, plot, "in")
+        graph.connect(plot, ptid, "scene")
+        scene = HeadlessScene(
+            graph,
+            graph.node(ptid),
+            render_roots(graph, ptid),
+            window_size=(64, 64),
+            viewport=FakeViewport(),
+        )
+        graph.evaluate(scene.roots)
+        assert not graph.node(read).dirty
+        hits: list[tuple[int, ...]] = []
+        original = Graph.files_changed
+
+        def spy(self, paths):
+            hit = original(self, paths)
+            hits.append(hit)
+            return hit
+
+        monkeypatch.setattr(Graph, "files_changed", spy)
+        graph.node(eid).mark_dirty()
+        scene.render_frame()
+        assert (folder / "out.csv").exists()
+        assert rid in hits[0]
+        assert not graph.node(read).dirty
+        assert plot in scene.last_payloads
+
+    def test_failing_export_raises_naming_the_exporter(self, tmp_path):
+        graph, eid, ptid = _auto_export_graph(tmp_path / "missing" / "deeper")
+        graph.node(eid).title = "Retrace CSV"
+        scene = HeadlessScene(
+            graph,
+            graph.node(ptid),
+            render_roots(graph, ptid),
+            window_size=(64, 64),
+            viewport=FakeViewport(),
+        )
+        # An unwritable folder: a regular file stands where the folder should be.
+        blocker = tmp_path / "missing"
+        blocker.write_text("x")
+        with pytest.raises(PvaError, match="Retrace CSV"):
+            scene.render_frame()
 
 
 # ---------------------------------------------------------------------------

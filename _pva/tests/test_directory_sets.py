@@ -1469,3 +1469,117 @@ class TestUsedFiles:
         assert multi.used_files() == tuple(
             (f"{dom} {q}", path) for dom in ("cor", "hel") for q, path in expected
         )
+
+
+class TestCacheSource:
+    """``source == "cache"``: the directory group over the export cache
+    folder."""
+
+    @pytest.fixture()
+    def cache(self, monkeypatch, tmp_path) -> Path:
+        import _pva.base.nodes.readers as readers_mod
+        from _pva.base.settings import Settings
+        from _pva.tests.helpers import write_mas_file
+
+        folder = tmp_path / "exports"
+        folder.mkdir()
+        settings = Settings(tmp_path / "settings.yaml")
+        settings.set("data.export_directory", str(folder))
+        monkeypatch.setattr(readers_mod, "get_settings", lambda: settings)
+        for name in ("br001.h5", "bt001.h5"):
+            write_mas_file(folder / name)
+        return folder
+
+    @pytest.mark.parametrize("name, cls", _READER_TYPES)
+    def test_every_directory_capable_reader_offers_cache(self, name, cls):
+        param = cls().params["source"]
+        assert param.choices.index("cache") == param.choices.index("directory") + 1
+        assert param.choice_labels["cache"] == "Cache Directory"
+
+    def test_a_reader_without_directory_source_does_not_offer_it(self):
+        class _PathOnly(MASFileNode):
+            __slots__ = ()
+            _DIRECTORY_SOURCE = False
+
+        assert "cache" not in _PathOnly().params["source"].choices
+
+    def test_visible_rows_are_the_directory_rows_minus_directory(self):
+        node = MASFileNode()
+        node.params.set("source", "directory")
+        directory_rows = node.visible_params()
+        node.params.set("source", "cache")
+        rows = node.visible_params()
+        assert "directory" not in rows
+        assert rows == tuple(name for name in directory_rows if name != "directory")
+        assert "quantities" in rows and "pattern" in rows
+
+    def test_cache_mode_scans_the_export_folder(self, cache):
+        node = MASFileNode()
+        node.params.set("source", "cache")
+        node.refresh_domains({})
+        assert node.params["quantities"].choices == ["br", "bt"]
+
+    def test_pattern_change_rescans_in_cache_mode(self, cache):
+        node = MASFileNode()
+        node.params.set("source", "cache")
+        node.params.set("pattern", "{var}{seq:06d}.h5")
+        assert node.params["quantities"].choices == []
+
+    def test_resolves_a_directory_spec_over_the_folder(self, cache):
+        from _pva.base.engines.fileset import DirectorySpec
+
+        node = MASFileNode()
+        node.params.set("source", "cache")
+        node.params.set("quantities", [{"name": "br"}, {"name": "bt"}])
+        spec = node.resolve_source()
+        assert isinstance(spec, DirectorySpec)
+        assert spec.directory == str(cache)
+        assert spec.pattern == "{var}{seq:03d}.h5"
+        assert spec.quantities == ("br", "bt")
+
+    def test_blank_quantities_fail(self, cache):
+        node = MASFileNode()
+        node.params.set("source", "cache")
+        with pytest.raises(EvaluationError, match="quantities is blank"):
+            node.resolve_source()
+
+    def test_watched_directory(self, cache, synthetic_mas_dir):
+        node = MASFileNode()
+        assert node.watched_directory() is None
+        node.params.set("source", "cache")
+        assert node.watched_directory() == str(cache.resolve())
+        directory = _directory_reader(synthetic_mas_dir)
+        assert directory.watched_directory() == str(synthetic_mas_dir.resolve())
+
+    def test_files_changed_dirties_a_cache_reader_with_no_used_files(
+        self, cache, tmp_path
+    ):
+        graph = Graph()
+        watcher = MASFileNode()
+        watcher.params.set("source", "cache")
+        watcher.params.set("quantities", [{"name": "br"}])
+        elsewhere = MASFileNode()
+        elsewhere.params.set("source", "path")
+        elsewhere.params.set("path", str(tmp_path / "other" / "br001.h5"))
+        graph.add_node(watcher)
+        graph.add_node(elsewhere)
+        assert watcher.used_files() == ()
+        watcher._identity_dirty = False
+        elsewhere._identity_dirty = False
+        hits = graph.files_changed([cache / "bp001.h5"])
+        assert hits == (watcher.id,)
+        assert watcher.identity_dirty
+        assert not elsewhere.identity_dirty
+        assert graph.files_changed([tmp_path / "other" / "bp001.h5"]) == ()
+
+    def test_session_round_trip(self, cache, tmp_path):
+        graph = Graph()
+        node = MASFileNode()
+        graph.add_node(node)
+        node.params.set("source", "cache")
+        node.params.set("quantities", [{"name": "br"}])
+        loaded = load_session(save_session(graph, tmp_path / "case"))
+        restored = loaded.node(node.id)
+        assert restored.params["source"].value == "cache"
+        assert restored.params["quantities"].choices == ["br", "bt"]
+        assert restored.params["quantities"].value[0]["name"] == "br"

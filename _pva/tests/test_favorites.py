@@ -73,13 +73,13 @@ class TestLoadFavorites:
                     {"kind": "node", "key": 5},
                     {"kind": "group"},
                     {"kind": "node", "key": "Slice"},
-                    {"kind": "group", "key": "stock:Readers/mas_reader"},
+                    {"kind": "group", "key": "stock:Slices/radial-slice"},
                 ]
             )
         )
         assert load_favorites(cfg) == [
             ("node", "Slice"),
-            ("group", "stock:Readers/mas_reader"),
+            ("group", "stock:Slices/radial-slice"),
         ]
 
 
@@ -97,8 +97,8 @@ class TestSaveFavorites:
 
 class TestTemplateKey:
     def test_stock_path(self) -> None:
-        path = stock_groups_dir() / "Readers" / "mas_reader.pyvt"
-        assert template_key(path) == "stock:Readers/mas_reader"
+        path = stock_groups_dir() / "Slices" / "radial-slice.pyvt"
+        assert template_key(path) == "stock:Slices/radial-slice"
 
     def test_user_path_under_subfolder(self) -> None:
         path = groups_dir() / "Mine" / "thing.pyvt"
@@ -108,7 +108,7 @@ class TestTemplateKey:
         assert template_key(tmp_path / "x.pyvt") is None
 
     def test_template_path_inverts_both_origins(self) -> None:
-        stock = stock_groups_dir() / "Readers" / "mas_reader.pyvt"
+        stock = stock_groups_dir() / "Slices" / "radial-slice.pyvt"
         user = groups_dir() / "Mine" / "thing.pyvt"
         assert template_path(template_key(stock)) == stock
         assert template_path(template_key(user)) == user
@@ -122,7 +122,7 @@ class TestPruneMissing:
     def test_drops_unregistered_node_and_missing_group_without_writing(
         self, pva_home: Path
     ) -> None:
-        stock = stock_groups_dir() / "Readers" / "mas_reader.pyvt"
+        stock = stock_groups_dir() / "Slices" / "radial-slice.pyvt"
         entries = [
             ("node", "Slice"),
             ("node", "NoSuchType"),
@@ -137,14 +137,14 @@ class TestPruneMissing:
 class TestResolveGroups:
     def test_labels_and_paths_in_key_order_unknown_skipped(self) -> None:
         saved = _make_tmpl(groups_dir(), "Mine")
-        stock_key = "stock:Readers/mas_reader"
+        stock_key = "stock:Slices/radial-slice"
         user_key = template_key(saved)
         out = resolve_groups(
             [user_key, "user:unknown", stock_key], stock_groups(), user_groups()
         )
         assert [(k, label) for k, label, _p in out] == [
             (user_key, "Mine"),
-            (stock_key, "Readers / MAS Reader"),
+            (stock_key, "Slices / Radial Slice"),
         ]
         assert out[0][2] == saved
         assert out[1][2] == template_path(stock_key)
