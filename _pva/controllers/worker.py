@@ -33,6 +33,17 @@ thread, after each hook's plain data crosses as a queued Qt signal.
 This module hosts the *data*; the model application lives beside
 :class:`~_pva.controllers.dispatch.PassDispatch`.
 
+Auto exports
+------------
+An Exporter with Auto Export on and its input connected is a demand
+root in every pass, together with its input's producer.  After each
+pass the drain loop writes every such exporter that was dirty when the
+pass began (:meth:`EvaluationScheduler._write_auto_exports`): an
+upstream change, an edit to its own rows or a session load (nodes start
+dirty).  A pass with nothing changed writes nothing.
+The write runs on the worker thread, through the same logging and
+``on_export_completed`` relay as the export button.
+
 Coalescing
 ------------
 The fix lives entirely in :class:`~_pva.controllers.dispatch.
@@ -122,7 +133,7 @@ from PySide6.QtCore import QObject, QThread, Signal, Slot
 from ..base.errors import EvaluationError, PvaError, ValidationError
 from ..base.graph import Graph, PassResult
 from ..base.nodes.abc import GeneratorNode, Node
-from ..base.nodes.leaves import CameraNode, ExporterNode, ExportResult, PlotNode
+from ..base.nodes.leaves import CameraNode, ExporterNode, PlotNode
 from ..base.nodes.plotter import PlotterNode
 from ..models.payload import summarize_payload
 from ..models.terminal import LogRecord
@@ -208,6 +219,8 @@ class EvaluationScheduler:
         self._pending_gen: int | None = None
         self._last_pass_start_gen = -1
         self._running = False  # the drain loop is active
+        self._manual_export: int | None = None  # exporter a press is handling
+        self._auto_export_due: list[int] = []  # auto exporters dirty at pass start
         self._in_pass = False  # Graph.evaluate is executing right now
         self._cancelled = False
         self._demanded: set[int] = set()
@@ -254,10 +267,12 @@ class EvaluationScheduler:
         port** (render-only otherwise -- SCHEMA, Leaves), each active
         Camera node **wired into a Plotter with at least one connected
         producer port** (its pull evaluates exactly those ports'
-        chains), and the queued one-shot roots (evaluate-now presses,
-        export pulls).  Duplicates keep their first occurrence.  The
-        one-shot queue is *not* consumed here — snapshotting/consuming
-        happens at pass start.
+        chains), an Exporter with Auto Export on and its input
+        connected plus that input's producer (so the producer's payload
+        is a root payload for the write), and the queued one-shot
+        roots (evaluate-now presses, export pulls).  Duplicates keep
+        their first occurrence.  The one-shot queue is *not* consumed
+        here — snapshotting/consuming happens at pass start.
         """
         roots: list[int] = []
         seen: set[int] = set()
@@ -271,6 +286,16 @@ class EvaluationScheduler:
                     and bool(self._graph.producers(node.id))
                     and self._wired_to_plotter(node.id)
                 )
+            elif isinstance(node, ExporterNode):
+                producers = self._graph.producers(node.id)
+                wanted = node.auto and bool(producers)
+                if wanted and producers[0].src not in seen:
+                    # The exporter first, then its producer.
+                    seen.add(node.id)
+                    roots.append(node.id)
+                    seen.add(producers[0].src)
+                    roots.append(producers[0].src)
+                    continue
             if wanted and node.id not in seen:
                 seen.add(node.id)
                 roots.append(node.id)
@@ -414,7 +439,9 @@ class EvaluationScheduler:
 
     def _drain(self) -> PassResult | None:
         """Run passes until the pending flag stays clear; returns the
-        **first** pass's result (the export path reads it)."""
+        **first** pass's result (the export path reads it).  After each
+        pass, the auto exporters that were dirty when that pass began
+        write their files (:meth:`_write_auto_exports`)."""
         first: PassResult | None = None
         self._running = True
         try:
@@ -423,6 +450,7 @@ class EvaluationScheduler:
                 gen = self._pending_gen
                 self._pending_gen = None
                 result = self._run_pass(gen)
+                self._write_auto_exports(result)
                 if first is None:
                     first = result
         finally:
@@ -432,6 +460,13 @@ class EvaluationScheduler:
     def _run_pass(self, generation: int | None = None) -> PassResult | None:
         """One pass: snapshot roots, mark pending, evaluate, apply."""
         roots = self.demand_roots()
+        self._auto_export_due = [
+            rid
+            for rid in roots
+            if isinstance(self._graph.node(rid), ExporterNode)
+            and self._graph.node(rid).auto
+            and self._graph.node(rid).dirty
+        ]
         self._one_shots.clear()  # one-shots last a single pass
         if not roots:
             return None
@@ -599,12 +634,13 @@ class EvaluationScheduler:
         log record and is returned; the written paths then go out
         through :attr:`on_export_completed` (the GUI side invalidates
         their readers); failures report as an error record, fire no
-        completion hook, and return ``None``.  Runs on the worker
-        thread; the log record is plain data reported through
+        completion hook, and return ``None``.  An auto Exporter that a
+        press is handling is written by the press alone.  Runs on the
+        worker thread; the log record is plain data reported through
         :attr:`on_log`, never appended to a model here.
         """
 
-        def _pull_and_export() -> ExportResult:
+        def _pull_and_export() -> tuple[ExporterNode, object | None]:
             if self._running:
                 raise ValidationError(
                     "export cannot start while a pass is in flight on this thread"
@@ -620,7 +656,11 @@ class EvaluationScheduler:
             if src is not None:
                 self._one_shots.append(src)
             self._pending = True
-            result = self._drain()
+            self._manual_export = node_id
+            try:
+                result = self._drain()
+            finally:
+                self._manual_export = None
             payload: object | None = None
             if src is not None:
                 if result is None or src not in result.root_payloads:
@@ -629,11 +669,28 @@ class EvaluationScheduler:
                         node_id=node_id,
                     )
                 payload = result.root_payloads[src]
-            protected = self._graph.files_read_upstream(node_id)
-            return node.perform_export(payload, viewport, protected=protected)
+            return node, payload
 
         try:
-            result = _pull_and_export()
+            node, payload = _pull_and_export()
+        except PvaError as exc:
+            self._notify_log(
+                LogRecord("error", node_id, self._title_for(node_id), f"export: {exc}")
+            )
+            return None
+        return self._export(node, payload, viewport)
+
+    def _export(
+        self, node: ExporterNode, payload: object, viewport: object | None = None
+    ) -> str | None:
+        """Write ``payload`` through ``node`` with the upstream-file
+        protection, report the outcome as a log record and, on success,
+        fire :attr:`on_export_completed`; returns the message, or
+        ``None`` after an error record."""
+        node_id = node.id
+        protected = self._graph.files_read_upstream(node_id)
+        try:
+            result = node.perform_export(payload, viewport, protected=protected)
         except PvaError as exc:
             self._notify_log(
                 LogRecord("error", node_id, self._title_for(node_id), f"export: {exc}")
@@ -647,6 +704,44 @@ class EvaluationScheduler:
         if result.paths and self.on_export_completed is not None:
             self.on_export_completed(node_id, tuple(str(p) for p in result.paths))
         return result.message
+
+    def _write_auto_exports(self, result: PassResult | None) -> None:
+        """Write each auto Exporter that was dirty when the pass began.
+
+        An exporter writes after every pass that began with it dirty:
+        an upstream change, an edit to its own rows, a session load
+        (nodes start dirty); a pass with nothing changed writes
+        nothing.  An exporter a manual press is handling is skipped
+        (the press writes it), and one the pass skipped or failed
+        writes nothing.  The input's payload comes from the pass's root
+        payloads; when it is missing an error record is logged instead.
+        Runs on the worker thread right after the pass."""
+        if result is None:
+            return
+        for nid in self._auto_export_due:
+            if nid == self._manual_export or nid not in result.evaluated:
+                continue
+            if nid not in self._graph:
+                continue
+            node = self._graph.node(nid)
+            if not isinstance(node, ExporterNode) or not node.auto:
+                continue
+            producers = self._graph.producers(nid)
+            if not producers:
+                continue
+            src = producers[0].src
+            if src not in result.root_payloads:
+                self._notify_log(
+                    LogRecord(
+                        "error",
+                        nid,
+                        self._title_for(nid),
+                        "export: auto export aborted: the exporter's input "
+                        "could not be evaluated",
+                    )
+                )
+                continue
+            self._export(node, result.root_payloads[src])
 
     # -- hook helpers --------------------------------------------------------
 

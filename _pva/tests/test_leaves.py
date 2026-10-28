@@ -2494,7 +2494,10 @@ class TestExporterBase:
         node = cls()
         names = [p.name for p in node.params.declared]
         assert names[:3] == ["destination", "directory", "filename"]
-        assert names[-1] == "export"
+        assert names[-2:] == ["auto", "export"]
+        assert node.params["auto"].kind is ParamKind.BOOL
+        assert node.params["auto"].value is False
+        assert node.params["auto"].label == "Auto Export"
         assert "path" not in names
         assert node.params["destination"].kind is ParamKind.CHOICE
         assert node.params["destination"].value == "cache"
@@ -2507,19 +2510,27 @@ class TestExporterBase:
     @pytest.mark.parametrize("cls", [CsvExporterNode, TextExporterNode])
     def test_csv_and_text_have_no_format_params(self, cls):
         assert [p.name for p in cls().params.declared] == [
-            "destination", "directory", "filename", "export"
+            "destination", "directory", "filename", "auto", "export"
         ]
 
     @pytest.mark.parametrize("cls", [CsvExporterNode, TextExporterNode])
     def test_directory_visible_only_for_browse(self, cls):
         node = cls()
-        assert node.visible_params() == ("destination", "filename", "export")
+        assert node.visible_params() == ("destination", "filename", "auto", "export")
         node.params.set("destination", "temp")
-        assert node.visible_params() == ("destination", "filename", "export")
+        assert node.visible_params() == ("destination", "filename", "auto", "export")
         node.params.set("destination", "browse")
         assert node.visible_params() == (
-            "destination", "directory", "filename", "export"
+            "destination", "directory", "filename", "auto", "export"
         )
+
+    @pytest.mark.parametrize("cls", _EXPORTER_CLASSES)
+    def test_auto_is_visible_before_export(self, cls):
+        node = cls()
+        assert node.visible_params()[-2:] == ("auto", "export")
+        assert node.auto is False
+        node.params.set("auto", True)
+        assert node.auto is True
 
     @pytest.mark.parametrize("cls", _EXPORTER_CLASSES)
     def test_blank_directory_raises(self, cls):
@@ -2697,7 +2708,7 @@ class TestCsvExporter:
 class TestHdfExporterParams:
     def test_format_params_sit_between_filename_and_export(self):
         node = HdfExporterNode()
-        assert [p.name for p in node.params.declared][3:-1] == [
+        assert [p.name for p in node.params.declared][3:-2] == [
             "separate_files", "order", "scales", "values", "files",
             "mesh", "attributes",
         ]
@@ -2712,13 +2723,13 @@ class TestHdfExporterParams:
         node = HdfExporterNode()
         assert node.visible_params() == (
             "destination", "filename", "separate_files", "order", "scales",
-            "values", "files", "export",
+            "values", "files", "auto", "export",
         )
         node.params.set("separate_files", False)
         node.params.set("destination", "browse")
         assert node.visible_params() == (
             "destination", "directory", "filename", "separate_files", "order",
-            "scales", "values", "mesh", "attributes", "export",
+            "scales", "values", "mesh", "attributes", "auto", "export",
         )
 
     def test_scale_hints(self):

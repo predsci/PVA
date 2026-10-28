@@ -8,7 +8,7 @@ hand-editable.
 
 Document structure (top-level key order is canonical)::
 
-    version: 1.8.0
+    version: 1.9.0
     nodes:            # sorted by id
       - id: 3
         type: File            # registered type name

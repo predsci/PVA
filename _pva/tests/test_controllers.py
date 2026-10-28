@@ -460,6 +460,24 @@ class TestDemandRoots:
         assert unwired.id not in roots  # active + connected but no Plotter
         assert inactive.id not in roots
 
+    def test_auto_exporter_roots(self, rig: Rig) -> None:
+        src, on, unwired, off = (
+            ArraySource(),
+            CsvExporterNode(),
+            CsvExporterNode(),
+            CsvExporterNode(),
+        )
+        rig.add(src, on, unwired, off)
+        rig.model.connect(src.id, on.id, "x")
+        rig.model.connect(src.id, off.id, "x")
+        on.params.set("auto", True)
+        unwired.params.set("auto", True)
+        roots = rig.scheduler.demand_roots()
+        assert on.id in roots and src.id in roots
+        assert roots.index(on.id) < roots.index(src.id)
+        assert unwired.id not in roots
+        assert off.id not in roots
+
     def test_evaluate_now_one_shot_consumed(self, rig: Rig) -> None:
         src, _, plot = plot_chain(rig)
         seen: list[list[int]] = []
@@ -1615,6 +1633,130 @@ class TestExportFlow:
         exporter.params.set("filename", "never")
         assert rig.scheduler.run_export(exporter.id) is None
         assert any("export aborted" in r.message for r in rig.errors())
+
+
+class TestAutoExport:
+    def _setup(self, rig: Rig, tmp_path: Path, *, tap: bool = False):
+        src, exporter = ArraySource(), CsvExporterNode()
+        nodes = [src, exporter]
+        middle = None
+        if tap:
+            middle = TapNode()
+            nodes.append(middle)
+        rig.add(*nodes)
+        if middle is not None:
+            rig.model.connect(src.id, middle.id, "x")
+            rig.model.connect(middle.id, exporter.id, "x")
+        else:
+            rig.model.connect(src.id, exporter.id, "x")
+        exporter.params.set("destination", "browse")
+        exporter.params.set("directory", str(tmp_path))
+        exporter.params.set("filename", "out")
+        exporter.params.set("auto", True)
+        completed: list[tuple[int, tuple[str, ...]]] = []
+        rig.scheduler.on_export_completed = lambda nid, paths: completed.append(
+            (nid, paths)
+        )
+        return src, exporter, middle, completed
+
+    def test_first_pass_writes_and_logs(self, rig: Rig, tmp_path: Path) -> None:
+        src, exporter, _, completed = self._setup(rig, tmp_path)
+        rig.scheduler.request_pass()
+        target = tmp_path / "out.csv"
+        assert target.exists()
+        assert completed == [(exporter.id, (str(target),))]
+        infos = [r for r in rig.terminal.records() if r.severity == "info"]
+        assert any(str(target) in r.message for r in infos)
+        assert src.count == 1
+
+    def test_clean_pass_writes_nothing(self, rig: Rig, tmp_path: Path) -> None:
+        _, _, _, completed = self._setup(rig, tmp_path)
+        rig.scheduler.request_pass()
+        target = tmp_path / "out.csv"
+        stamp = target.stat().st_mtime_ns
+        content = target.read_bytes()
+        rig.scheduler.request_pass()
+        assert len(completed) == 1
+        assert target.stat().st_mtime_ns == stamp
+        assert target.read_bytes() == content
+
+    def test_run_with_nothing_dirty_writes_nothing(
+        self, rig: Rig, tmp_path: Path
+    ) -> None:
+        _, _, _, completed = self._setup(rig, tmp_path)
+        rig.scheduler.request_pass()
+        rig.scheduler.request_pass()
+        rig.scheduler.request_pass()
+        assert len(completed) == 1
+
+    def test_upstream_dirty_rewrites(self, rig: Rig, tmp_path: Path) -> None:
+        src, _, _, completed = self._setup(rig, tmp_path)
+        rig.scheduler.request_pass()
+        rig.model.base.mark_dirty(src.id)
+        rig.scheduler.request_pass()
+        assert len(completed) == 2
+
+    def test_own_edit_rewrites_under_the_new_name(
+        self, rig: Rig, tmp_path: Path
+    ) -> None:
+        _, exporter, _, completed = self._setup(rig, tmp_path)
+        rig.scheduler.request_pass()
+        exporter.params.set("filename", "renamed")
+        rig.scheduler.request_pass()
+        assert (tmp_path / "renamed.csv").exists()
+        assert len(completed) == 2
+
+    def test_manual_press_writes_once_with_auto_on(
+        self, rig: Rig, tmp_path: Path
+    ) -> None:
+        _, exporter, _, completed = self._setup(rig, tmp_path)
+        assert exporter.dirty
+        rig.scheduler.run_export(exporter.id)
+        assert len(completed) == 1
+
+    def test_failed_input_logs_and_skips(self, rig: Rig, tmp_path: Path) -> None:
+        _, exporter, tap, completed = self._setup(rig, tmp_path, tap=True)
+        tap.fail = True
+        rig.scheduler.request_pass()
+        assert not (tmp_path / "out.csv").exists()
+        assert completed == []
+        assert not any("auto export" in r.message for r in rig.errors())
+
+    def test_auto_off_is_the_old_behavior(self, rig: Rig, tmp_path: Path) -> None:
+        _, exporter, _, completed = self._setup(rig, tmp_path)
+        exporter.params.set("auto", False)
+        rig.scheduler.request_pass()
+        assert not (tmp_path / "out.csv").exists()
+        assert completed == []
+        assert rig.scheduler.run_export(exporter.id) == str(tmp_path / "out.csv")
+        assert len(completed) == 1
+
+    def test_protected_source_is_refused(
+        self, rig: Rig, synthetic_mas_br: Path
+    ) -> None:
+        reader, read = MASFileNode(), ReadNode()
+        reader.params.set("path", str(synthetic_mas_br))
+        exporter = HdfExporterNode()
+        exporter.params.set("destination", "browse")
+        exporter.params.set("directory", str(synthetic_mas_br.parent))
+        exporter.params.set("filename", synthetic_mas_br.stem)
+        exporter.params.set("separate_files", False)
+        exporter.params.set("auto", True)
+        rig.add(reader, read, exporter)
+        rig.model.connect(reader.id, read.id, "reader")
+        rig.model.connect(read.id, exporter.id, "x")
+        before = synthetic_mas_br.read_bytes()
+        completed: list[object] = []
+        rig.scheduler.on_export_completed = lambda nid, paths: completed.append(nid)
+
+        rig.scheduler.request_pass()
+
+        messages = [r.message for r in rig.errors()]
+        assert any(
+            "refusing to overwrite" in m and reader.title in m for m in messages
+        )
+        assert completed == []
+        assert synthetic_mas_br.read_bytes() == before
 
 
 class _BrGridSource(PrimitiveNode):

@@ -20,9 +20,10 @@ viewport is the sole executor of the specs produced here.
 - :class:`ExporterNode` is the unregistered abstract base for
   :class:`CsvExporterNode` / :class:`HdfExporterNode` /
   :class:`TextExporterNode` — one node per file format, each writing to
-  disk only on its **export** BUTTON (:meth:`ExporterNode.
-  perform_export`, which dispatches to the subclass's ``_write``);
-  evaluation alone writes nothing.  The screenshot / movie kinds are
+  disk on its **export** BUTTON or, with Auto Export on, after every
+  pass that began with it dirty (:meth:`ExporterNode.perform_export`, which
+  dispatches to the subclass's ``_write``); evaluation alone writes
+  nothing.  The screenshot / movie kinds are
   dropped until built (no CHOICE dispatch here any more — the format
   *is* the type).  This is the one true no-output Leaf family
   (:class:`~_pva.base.nodes.abc.LeafNode`).
@@ -1890,6 +1891,17 @@ class ExporterNode(LeafNode):
     in.  A file that a reader in the graph holds open is replaced and
     that reader re-reads on the next run; a file read upstream of the
     exporter is refused.
+
+    With **Auto Export** on and the input connected, the exporter is a
+    demand root in every pass, like a visible wired Plot, and the
+    controllers write after every pass that began with the exporter
+    dirty: an upstream change, an edit to its own rows (the next pass
+    writes under the new settings) or a session load (nodes start
+    dirty).  A pass with nothing changed writes nothing.
+    The Export button still works and writes once.  The upstream-file
+    protection applies as for the button; a file written here and read
+    back elsewhere in the graph re-dirties that reader and is not
+    guarded further.
     """
 
     __slots__ = ()
@@ -1932,13 +1944,20 @@ class ExporterNode(LeafNode):
                     label="File Name",
                 ),
                 *self._format_params(),
+                Parameter("auto", ParamKind.BOOL, False, label="Auto Export"),
                 Parameter("export", ParamKind.BUTTON, label="Export"),
             )
         )
 
+    @property
+    def auto(self) -> bool:
+        """True when the exporter writes after every pass that begins
+        with it dirty."""
+        return bool(self.params["auto"].value)
+
     def _format_params(self) -> tuple[Parameter, ...]:
         """The format-specific rows between the file-name row and the
-        export button; none by default."""
+        Auto Export switch; none by default."""
         return ()
 
     def _format_visible(self) -> tuple[str, ...]:
@@ -1951,7 +1970,7 @@ class ExporterNode(LeafNode):
         names = ["destination"]
         if self.params["destination"].value == "browse":
             names.append("directory")
-        return (*names, "filename", *self._format_visible(), "export")
+        return (*names, "filename", *self._format_visible(), "auto", "export")
 
     def legacy_params(self, saved: Mapping[str, Any]) -> dict[str, Any]:
         """Translate the earlier ``path`` / ``file`` destination layout:

@@ -1,4 +1,4 @@
-version: 1.8.0
+version: 1.0.0
 name: Theta Slice (Scaled)
 nodes:
 - type: MAS File
