@@ -21,9 +21,13 @@
 #   --env-only         stop after the Environment phase (create/update the
 #                       conda env, then exit)
 #   --skip-env         do not create/update the env, just activate it
-#   --identity ID      codesign identity (default "-", ad-hoc)
+#   --identity ID      codesign identity (default: $PVA_SIGN_IDENTITY, else
+#                      "-" = ad-hoc)
+#   --notarize PROFILE notarytool keychain profile (default:
+#                      $PVA_NOTARY_PROFILE); required with a Developer ID
+#                      identity
 #   --version X        override version (default: _pva/__init__.py __version__)
-#   --no-dmg           stop after signing
+#   --no-dmg           stop after notarizing the app
 #   --no-smoke         skip the launch smoke test
 #   --smoke-timeout N  hang-safety ceiling for the smoke test, in seconds
 #                      (default: 180 on the host arch, 900 under Rosetta --
@@ -42,13 +46,13 @@
 #                      execute nothing else (no conda activation required)
 #   -h, --help         show this help and exit
 #
-# Phases: Preflight, Environment, Icon, Build, Audit, Sign, Smoke test, DMG,
-# Summary. Audit fails the run when any Mach-O in the built bundle is
-# stamped for a newer macOS than the bundle's LSMinimumSystemVersion
-# (deploy/check_min_os.py).
+# Phases: Preflight, Environment, Icon, Build, Audit, Sign, Smoke test,
+# Notarize, DMG, Summary. Audit fails the run when any Mach-O in the built
+# bundle is stamped for a newer macOS than the bundle's
+# LSMinimumSystemVersion (deploy/check_min_os.py).
 #
-# See deploy/README.md for details (Gatekeeper note for ad-hoc builds,
-# per-arch output layout, how to regenerate the icon).
+# See deploy/README.md for details (signing and notarization, per-arch
+# output layout, how to regenerate the icon).
 # ─────────────────────────────────────────────────────────────────────────────
 
 set -euo pipefail
@@ -83,7 +87,7 @@ readonly ENTRY_POINT="${REPO_ROOT}/_pva/run.py"
 # --variant all move them.
 readonly OUTPUT_FOLDER="pva-deploy"
 
-readonly PHASE_NAMES=("Preflight" "Environment" "Icon" "Build" "Audit" "Sign" "Smoke test" "DMG" "Summary")
+readonly PHASE_NAMES=("Preflight" "Environment" "Icon" "Build" "Audit" "Sign" "Smoke test" "Notarize" "DMG" "Summary")
 
 # macOS-floor variants: the name is the floor, and everything else (recipe,
 # plist LSMinimumSystemVersion, default env suffix) is looked up from it.
@@ -119,7 +123,8 @@ variant_selection="macos15"
 env_name=""   # --env; empty means the arch-appropriate default (see below)
 env_only=false
 skip_env=false
-sign_identity="-"
+sign_identity="${PVA_SIGN_IDENTITY:--}"
+notary_profile="${PVA_NOTARY_PROFILE:-}"
 version_override=""
 no_dmg=false
 no_smoke=false
@@ -164,9 +169,13 @@ Usage: ./deploy.sh [options]
   --env-only         stop after the Environment phase (create/update the
                      conda env, then exit)
   --skip-env         do not create/update the env, just activate it
-  --identity ID      codesign identity (default "-", ad-hoc)
+  --identity ID      codesign identity (default: $PVA_SIGN_IDENTITY, else
+                     "-" = ad-hoc)
+  --notarize PROFILE notarytool keychain profile (default:
+                     $PVA_NOTARY_PROFILE); required with a Developer ID
+                     identity
   --version X        override version (default: _pva/__init__.py __version__)
-  --no-dmg           stop after signing
+  --no-dmg           stop after notarizing the app
   --no-smoke         skip the launch smoke test
   --smoke-timeout N  hang-safety ceiling for the smoke test, in seconds
                      (default: 180 on the host arch, 900 under Rosetta)
@@ -182,9 +191,44 @@ Usage: ./deploy.sh [options]
                      execute nothing else
   -h, --help         show this help and exit
 
-Phases: Preflight, Environment, Icon, Build, Audit, Sign, Smoke test, DMG,
-Summary.
+Phases: Preflight, Environment, Icon, Build, Audit, Sign, Smoke test,
+Notarize, DMG, Summary.
 EOF
+}
+
+# Submits SUBMIT_PATH to the Apple notary service, waits for the verdict, and
+# staples the ticket to STAPLE_PATH (the same path for a DMG; for the app the
+# submission is a zip of it). A verdict other than Accepted prints Apple's
+# log and aborts.
+_notarize_and_staple() {
+    local submit_path="$1" staple_path="$2"
+    local log_file="${BUILD_DIR}/notary-$(basename "${submit_path}").log"
+    mkdir -p "${BUILD_DIR}"
+
+    echo "✔︎ Submitting ${submit_path} to the notary service (this can take several minutes)"
+    local rc=0
+    xcrun notarytool submit "${submit_path}" \
+        --keychain-profile "${notary_profile}" --wait --timeout 30m 2>&1 \
+        | tee "${log_file}" || rc=$?
+
+    local submission_id status
+    submission_id="$(sed -nE 's/^[[:space:]]*id:[[:space:]]*([^[:space:]]+).*/\1/p' "${log_file}" | head -n 1)"
+    status="$(sed -nE 's/^[[:space:]]*status:[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "${log_file}" | tail -n 1)"
+
+    if [[ "${rc}" -ne 0 || "${status}" != "Accepted" ]]; then
+        if [[ -n "${submission_id}" ]]; then
+            xcrun notarytool log "${submission_id}" \
+                --keychain-profile "${notary_profile}" || true
+        fi
+        _die "Notarization of ${submit_path} failed (status: ${status:-unknown}); log: ${log_file}"
+    fi
+    echo "✔︎ Notarization accepted for ${submit_path} (id ${submission_id})"
+
+    xcrun stapler staple "${staple_path}" \
+        || _die "stapler staple failed for ${staple_path}"
+    xcrun stapler validate "${staple_path}" \
+        || _die "stapler validate failed for ${staple_path}"
+    echo "✔︎ Stapled and validated ${staple_path}"
 }
 
 _resolve_version() {
@@ -284,6 +328,11 @@ while [[ $# -gt 0 ]]; do
             sign_identity="$2"
             shift 2
             ;;
+        --notarize)
+            [[ $# -ge 2 ]] || _die "--notarize requires a value"
+            notary_profile="$2"
+            shift 2
+            ;;
         --version)
             [[ $# -ge 2 ]] || _die "--version requires a value"
             version_override="$2"
@@ -357,6 +406,20 @@ case "${smoke_timeout}" in
 esac
 [[ "${smoke_timeout}" -ge 1 ]] || _die "--smoke-timeout must be a positive integer (got: ${smoke_timeout})"
 
+# Fail closed: a Developer ID build is always notarized, and notarization
+# needs a Developer ID identity. Quick unsigned builds use --identity -.
+if [[ "${sign_identity}" != "-" && -z "${notary_profile}" ]]; then
+    _die "A Developer ID build must be notarized: pass --notarize PROFILE (or PVA_NOTARY_PROFILE), or --identity - for an ad-hoc build"
+fi
+if [[ "${sign_identity}" == "-" && -n "${notary_profile}" ]]; then
+    _die "--notarize requires a Developer ID identity (--identity or PVA_SIGN_IDENTITY)"
+fi
+if [[ -n "${notary_profile}" ]]; then
+    readonly NOTARIZE=true
+else
+    readonly NOTARIZE=false
+fi
+
 # Runs its argument command natively when TARGET_ARCH == HOST_ARCH, or
 # under Rosetta (arch -<TARGET_ARCH>) otherwise. A function rather than a
 # prefix array, because bash 3.2 + `set -u` rejects expanding a possibly-
@@ -410,6 +473,26 @@ phase_preflight() {
             /usr/bin/arch -"${TARGET_ARCH}" /usr/bin/true &>/dev/null \
                 || _die "Rosetta is required to build ${TARGET_ARCH} on ${HOST_ARCH}. Install it with: softwareupdate --install-rosetta"
             echo "✔︎ Building ${TARGET_ARCH} on ${HOST_ARCH} via Rosetta"
+        fi
+    fi
+
+    if [[ "${sign_identity}" != "-" ]]; then
+        if ${dry_run}; then
+            echo "⚠︎  Signing as '${sign_identity}': --dry-run skips the keychain and notarytool checks" >&2
+        else
+            local identities
+            identities="$(security find-identity -v -p codesigning)"
+            grep -qF -- "${sign_identity}" <<<"${identities}" \
+                || _die "Signing identity not found in the keychain: ${sign_identity}"
+            echo "✔︎ Found signing identity: ${sign_identity}"
+
+            xcrun --find notarytool &>/dev/null \
+                || _die "notarytool not found (install Xcode or the Command Line Tools)"
+            xcrun --find stapler &>/dev/null \
+                || _die "stapler not found (install Xcode or the Command Line Tools)"
+            xcrun notarytool history --keychain-profile "${notary_profile}" >/dev/null 2>&1 \
+                || _die "notarytool cannot authenticate with keychain profile '${notary_profile}' (xcrun notarytool store-credentials ${notary_profile} --apple-id ... --team-id ... --password ...)"
+            echo "✔︎ notarytool authenticates with keychain profile '${notary_profile}'"
         fi
     fi
 }
@@ -504,7 +587,14 @@ phase_build() {
 
     (
         cd "${REPO_ROOT}"
-        PVA_VERSION="${PVA_VERSION}" PVA_MIN_MACOS="${PVA_MIN_MACOS}" _run_native pyinstaller --noconfirm --clean \
+        # A Developer ID makes pva.spec sign every collected binary with it
+        # (never export the ad-hoc "-"); a bundle-sign failure is fatal.
+        if [[ "${sign_identity}" != "-" ]]; then
+            export PVA_SIGN_IDENTITY="${sign_identity}"
+        else
+            unset PVA_SIGN_IDENTITY
+        fi
+        PYINSTALLER_STRICT_BUNDLE_CODESIGN_ERROR=1 PVA_VERSION="${PVA_VERSION}" PVA_MIN_MACOS="${PVA_MIN_MACOS}" _run_native pyinstaller --noconfirm --clean \
             --distpath "${DIST_DIR}" --workpath "${BUILD_DIR}" "${SPEC_FILE}"
     ) || _die "pyinstaller failed"
 
@@ -551,14 +641,14 @@ phase_sign() {
     # hardened runtime on, library validation would otherwise reject the
     # ad-hoc-signed libav* dylibs it loads ("different Team IDs").
     echo "✔︎ Codesigning nested executable: ${ffmpeg_path}"
-    codesign --force --options runtime \
+    codesign --force --options runtime --timestamp \
         --entitlements "${ENTITLEMENTS_FILE}" \
         --sign "${sign_identity}" \
         "${ffmpeg_path}" \
         || _die "codesign failed for ${ffmpeg_path}"
 
     echo "✔︎ Codesigning: ${app_path} (identity: ${sign_identity})"
-    codesign --force --options runtime \
+    codesign --force --options runtime --timestamp \
         --entitlements "${ENTITLEMENTS_FILE}" \
         --sign "${sign_identity}" \
         "${app_path}" \
@@ -639,14 +729,46 @@ phase_smoke_test() {
 }
 
 #------------------------------------------------------------------------------
-# PHASE 8: DMG
+# PHASE 8: Notarize — submit a zip of the signed app, staple the app
+#------------------------------------------------------------------------------
+
+phase_notarize() {
+    _banner "Notarize"
+
+    if ! ${NOTARIZE}; then
+        echo "✔︎ no --notarize: skipping"
+        return 0
+    fi
+
+    local app_path="${DIST_DIR}/${APP_NAME}.app"
+    [[ -d "${app_path}" ]] || _die "Cannot find .app bundle at: ${app_path}"
+
+    local zip="${BUILD_DIR}/${APP_NAME}.zip"
+    rm -f "${zip}"
+    ditto -c -k --keepParent "${app_path}" "${zip}" \
+        || _die "ditto failed zipping ${app_path}"
+
+    _notarize_and_staple "${zip}" "${app_path}"
+    rm -f "${zip}"
+
+    local assessment
+    assessment="$(spctl --assess --type execute --verbose=2 "${app_path}" 2>&1)" \
+        || _die "Gatekeeper rejected ${app_path}: ${assessment}"
+    echo "${assessment}"
+    grep -qF "source=Notarized Developer ID" <<<"${assessment}" \
+        || _die "Gatekeeper did not report a notarized Developer ID app: ${assessment}"
+    echo "✔︎ Gatekeeper accepts ${app_path} (Notarized Developer ID)"
+}
+
+#------------------------------------------------------------------------------
+# PHASE 9: DMG
 #------------------------------------------------------------------------------
 
 phase_dmg() {
     _banner "DMG"
 
     if ${no_dmg}; then
-        echo "✔︎ --no-dmg: stopping after signing"
+        echo "✔︎ --no-dmg: stopping after notarizing the app"
         return 0
     fi
 
@@ -667,13 +789,33 @@ phase_dmg() {
         || _die "hdiutil verify failed for ${DMG_PATH}"
     echo "✔︎ Created and verified ${DMG_PATH}"
 
+    if ${NOTARIZE}; then
+        codesign --force --timestamp --sign "${sign_identity}" "${DMG_PATH}" \
+            || _die "codesign failed for ${DMG_PATH}"
+        codesign --verify --verbose=2 "${DMG_PATH}" \
+            || _die "Signature verification failed for ${DMG_PATH}"
+        echo "✔︎ Signed ${DMG_PATH}"
+
+        # The DMG holds the already-stapled app from dist, so its copy of
+        # the app carries its own ticket.
+        _notarize_and_staple "${DMG_PATH}" "${DMG_PATH}"
+
+        local assessment
+        assessment="$(spctl --assess --type install --verbose=2 "${DMG_PATH}" 2>&1)" \
+            || _die "Gatekeeper rejected ${DMG_PATH}: ${assessment}"
+        echo "${assessment}"
+        grep -qF "source=Notarized Developer ID" <<<"${assessment}" \
+            || _die "Gatekeeper did not report a notarized Developer ID DMG: ${assessment}"
+        echo "✔︎ Gatekeeper accepts ${DMG_PATH} (Notarized Developer ID)"
+    fi
+
     # The staging copy of PVA.app (~1GB+) is only needed to build the
     # DMG; remove it now that hdiutil has succeeded.
     rm -rf "${DMG_STAGING_DIR}"
 }
 
 #------------------------------------------------------------------------------
-# PHASE 9: Summary
+# PHASE 10: Summary
 #------------------------------------------------------------------------------
 
 phase_summary() {
@@ -694,12 +836,19 @@ phase_summary() {
     echo "Variant:         ${TARGET_VARIANT}"
     echo "Min macOS:       ${PVA_MIN_MACOS}"
     echo "Signing identity: ${sign_identity}"
+    if ${NOTARIZE}; then
+        echo "Notarized:       yes (profile ${notary_profile})"
+    else
+        echo "Notarized:       no"
+    fi
     if [[ "${sign_identity}" == "-" ]]; then
         echo
         echo "Note: this is an ad-hoc (unsigned, no Developer ID) build."
-        echo "Gatekeeper will refuse to open it via double-click. On the"
-        echo "target Mac: right-click (or Control-click) the app > Open,"
-        echo "then confirm in the dialog. This is expected and one-time."
+        echo "Gatekeeper will refuse to open it via double-click. On macOS"
+        echo "15 and later, right-click > Open no longer bypasses this: on"
+        echo "the target Mac, try to open the app once, then use System"
+        echo "Settings > Privacy & Security > Open Anyway. This is expected"
+        echo "and one-time."
     fi
 }
 
@@ -735,6 +884,7 @@ if ${dry_run}; then
     echo "  Conda env:        ${env_name} (skip-env: ${skip_env})"
     echo "  Env only:         ${env_only}"
     echo "  Signing identity: ${sign_identity}"
+    echo "  Notary profile:   ${notary_profile:-<none>}"
     echo "  Smoke timeout:    ${smoke_timeout}"
     echo "  --no-dmg:         ${no_dmg}"
     echo "  --no-smoke:       ${no_smoke}"
@@ -767,6 +917,7 @@ phase_build
 phase_audit
 phase_sign
 phase_smoke_test
+phase_notarize
 phase_dmg
 phase_summary
 

@@ -37,6 +37,7 @@ from _pva.base.nodes.generators import TracerNode
 from _pva.base.nodes.materializers import (
     _POLARITY_ATOL,
     TraceDomainNode,
+    _compact_lines,
     TraceMultiDomainNode,
 )
 from _pva.base.nodes.readers import MASFileNode
@@ -821,6 +822,79 @@ class TestTraceMaterializers:
         node.evaluate({"tracer": engine, "lps": Array(pts)})
         np.testing.assert_array_equal(fake_tracer.instances[0].calls[0][1], pts)
 
+    def test_nan_launch_point_gives_an_all_nan_line(self, fake_tracer, paths):
+        engine = _tracer_engine(paths)
+        node = _forward_node()
+        node.params.set("values", "length")
+        pts = np.array([[1.5, np.nan, 1.6, 1.7], [1.0, np.nan, 1.1, 1.2], [2.0, np.nan, 2.1, 2.2]])
+        out = node.evaluate({"tracer": engine, "lps": Array(pts)})
+        # Only the finite launch points reach the engine ...
+        assert fake_tracer.instances[0].calls[0][1].shape == (3, 3)
+        # ... and the NaN one comes back as a NaN row, others traced.
+        assert out.n_lines == 4
+        assert np.isnan(out.r.value[1]).all()
+        assert np.isnan(out.t.value[1]).all()
+        assert np.isnan(out.p.value[1]).all()
+        assert np.isnan(out.values["length"].value[1]).all()
+        for row in (0, 2, 3):
+            assert np.isfinite(out.r.value[row]).any()
+
+    @staticmethod
+    def _padded_both_bundle():
+        nan = np.nan
+        r = np.array(
+            [
+                [nan, nan, 1.0, 2.0, 3.0, 4.0, nan, nan],
+                [nan, 1.0, 2.0, 3.0, nan, nan, nan, nan],
+                [nan, nan, nan, nan, 5.0, 6.0, 7.0, nan],
+            ]
+        )
+        bundle = np.stack([r, np.where(np.isnan(r), nan, 0.5), r * 0.1], axis=1)
+        values = {"w": np.where(np.isnan(r), nan, r + 100.0)}
+        return TraceBundle(bundle, values)
+
+    def test_compact_left_aligns_and_trims_to_the_longest_run(self):
+        out = _compact_lines(self._padded_both_bundle())
+        assert out.bundle.shape == (3, 3, 4)
+        np.testing.assert_array_equal(out.bundle[0, 0], [1.0, 2.0, 3.0, 4.0])
+        np.testing.assert_array_equal(out.bundle[1, 0, :3], [1.0, 2.0, 3.0])
+        assert np.isnan(out.bundle[1, 0, 3])
+        np.testing.assert_array_equal(out.bundle[2, 0, :3], [5.0, 6.0, 7.0])
+        np.testing.assert_allclose(out.bundle[2, 2, :3], [0.5, 0.6, 0.7])
+        np.testing.assert_array_equal(out.values["w"][0], [101.0, 102.0, 103.0, 104.0])
+        assert np.isnan(out.values["w"][1, 3])
+
+    def test_compact_leaves_a_left_aligned_bundle_but_trims_the_tail(self):
+        nan = np.nan
+        r = np.array([[1.0, 2.0, nan, nan, nan], [1.0, 2.0, 3.0, nan, nan]])
+        bundle = np.stack([r, r, r], axis=1)
+        out = _compact_lines(TraceBundle(bundle, {}))
+        assert out.bundle.shape == (2, 3, 3)
+        np.testing.assert_array_equal(out.bundle, bundle[:, :, :3])
+
+    def test_endpoints_of_a_compacted_both_bundle_are_the_two_ends(self):
+        from _pva.base.nodes.functions import LineEndpointsNode
+
+        out = _compact_lines(self._padded_both_bundle())
+        fl = FieldLines.from_bundle(out.bundle, {})
+        start = LineEndpointsNode()
+        start.params.set("end", "start")
+        end = LineEndpointsNode()
+        end.params.set("end", "end")
+        np.testing.assert_allclose(start.evaluate({"x": fl}).r.value, [1.0, 1.0, 5.0])
+        np.testing.assert_allclose(end.evaluate({"x": fl}).r.value, [4.0, 3.0, 7.0])
+
+    def test_flow_along_lines_accepts_a_compacted_both_bundle(self, tmp_path):
+        from _pva.tests.test_flow_along_lines import _steady_engine, _timing
+
+        out = _compact_lines(self._padded_both_bundle())
+        fl = FieldLines.from_bundle(out.bundle, {})
+        node = _timing(duration=1.0, samples=3)
+        node.params["duration"].set_unit("h")
+        res = node.evaluate({"lines": fl, "field": _steady_engine(tmp_path, 0.02)})
+        assert res.n_lines == 3
+        assert np.isfinite(res.r.value[:, 0]).all()
+
     def test_tracer_base_params_reach_the_trace(self, fake_tracer, paths):
         tracer = TracerNode()
         tracer.params.set("cubic_", True)
@@ -952,6 +1026,31 @@ class TestTraceMultiDomainNode:
         # the trace_multi_domain call -- _launch_kwargs excludes them.
         for name in ("values", "r0", "r1", "atol"):
             assert name not in call
+
+    def test_lines_are_compacted_to_start_at_index_zero(
+        self, fake_tracer, paths, monkeypatch
+    ):
+        nan = np.nan
+        padded = np.array(
+            [[nan, nan, 1.0, 2.0, 3.0], [nan, nan, 0.1, 0.2, 0.3], [nan, nan, 0.5, 0.6, 0.7]]
+        )
+        short = np.array([[1.0, 2.0, nan, nan, nan]] * 3)
+
+        def _inter(cor_tracer, hel_tracer, launch_points=None, **kwargs):
+            flags = np.array([True, False])
+            return [padded, short], flags, ~flags
+
+        monkeypatch.setattr(tracer_mod, "_inter_domain_tracing", _inter)
+        cor = TracerNode().evaluate(_inputs(paths))
+        hel = TracerNode().evaluate(_inputs(paths))
+        node = TraceMultiDomainNode()
+        node.params.set("n", 4)
+        payload = node.evaluate({"cor": cor, "hel": hel})
+        assert payload.n_lines == 2
+        assert payload.r.shape[1] == 3  # trimmed to the longest line
+        np.testing.assert_array_equal(payload.r.value[0], [1.0, 2.0, 3.0])
+        np.testing.assert_array_equal(payload.r.value[1, :2], [1.0, 2.0])
+        assert np.isnan(payload.r.value[1, 2])
 
     def test_missing_domain_raises(self, fake_tracer, paths):
         cor = TracerNode().evaluate(_inputs(paths))

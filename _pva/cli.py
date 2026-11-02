@@ -16,12 +16,31 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import _pva
+
 __all__ = [
+    "version_line",
+    "print_version_if_requested",
     "HeadlessArgs",
     "parse_headless",
     "headless_command",
     "parse_progress_line",
 ]
+
+
+def version_line() -> str:
+    """The one-line ``--version`` output: version, copyright, license."""
+    return f"PVA {_pva.__version__} — {_pva.__copyright__} — Apache 2.0 license"
+
+
+def print_version_if_requested(argv: list[str]) -> bool:
+    """Print :func:`version_line` and return ``True`` when ``argv``
+    (``sys.argv[1:]``) contains ``--version``; ``False`` otherwise.
+    The GUI entry point exits before building any Qt object."""
+    if "--version" not in argv:
+        return False
+    print(version_line())
+    return True
 
 
 @dataclass(slots=True)
@@ -96,6 +115,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "styling sidecar (--export-scene)."
         ),
     )
+    parser.add_argument("--version", action="version", version=version_line())
     parser.add_argument("--headless", required=True, type=Path, metavar="SESSION")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--screenshot", type=Path, default=None, metavar="OUT.png")

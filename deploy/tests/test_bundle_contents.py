@@ -109,6 +109,7 @@ def test_bundle_contains_stock_templates_and_bundle_id(dist_app):
     with info_plist_path.open("rb") as f:
         info = plistlib.load(f)
     assert info.get("CFBundleIdentifier") == "com.predsci.pva"
+    assert str(info.get("NSHumanReadableCopyright", "")).startswith("©")
 
     # The plist floor tracks the folder's variant token (<arch>-<variant>).
     variant = dist_app.parent.parent.name.rsplit("-", 1)[-1]
@@ -217,6 +218,14 @@ def test_pva_spec_declares_document_types():
     assert "CFBundleDocumentTypes" in spec_text
     assert "com.predsci.pva.session" in spec_text
     assert '"pyv"' in spec_text
+
+
+def test_pva_spec_declares_human_readable_copyright():
+    """The bundle's Info.plist carries the copyright line (read from
+    ``_pva.__copyright__``, so the spec and the About window agree)."""
+    spec_text = (REPO_ROOT / "deploy" / "pva.spec").read_text()
+    assert "NSHumanReadableCopyright" in spec_text
+    assert "_pva import __copyright__" in spec_text
 
 
 def test_collect_all_packages_includes_cmap():
@@ -375,3 +384,11 @@ def test_collect_data_files_finds_stock_groups(monkeypatch):
     assert len(datas) == (
         2 + n_font_files + n_psi_palette_files + len(pyvt_files) + len(pyv_files)
     )
+
+
+def test_pva_spec_signs_with_the_deploy_identity():
+    spec_text = (REPO_ROOT / "deploy" / "pva.spec").read_text()
+    assert 'os.environ.get("PVA_SIGN_IDENTITY"' in spec_text
+    assert "codesign_identity=_SIGN_IDENTITY or None" in spec_text
+    assert "entitlements_file=_ENTITLEMENTS" in spec_text
+    assert '"entitlements.plist"' in spec_text

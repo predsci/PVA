@@ -1,7 +1,8 @@
 """The About window (:class:`AboutDialog`).
 
-Pyvista-free.  Mirrors the startup splash: the logo, app name and
-version are painted by :func:`~_pva.views.splash.paint_logo` and
+Pyvista-free.  Mirrors the startup splash: the logo, app name, version
+and copyright line are painted by
+:func:`~_pva.views.splash.paint_logo` and
 :func:`~_pva.views.splash.paint_identity`, so the two cannot drift.
 """
 
@@ -19,9 +20,9 @@ __all__ = ["AboutDialog"]
 
 
 class AboutDialog(QDialog):
-    """A titled, fixed-size window showing the logo, app name and
-    version, with a Close button.  Escape closes it; it deletes itself
-    on close."""
+    """A titled, fixed-size window showing the logo, app name, version
+    and copyright line, with a Close button.  Escape closes it; it
+    deletes itself on close."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -49,7 +50,8 @@ class AboutDialog(QDialog):
         layout.addLayout(row)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 (Qt API)
-        """Paint the logo, name and version over the window background."""
+        """Paint the logo, name, version and copyright over the window
+        background."""
         super().paintEvent(event)
         painter = QPainter(self)
         try:

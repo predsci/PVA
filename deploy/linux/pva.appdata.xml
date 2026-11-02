@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  AppStream metainfo for PVA: names the license and the developer for
+  software centers and for appimagetool.  The component id matches the
+  desktop entry (pva.desktop).
+-->
+<component type="desktop-application">
+  <id>pva.desktop</id>
+  <name>PVA</name>
+  <summary>PyVisual Application: a node-graph tool for visualizing solar and heliospheric data</summary>
+  <description>
+    <p>PVA (PyVisual Application) is a desktop application for exploring three-dimensional simulation output on spherical grids. Build a node graph of readers, slices, filters, field-line tracers and plots, and see the result in a 3-D viewport.</p>
+  </description>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <developer_name>Predictive Science Inc.</developer_name>
+  <url type="homepage">https://www.predsci.com/doc/PVA/</url>
+  <launchable type="desktop-id">pva.desktop</launchable>
+</component>

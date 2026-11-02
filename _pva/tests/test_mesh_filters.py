@@ -336,18 +336,212 @@ class TestClipScalarNonFinite:
 
 
 class TestStreamlines:
-    def test_without_source_uses_sphere_source(self):
+    @staticmethod
+    def _node(**params):
         node = StreamlinesNode()
-        out = _run(node, {"x": vector_grid()})
-        assert isinstance(out, MeshDataset)
-        assert type(out.mesh).__name__ == "PolyData"
+        node.params.set("integration_direction", "forward")
+        for name, value in params.items():
+            node.params.set(name, value)
+        return node
 
-    def test_with_source_uses_streamlines_from_source(self):
-        node = StreamlinesNode()
-        source = scalar_grid(nr=3, nt=3, nphi=3)
-        out = _run(node, {"x": vector_grid(), "source": source})
+    @staticmethod
+    def _record_seeds(monkeypatch):
+        """Capture the point count of every seed mesh handed to pyvista."""
+        import pyvista as pv
+
+        counts = []
+        original = pv.DataSet.streamlines_from_source
+
+        def spy(self, source, *args, **kwargs):
+            counts.append(source.n_points)
+            return original(self, source, *args, **kwargs)
+
+        monkeypatch.setattr(pv.DataSet, "streamlines_from_source", spy)
+        return counts
+
+    @staticmethod
+    def _grid():
+        return vector_grid(nr=10, nt=20, nphi=30)
+
+    @staticmethod
+    def _assert_contains(out, seed):
+        pts = np.asarray(out.mesh.points)
+        assert np.min(np.linalg.norm(pts - np.asarray(seed), axis=1)) < 1e-6
+
+    @staticmethod
+    def _seeds(*columns):
+        return Array(np.array(columns, dtype=float).T)
+
+    def test_without_lps_uses_lattice_seeds(self, monkeypatch):
+        counts = self._record_seeds(monkeypatch)
+        node = self._node(n=12, r=1.5)
+        out = _run(node, {"x": self._grid()})
         assert isinstance(out, MeshDataset)
         assert type(out.mesh).__name__ == "PolyData"
+        assert out.mesh.n_points > 0
+        assert counts and 0 < counts[0] <= 12
+        assert 0 < out.mesh.n_cells <= 12
+
+    def test_lps_array_seeds_are_used(self, monkeypatch):
+        counts = self._record_seeds(monkeypatch)
+        node = self._node()
+        seeds = self._seeds((1.5, 1.0, 1.0), (1.4, 1.5, 2.0), (1.6, 2.0, 3.0))
+        out = _run(node, {"x": self._grid(), "lps": seeds})
+        assert counts == [3]
+        assert type(out.mesh).__name__ == "PolyData"
+        assert out.mesh.n_cells > 0
+        for seed in ((1.5, 1.0, 1.0), (1.4, 1.5, 2.0), (1.6, 2.0, 3.0)):
+            self._assert_contains(out, seed)
+
+    def test_lps_single_point(self, monkeypatch):
+        counts = self._record_seeds(monkeypatch)
+        node = self._node()
+        out = _run(node, {"x": self._grid(), "lps": Array(np.array([1.5, 1.0, 1.0]))})
+        assert type(out.mesh).__name__ == "PolyData"
+        assert counts == [1]
+
+    def test_lps_unit_bearing_array_names_port(self):
+        node = self._node()
+        bad = Array(np.array([[1.5], [1.0], [1.0]]) * u.km)
+        with pytest.raises(EvaluationError, match="lps"):
+            _run(node, {"x": self._grid(), "lps": bad})
+
+    def test_forward_gives_one_cell_per_seed_in_seed_order(self):
+        from _pva.base.mesh import from_mesh
+
+        node = self._node()
+        seeds = self._seeds((1.5, 1.0, 1.0), (1.4, 1.5, 2.0), (1.6, 2.0, 3.0))
+        out = _run(node, {"x": self._grid(), "lps": seeds})
+        assert out.mesh.n_lines == 3
+        np.testing.assert_array_equal(out.mesh.cell_data["SeedIds"], [0, 1, 2])
+        lines = from_mesh(out)
+        assert isinstance(lines, FieldLines)
+        assert lines.n_lines == 3
+        pts = np.asarray(out.mesh.points)
+        conn = np.asarray(out.mesh.lines)
+        idx = 0
+        for seed in ((1.5, 1.0, 1.0), (1.4, 1.5, 2.0), (1.6, 2.0, 3.0)):
+            n = int(conn[idx])
+            first = pts[conn[idx + 1]]
+            np.testing.assert_allclose(first, seed, atol=1e-6)
+            idx += n + 1
+
+    def test_both_joins_the_halves_into_one_line_per_seed(self):
+        node = self._node(integration_direction="both")
+        seed_pts = ((1.5, 1.0, 1.0), (1.4, 1.5, 2.0), (1.6, 2.0, 3.0))
+        out = _run(node, {"x": self._grid(), "lps": self._seeds(*seed_pts)})
+        mesh = out.mesh
+        assert mesh.n_lines == 3
+        np.testing.assert_array_equal(mesh.cell_data["SeedIds"], [0, 1, 2])
+        conn = np.asarray(mesh.lines)
+        cells, idx = [], 0
+        while idx < conn.size:
+            n = int(conn[idx])
+            cells.append(conn[idx + 1 : idx + 1 + n])
+            idx += n + 1
+        pts = np.asarray(mesh.points)
+        itime = np.asarray(mesh.point_data["IntegrationTime"])
+        for seed, ix in zip(seed_pts, cells):
+            dist = np.linalg.norm(pts[ix] - np.asarray(seed), axis=1)
+            at_seed = np.flatnonzero(dist < 1e-6)
+            assert at_seed.size == 1
+            k = int(at_seed[0])
+            assert 0 < k < ix.size - 1  # backward end ... seed ... forward end
+            t = itime[ix]
+            assert np.all(np.diff(t) >= -1e-12)
+            assert t[0] < 0 < t[-1]
+            assert abs(t[k]) < 1e-12
+
+    def test_seed_outside_the_mesh_is_a_nan_cell_at_its_index(self):
+        node = self._node(integration_direction="both")
+        seeds = self._seeds((1.5, 1.0, 1.0), (50.0, 1.0, 1.0), (1.6, 2.0, 3.0))
+        out = _run(node, {"x": self._grid(), "lps": seeds})
+        mesh = out.mesh
+        assert mesh.n_lines == 3
+        np.testing.assert_array_equal(mesh.cell_data["SeedIds"], [0, 1, 2])
+        conn = np.asarray(mesh.lines)
+        cells, idx = [], 0
+        while idx < conn.size:
+            n = int(conn[idx])
+            cells.append(conn[idx + 1 : idx + 1 + n])
+            idx += n + 1
+        assert cells[1].size == 1
+        assert np.isnan(np.asarray(mesh.points)[cells[1]]).all()
+        assert cells[0].size > 1 and cells[2].size > 1
+        assert np.isfinite(np.asarray(mesh.points)[cells[0]]).all()
+
+    def test_lps_nan_columns_dropped(self, monkeypatch):
+        counts = self._record_seeds(monkeypatch)
+        node = self._node()
+        clean = self._seeds((1.5, 1.0, 1.0), (1.4, 1.5, 2.0), (1.6, 2.0, 3.0))
+        dirty = Array(
+            np.array(
+                [[1.5, np.nan, 1.4, 1.6], [1.0, np.nan, 1.5, 2.0], [1.0, np.nan, 2.0, 3.0]]
+            )
+        )
+        base = _run(node, {"x": self._grid(), "lps": clean})
+        out = _run(node, {"x": self._grid(), "lps": dirty})
+        assert counts == [3, 3]
+        assert out.mesh.n_points == base.mesh.n_points
+        assert np.isfinite(np.asarray(out.mesh.points)).all()
+
+    def test_lps_stack_grid_and_mesh_payloads(self):
+        node = self._node()
+        stack = StackDataset(
+            u.Quantity([1.5, 1.4], u.R_sun),
+            u.Quantity([1.0, 1.5], u.rad),
+            u.Quantity([1.0, 2.0], u.rad),
+        )
+        grid = GridDataset(
+            np.array([1.5, 1.6]) * u.R_sun,
+            np.array([1.0, 1.5]) * u.rad,
+            np.array([1.0, 2.0]) * u.rad,
+            {"br": np.ones((2, 2, 2)) * u.G},
+        )
+        mesh = to_mesh(scalar_grid(nr=3, nt=3, nphi=3))
+        for payload in (stack, grid, mesh):
+            out = _run(node, {"x": self._grid(), "lps": payload})
+            assert isinstance(out, MeshDataset)
+            assert type(out.mesh).__name__ == "PolyData"
+
+    def test_lps_spherical_space_runs(self):
+        node = self._node(space="spherical")
+        seeds = self._seeds((1.5, 1.0, 1.0), (1.4, 1.5, 2.0))
+        out = _run(node, {"x": self._grid(), "lps": seeds})
+        assert type(out.mesh).__name__ == "PolyData"
+        assert out.mesh.n_cells > 0
+        for seed in ((1.5, 1.0, 1.0), (1.4, 1.5, 2.0)):
+            self._assert_contains(out, seed)
+
+    def test_lps_port_shadows_lattice_while_connected(self):
+        assert {p.name: p for p in StreamlinesNode().declare_ports()}[
+            "lps"
+        ].shadows == ("n", "r")
+        graph = Graph()
+        node = StreamlinesNode()
+        source = _ArraySource(Array(np.array([1.5, 1.0, 1.0])))
+        graph.add_node(node)
+        graph.add_node(source)
+        graph.expose_port(node.id, "lps")
+        graph.connect(source.id, node.id, "lps")
+        assert node.params["n"].enabled is False
+        assert node.params["r"].enabled is False
+        graph.disconnect(node.id, "lps")
+        assert node.params["n"].enabled is True
+        assert node.params["r"].enabled is True
+
+    def test_legacy_params_and_port(self):
+        node = StreamlinesNode()
+        saved = {
+            "source_center": [0.0, 0.0, 0.0],
+            "source_radius": 2.0,
+            "n_points": 50,
+            "max_steps": 10,
+        }
+        assert node.legacy_params(saved) == {"n": 50, "max_steps": 10}
+        assert node.legacy_params({"n_points": 5, "n": 7}) == {"n": 7}
+        assert node.legacy_port("source") == "lps"
+        assert node.legacy_port("x") == "x"
 
 
 def _glyph_lengths(out: MeshDataset, n_glyph: int) -> np.ndarray:

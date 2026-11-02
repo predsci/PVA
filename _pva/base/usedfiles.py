@@ -28,7 +28,12 @@ def absolute(path: object) -> str:
     return os.path.abspath(os.path.expanduser(os.fspath(path)))
 
 
-def engine_files(engine: Engine | None, component: str | None = None) -> FileRows:
+def engine_files(
+    engine: Engine | None,
+    component: str | None = None,
+    *,
+    sequence: int | None = None,
+) -> FileRows:
     """The ``(label, absolute path)`` pairs ``engine`` reads.
 
     A single-file reader reports ``file``; a directory set reports the
@@ -36,7 +41,9 @@ def engine_files(engine: Engine | None, component: str | None = None) -> FileRow
     configured quantity when ``component`` is ``None``) plus its time
     table when set; a Vector Field reports one row per ``r``/``t``/``p``
     member; a Tracer reports ``br``/``bt``/``bp``.  An unbuilt directory
-    set or an unknown engine reports nothing.
+    set or an unknown engine reports nothing.  ``sequence`` names the
+    on-disk sequence to report for directory sets (default: each
+    member's selected step).
     """
     if isinstance(engine, (ReaderEngine, TableEngine, GeometryEngine)):
         return (("file", absolute(engine.file.path)),)
@@ -49,9 +56,8 @@ def engine_files(engine: Engine | None, component: str | None = None) -> FileRow
             if component is not None
             else spec.quantities
         )
-        rows = [
-            (q, absolute(engine.path_for(q, engine.sequence))) for q in quantities
-        ]
+        step = engine.sequence if sequence is None else sequence
+        rows = [(q, absolute(engine.path_for(q, step))) for q in quantities]
         if spec.time.table_path:
             rows.append(("time table", absolute(spec.time.table_path)))
         return tuple(rows)
@@ -63,7 +69,9 @@ def engine_files(engine: Engine | None, component: str | None = None) -> FileRow
                 if not handle.built:
                     continue
                 quantity = handle.resolve_quantity(member.component)
-                path = handle.path_for(quantity, handle.sequence)
+                path = handle.path_for(
+                    quantity, handle.sequence if sequence is None else sequence
+                )
             elif hasattr(handle, "file"):
                 path = handle.file.path
             else:

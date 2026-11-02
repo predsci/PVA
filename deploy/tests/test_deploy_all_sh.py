@@ -196,3 +196,39 @@ def test_prepare_envs_real_run_reports_skipped_targets_in_summary(tmp_path):
     # A skipped target has no log path (RESULT_LOG holds an empty string
     # for it) -- phase_summary must not print a log line for it.
     assert "log:" not in summary_section
+
+
+def test_identity_and_notarize_forward_to_macos_targets_only():
+    identity = "Developer ID Application: Test (ABCDE12345)"
+    result = _run(
+        "--dry-run",
+        "--targets",
+        "macos15-arm64,linux-x86_64",
+        "--identity",
+        identity,
+        "--notarize",
+        "PVA-notary",
+    )
+    assert result.returncode == 0, result.stderr
+
+    macos_line = next(
+        line for line in result.stdout.splitlines() if line.strip().startswith("macos15-arm64:")
+    )
+    linux_line = next(
+        line for line in result.stdout.splitlines() if line.strip().startswith("linux-x86_64:")
+    )
+    assert "--identity" in macos_line
+    assert identity in macos_line
+    assert "--notarize PVA-notary" in macos_line
+    assert "--identity" not in linux_line
+    assert "--notarize" not in linux_line
+
+
+def test_identity_and_notarize_require_values():
+    result = _run("--identity")
+    assert result.returncode != 0
+    assert "--identity requires a value" in (result.stdout + result.stderr)
+
+    result = _run("--notarize")
+    assert result.returncode != 0
+    assert "--notarize requires a value" in (result.stdout + result.stderr)

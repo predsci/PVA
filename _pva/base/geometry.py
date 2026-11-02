@@ -229,7 +229,9 @@ def stack_from_rtp(points: Any) -> StackDataset:
     )
 
 
-def points_from_payload(payload: object) -> np.ndarray:
+def points_from_payload(
+    payload: object, *, keep_nonfinite: bool = False
+) -> np.ndarray:
     """Normalize a launch/position-points payload to the engine's
     ``(3, N)`` form.
 
@@ -246,7 +248,9 @@ def points_from_payload(payload: object) -> np.ndarray:
     Array carries no per-axis unit metadata, so it must already be
     dimensionless (the bare PSI-convention numbers) -- a unit-bearing
     Array is rejected rather than silently misread.  Columns containing
-    a non-finite coordinate (NaN trace padding) are dropped.
+    a non-finite coordinate (NaN trace padding) are dropped unless
+    ``keep_nonfinite`` is set (the caller wants one column per input
+    point and handles the gaps itself).
 
     Used by the Tracer materializers' and Read's (``method='points'``)
     shared launch-points port (``nodes/materializers.py``, aliased there
@@ -291,10 +295,9 @@ def points_from_payload(payload: object) -> np.ndarray:
             f"grid; got {type(payload).__name__}"
         )
     finite = np.all(np.isfinite(arr), axis=0)
-    arr = arr[:, finite]
-    if arr.shape[1] == 0:
+    if not finite.any():
         raise EvaluationError("no finite launch points remain")
-    return arr
+    return arr if keep_nonfinite else arr[:, finite]
 
 
 def point_from_payload(payload: object) -> np.ndarray:

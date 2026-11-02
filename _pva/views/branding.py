@@ -17,7 +17,7 @@ from PySide6.QtGui import QIcon, QPixmap
 
 import _pva
 
-__all__ = ["APP_NAME", "DOCS_URL", "TEMPLATES_URL", "FEEDBACK_URL", "logo_path", "logo_pixmap", "app_icon", "app_version"]
+__all__ = ["APP_NAME", "DOCS_URL", "TEMPLATES_URL", "FEEDBACK_URL", "logo_path", "logo_pixmap", "app_icon", "app_version", "app_copyright", "COPYRIGHT_LINE"]
 
 _log = logging.getLogger(__name__)
 
@@ -33,6 +33,10 @@ TEMPLATES_URL = DOCS_URL + "templates/"
 
 #: The issue and feature-request tracker (Help ▸ Report an Issue…).
 FEEDBACK_URL = "https://predsci.com/feature-requests/PyVisualApps"
+
+#: The copyright and license line shown in the About window and on the
+#: splash screen.
+COPYRIGHT_LINE = f"{_pva.__copyright__} · Apache 2.0 license"
 
 #: The logo asset's filename, under this package.
 _LOGO_NAME = "logo.png"
@@ -93,3 +97,8 @@ def app_icon() -> QIcon:
 def app_version() -> str:
     """The running app's version (``_pva.__version__``)."""
     return _pva.__version__
+
+
+def app_copyright() -> str:
+    """The running app's copyright notice (``_pva.__copyright__``)."""
+    return _pva.__copyright__

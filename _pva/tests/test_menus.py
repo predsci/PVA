@@ -102,6 +102,17 @@ class TestMenuTree:
         assert "Vector Field" in tree["submenus"]["Generators"]["actions"]
         assert "Vector Field" not in gens
 
+    def test_tracer_submenu_and_vector_field_stay_distinct(self):
+        gens = menu_tree(NODE_REGISTRY)["submenus"]["Generators"]
+        assert set(gens["submenus"]["Tracer"]["actions"]) == {
+            "Tracer",
+            "Trace Domain",
+            "Trace Multi Domain",
+            "Flow Along Lines",
+        }
+        assert "Vector Field" in gens["actions"]
+        assert "Vector Field" not in gens["submenus"]
+
     def test_shared_path_becomes_submenu_of_siblings(self):
         tree = menu_tree(NODE_REGISTRY)
         reader = tree["submenus"]["Generators"]["submenus"]["Reader"]

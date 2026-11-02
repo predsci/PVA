@@ -265,6 +265,13 @@ TemplatesProvider = Callable[[], tuple[TemplateTree, TemplateTree]]
 _ContextTarget = NodeItem | GroupCardItem | GroupBoxItem
 
 
+def _base_scene_rect() -> QRectF:
+    """The square of ``APP["scene_extent"]`` around the origin that every
+    scene offers at least (:meth:`GraphScene.grow_scene_rect`)."""
+    extent = float(APP["scene_extent"])
+    return QRectF(-extent, -extent, 2 * extent, 2 * extent)
+
+
 class GraphScene(QGraphicsScene):
     """Canvas scene over one :class:`GraphModel`.
 
@@ -476,8 +483,8 @@ class GraphScene(QGraphicsScene):
             self.set_edge_style(str(APP["edge_style"]))
         except ValueError as exc:
             warnings.warn(str(exc), stacklevel=2)
-        extent = float(APP["scene_extent"])
-        self.setSceneRect(-extent, -extent, 2 * extent, 2 * extent)
+        self._base_scene_rect = _base_scene_rect()
+        self.setSceneRect(self._base_scene_rect)
         # A node graph is a small, highly dynamic scene: cards resize as
         # ports come and go, edges grow a glow halo while a pass runs,
         # groups are torn down and rebuilt.  Qt's spatial index gains
@@ -724,6 +731,23 @@ class GraphScene(QGraphicsScene):
         model.portsChanged.connect(partial(self._on_node_ports_changed, node_id))
         self._order.ensure(node_entry(node_id), None)
         self.apply_stacking()
+        self.grow_scene_rect()
+
+    def grow_scene_rect(self) -> None:
+        """Widen the scene so every item stays reachable by scrolling.
+
+        The scene starts as the square of ``APP["scene_extent"]`` around
+        the origin; a graph laid out past that square (a long chain, a
+        session built far from the origin) would otherwise leave its
+        outer cards unreachable.  The rect becomes the union of that
+        square and the items' bounding rect padded by
+        ``METRICS["fit_pad"]``; it never shrinks back below the base
+        square."""
+        pad = float(METRICS["fit_pad"])
+        items = self.itemsBoundingRect().adjusted(-pad, -pad, pad, pad)
+        rect = self._base_scene_rect.united(items)
+        if rect != self.sceneRect():
+            self.setSceneRect(rect)
 
     def _on_node_dirtied(self, node_id: int) -> None:
         """Relay of ``Graph.on_dirtied``: a node whose output kind
@@ -1240,9 +1264,11 @@ class GraphScene(QGraphicsScene):
         group = self.graph_model.base.group_of(node_id)
         if group is not None:
             self._fit_group_chain(group.id)
+        self.grow_scene_rect()
 
     def _on_note_item_moved(self, _note_id: int) -> None:
         self._report_drag_move()
+        self.grow_scene_rect()
 
     def _on_group_card_moved(self, group_id: int) -> None:
         card = self._group_cards.get(group_id)
@@ -1252,6 +1278,7 @@ class GraphScene(QGraphicsScene):
         self._update_edges_for_ids({m.node_id for m in card.members})
         self._fit_group_chain(group_id)
         self.groupFrameMoved.emit(group_id)
+        self.grow_scene_rect()
 
     def _on_expanded_changed(self, node_id: int, _expanded: bool) -> None:
         self._update_edges_for_ids({node_id})

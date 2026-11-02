@@ -25,8 +25,9 @@ from typing import TYPE_CHECKING, Any
 
 from .adapters import adapt_inputs, component_array
 from .cache import should_cache
+from .cancel import evaluation_scope
 from .dataset import GridDataset, StackDataset
-from .errors import EvaluationError, TopologyError, ValidationError
+from .errors import EvaluationCancelled, EvaluationError, TopologyError, ValidationError
 from .mesh import MeshDataset
 from .nodes.abc import GeneratorNode, Kind, MaterializerNode, Node
 from .nodes.plotter import PlotterNode
@@ -2082,7 +2083,13 @@ class Graph:
                     if nid in self._stale_domains:
                         node.refresh_domains(inputs)
                         self._stale_domains.discard(nid)
-                    payload = node.evaluate(inputs)
+                    with evaluation_scope(cancel):
+                        payload = node.evaluate(inputs)
+                except EvaluationCancelled:
+                    # Superseded mid-node: the node stays dirty and is
+                    # neither an error nor an evaluated node.
+                    result.canceled = True
+                    return False, None
                 except Exception as exc:  # noqa: BLE001 -- failure semantics
                     node.mark_error(str(exc))
                     result.failed[nid] = str(exc)

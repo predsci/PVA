@@ -39,7 +39,7 @@ from PySide6.QtWidgets import QApplication
 if __package__ in (None, ""):  # run as a script (``python _pva/run.py``)
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from _pva.cli import parse_headless  # noqa: E402
+from _pva.cli import parse_headless, print_version_if_requested  # noqa: E402
 from _pva.views.branding import APP_NAME, app_icon, app_version  # noqa: E402
 from _pva.views.launch import LaunchOpener  # noqa: E402
 from _pva.views.splash import PvaSplash  # noqa: E402
@@ -178,9 +178,11 @@ def main() -> int:
     A ``--headless`` argv (:func:`~_pva.cli.parse_headless`) skips the
     GUI entirely -- no ``QApplication``, no splash, no window -- and
     runs :func:`~_pva.headless.run_headless` instead, returning its
-    exit code directly.  Checked first, before anything else in this
-    function.
+    exit code directly.  ``--version`` prints the version and copyright
+    line and returns 0 before the headless check.
     """
+    if print_version_if_requested(sys.argv[1:]):
+        return 0
     headless = parse_headless(sys.argv[1:])
     if headless is not None:
         from _pva.headless import run_headless

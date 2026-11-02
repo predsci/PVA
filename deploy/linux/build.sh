@@ -123,6 +123,7 @@ readonly ICON_SOURCE="${SRC_DIR}/deploy/icon/pyvisual-logo.png"
 readonly APPRUN_SOURCE="${SRC_DIR}/deploy/linux/AppRun"
 readonly DESKTOP_SOURCE="${SRC_DIR}/deploy/linux/pva.desktop"
 readonly MIME_SOURCE="${SRC_DIR}/deploy/linux/pva.xml"
+readonly METAINFO_SOURCE="${SRC_DIR}/deploy/linux/pva.appdata.xml"
 
 readonly APP_BINARY="${DIST_DIR}/${APP_NAME}/${APP_NAME}"
 readonly APPDIR="${BUILD_DIR}/${APP_NAME}.AppDir"
@@ -300,13 +301,14 @@ phase_appimage() {
     rm -rf "${APPDIR}"
     mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/share/applications" \
         "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
-        "${APPDIR}/usr/share/mime/packages"
+        "${APPDIR}/usr/share/mime/packages" "${APPDIR}/usr/share/metainfo"
 
     cp "${APPRUN_SOURCE}" "${APPDIR}/AppRun"
     chmod +x "${APPDIR}/AppRun"
     cp "${DESKTOP_SOURCE}" "${APPDIR}/pva.desktop"
     cp "${DESKTOP_SOURCE}" "${APPDIR}/usr/share/applications/pva.desktop"
     cp "${MIME_SOURCE}" "${APPDIR}/usr/share/mime/packages/pva.xml"
+    cp "${METAINFO_SOURCE}" "${APPDIR}/usr/share/metainfo/pva.appdata.xml"
     cp "${BUILD_DIR}/pva.png" "${APPDIR}/pva.png"
     cp "${BUILD_DIR}/pva.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/pva.png"
     ln -sf pva.png "${APPDIR}/.DirIcon"

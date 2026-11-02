@@ -3658,3 +3658,36 @@ class TestColormapsEmbedding:
         first = save_session(self._graph(), tmp_path / "a")
         second = save_session(load_session(first), tmp_path / "a2")
         assert first.read_text(encoding="utf-8") == second.read_text(encoding="utf-8")
+
+
+def test_streamlines_legacy_source_port_and_params_load(tmp_path: Path) -> None:
+    doc = _empty_doc()
+    doc["nodes"] = [
+        {
+            "id": 0,
+            "type": "Array",
+            "title": "Array",
+            "position": [0.0, 0.0],
+            "params": {"values": "1.5, 1.0, 1.0"},
+        },
+        {
+            "id": 1,
+            "type": "Streamlines",
+            "title": "Streamlines",
+            "position": [200.0, 0.0],
+            "exposed": ["source"],
+            "params": {
+                "source_center": [0.0, 0.0, 0.0],
+                "source_radius": 2.0,
+                "n_points": 50,
+                "max_steps": 10,
+            },
+        },
+    ]
+    doc["edges"] = [{"src": 0, "dst": 1, "port": "source"}]
+    graph = load_session(_write_doc(tmp_path, doc))
+    node = graph.node(1)
+    assert node.params["n"].value == 50
+    assert node.params["max_steps"].value == 10
+    assert [(e.src, e.dst, e.port) for e in graph.data_edges()] == [(0, 1, "lps")]
+    assert "lps" in node.exposed_ports

@@ -65,6 +65,16 @@ def test_build_sh_installs_the_mime_xml():
     assert "usr/share/mime/packages" in text
 
 
+def test_metainfo_names_license_and_developer_and_build_installs_it():
+    metainfo = LINUX_DIR / "pva.appdata.xml"
+    text = metainfo.read_text()
+    assert "<project_license>Apache-2.0</project_license>" in text
+    assert "Predictive Science Inc." in text
+    build = BUILD_SH.read_text()
+    assert "pva.appdata.xml" in build
+    assert "usr/share/metainfo" in build
+
+
 def test_apprun_is_executable_sh_and_execs_bundle():
     mode = APPRUN_FILE.stat().st_mode
     assert mode & stat.S_IXUSR, "AppRun is not executable"

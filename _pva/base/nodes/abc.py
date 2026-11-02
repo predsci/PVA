@@ -794,6 +794,17 @@ class Node(ABC):
         """
         return dict(saved)
 
+    def legacy_port(self, name: str) -> str:
+        """Map an input port name an older session wrote onto the
+        current one.
+
+        A node's chance to translate a renamed port; the session loader
+        applies it to saved edge destinations and ``exposed`` names
+        before checking them against the catalog.  Default: ``name``
+        unchanged.
+        """
+        return name
+
     def visible_params(self) -> tuple[str, ...] | None:
         """The declared parameter names currently shown in the form.
 

@@ -64,6 +64,40 @@ class TestDrawContents:
         assert re.match(r"^\d+\.\d+\.\d+", branding.app_version())
 
 
+class TestCopyright:
+    def test_dunder_copyright_names_the_owner(self):
+        assert _pva.__copyright__.startswith("©")
+        assert "Predictive Science Inc." in _pva.__copyright__
+        assert branding.app_copyright() == _pva.__copyright__
+
+    def test_copyright_line_has_notice_and_license(self):
+        assert _pva.__copyright__ in branding.COPYRIGHT_LINE
+        assert "Apache 2.0" in branding.COPYRIGHT_LINE
+
+    def test_paint_identity_advances_by_a_version_line(self, offscreen_qapp):
+        from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter
+
+        from _pva.views.splash import paint_identity
+        from _pva.views.style import FONTS, METRICS
+
+        image = QImage(440, 300, QImage.Format.Format_ARGB32)
+        image.fill(QColor("white"))
+        painter = QPainter(image)
+        try:
+            end_y = paint_identity(painter, 440.0, 10.0)
+        finally:
+            painter.end()
+        title_font = QFont()
+        title_font.setBold(bool(FONTS["splash_title_bold"]))
+        title_font.setPointSizeF(float(FONTS["splash_title_size"]))
+        version_font = QFont()
+        version_font.setPointSizeF(float(FONTS["splash_version_size"]))
+        gap = float(METRICS["splash_pad"]) / 4.0
+        version_h = QFontMetrics(version_font).height()
+        two_line_end = 10.0 + QFontMetrics(title_font).height() + gap + version_h + gap
+        assert end_y >= two_line_end + version_h
+
+
 class TestHoldThenFinish:
     def test_returns_after_hold_ms_timer_stopped_window_shown_splash_hidden(
         self, offscreen_qapp, restore_style

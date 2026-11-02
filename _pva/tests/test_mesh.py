@@ -227,6 +227,49 @@ class TestSurfaceAndStackRoundTrip:
         assert back.n_lines == 3
         assert back.n_points == 4  # collapsed to the finite points
 
+    def test_ragged_polylines_demote_to_nan_padded_fieldlines(self):
+        pv = pytest.importorskip("pyvista")
+        lengths = [5, 4, 3]
+        pts = np.arange(12 * 3, dtype=float).reshape(12, 3)
+        conn = []
+        start = 0
+        for n in lengths:
+            conn += [n, *range(start, start + n)]
+            start += n
+        mesh = pv.PolyData(pts, lines=np.array(conn))
+        mesh.point_data["s"] = np.arange(12, dtype=float)
+        mesh.point_data["v"] = np.arange(36, dtype=float).reshape(12, 3)
+        back = from_mesh(MeshDataset(mesh))
+        assert isinstance(back, FieldLines)
+        assert back.shape == (3, 5)
+        r = back.r.value
+        for row, n in enumerate(lengths):
+            assert np.isfinite(r[row, :n]).all()
+            assert np.isnan(r[row, n:]).all()
+        np.testing.assert_allclose(r[1, :4], pts[5:9, 0])
+        np.testing.assert_allclose(back.t.value[2, :3], pts[9:12, 1])
+        assert set(back.values) >= {"s"}
+        assert len(back.values) == 1 + 3
+        for arr in back.values.values():
+            assert arr.shape == (3, 5)
+            for row, n in enumerate(lengths):
+                assert np.isfinite(arr.value[row, :n]).all()
+                assert np.isnan(arr.value[row, n:]).all()
+        np.testing.assert_allclose(back.values["s"].value[0], np.arange(5.0))
+
+    def test_zero_length_polyline_is_an_all_nan_row(self):
+        pv = pytest.importorskip("pyvista")
+        pts = np.arange(9, dtype=float).reshape(3, 3)
+        mesh = pv.PolyData(pts)
+        mesh.lines = np.array([3, 0, 1, 2, 0], dtype=np.int64)
+        mesh.point_data["i"] = np.arange(3)  # integer array is padded as float
+        back = from_mesh(MeshDataset(mesh))
+        assert isinstance(back, FieldLines)
+        assert back.shape == (2, 3)
+        assert np.isnan(back.r.value[1]).all()
+        assert np.isnan(back.values["i"].value[1]).all()
+        assert np.isfinite(back.r.value[0]).all()
+
     def test_three_d_stack_round_trip_via_structured_grid(self):
         shape = (2, 3, 4)
         R, T, P = np.meshgrid(

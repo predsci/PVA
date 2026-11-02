@@ -87,6 +87,7 @@ __all__ = [
     "UpsampleNode",
     "random_indices",
     "stride_indices",
+    "interp_line",
     "upsample_line",
     "upsample_grid",
 ]
@@ -156,6 +157,64 @@ def stride_indices(n: int, stride: int) -> np.ndarray:
     return np.arange(0, n, stride, dtype=np.int64)
 
 
+def interp_line(
+    x_old: np.ndarray,
+    x_new: np.ndarray,
+    points_xyz: np.ndarray,
+    values: dict[str, np.ndarray],
+    method: str,
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Interpolate one polyline's Cartesian points and value arrays from
+    the parameter ``x_old`` onto ``x_new``.
+
+    ``'linear'`` uses `numpy.interp` (NaN outside ``[x_old[0],
+    x_old[-1]]`` is *not* produced -- the ends clamp; callers that need
+    NaN beyond reach mask it themselves), ``'cubic'``
+    `scipy.interpolate.CubicSpline`, ``'pchip'``
+    `scipy.interpolate.PchipInterpolator`; every value array
+    interpolates the same way, on the same parameter, as the geometry.
+
+    Parameters
+    ----------
+    x_old : ndarray, shape (N,)
+        The strictly increasing parameter of the input points.
+    x_new : ndarray, shape (K,)
+        The parameter values to evaluate at.
+    points_xyz : ndarray, shape (3, N)
+        Cartesian x/y/z rows.
+    values : mapping of str to ndarray, shape (N,)
+        Named per-point value arrays.
+    method : {'linear', 'cubic', 'pchip'}
+
+    Returns
+    -------
+    (xyz, values) : (ndarray (3, K), dict of str to ndarray (K,))
+
+    Raises
+    ------
+    ValueError
+        If ``method`` is unrecognized, or (propagated from scipy) a
+        line has too few points for the requested method.
+    """
+
+    def _interp(y: np.ndarray) -> np.ndarray:
+        if method == "linear":
+            return np.interp(x_new, x_old, y)
+        if method == "cubic":
+            from scipy.interpolate import CubicSpline
+
+            return CubicSpline(x_old, y)(x_new)
+        if method == "pchip":
+            from scipy.interpolate import PchipInterpolator
+
+            return PchipInterpolator(x_old, y)(x_new)
+        raise ValueError(f"unknown line method {method!r}")
+
+    xyz_new = np.stack([_interp(points_xyz[i]) for i in range(3)], axis=0)
+    values_new = {name: _interp(np.asarray(arr)) for name, arr in values.items()}
+    return xyz_new, values_new
+
+
 def upsample_line(
     points_xyz: np.ndarray,
     values: dict[str, np.ndarray],
@@ -195,23 +254,7 @@ def upsample_line(
     n_new = (n - 1) * factor + 1
     x_old = np.arange(n, dtype=np.float64)
     x_new = np.linspace(0.0, float(n - 1), n_new)
-
-    def _interp(y: np.ndarray) -> np.ndarray:
-        if method == "linear":
-            return np.interp(x_new, x_old, y)
-        if method == "cubic":
-            from scipy.interpolate import CubicSpline
-
-            return CubicSpline(x_old, y)(x_new)
-        if method == "pchip":
-            from scipy.interpolate import PchipInterpolator
-
-            return PchipInterpolator(x_old, y)(x_new)
-        raise ValueError(f"unknown line method {method!r}")
-
-    xyz_new = np.stack([_interp(points_xyz[i]) for i in range(3)], axis=0)
-    values_new = {name: _interp(np.asarray(arr)) for name, arr in values.items()}
-    return xyz_new, values_new
+    return interp_line(x_old, x_new, points_xyz, values, method)
 
 
 def upsample_grid(

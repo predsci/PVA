@@ -16,6 +16,12 @@
 #                       __version__); forwarded to both scripts
 #   --skip-env          forwarded to deploy.sh (macOS targets only)
 #   --no-smoke          forwarded to both scripts
+#   --identity ID       codesign identity; forwarded to deploy.sh (macOS
+#                       targets only). Without it deploy.sh falls back to
+#                       $PVA_SIGN_IDENTITY, then ad-hoc.
+#   --notarize PROFILE  notarytool keychain profile; forwarded to
+#                       deploy.sh (macOS targets only). Without it
+#                       deploy.sh falls back to $PVA_NOTARY_PROFILE.
 #   --clean             forwarded to both scripts
 #   --prepare-envs      run `deploy.sh --env-only` for each selected macOS
 #                       target, then stop (no Linux targets, no builds)
@@ -59,6 +65,8 @@ out_dir=""   # --out; empty means REPO_ROOT
 version_override=""
 skip_env=false
 no_smoke=false
+sign_identity=""      # --identity; empty means deploy.sh decides
+notary_profile=""     # --notarize; empty means deploy.sh decides
 clean_first=false
 prepare_envs=false
 stop_on_fail=false
@@ -95,6 +103,10 @@ Usage: ./deploy-all.sh [options]
                      __version__); forwarded to both scripts
   --skip-env         forwarded to deploy.sh (macOS targets only)
   --no-smoke         forwarded to both scripts
+  --identity ID      codesign identity; forwarded to deploy.sh (macOS
+                     targets only; default: deploy.sh's own default)
+  --notarize PROFILE notarytool keychain profile; forwarded to deploy.sh
+                     (macOS targets only; default: deploy.sh's own default)
   --clean            forwarded to both scripts
   --prepare-envs     run `deploy.sh --env-only` for each selected macOS
                      target, then stop (no Linux targets, no builds)
@@ -239,6 +251,8 @@ _build_target_cmd() {
         [[ -n "${version_override}" ]] && TARGET_CMD+=(--version "${version_override}")
         ${skip_env} && TARGET_CMD+=(--skip-env)
         ${no_smoke} && TARGET_CMD+=(--no-smoke)
+        [[ -n "${sign_identity}" ]] && TARGET_CMD+=(--identity "${sign_identity}")
+        [[ -n "${notary_profile}" ]] && TARGET_CMD+=(--notarize "${notary_profile}")
         ${clean_first} && TARGET_CMD+=(--clean)
     else
         TARGET_CMD=(bash "${DEPLOY_LINUX_SH}" --arch "${arch}" --out "${OUT_ROOT}")
@@ -291,6 +305,16 @@ while [[ $# -gt 0 ]]; do
         --no-smoke)
             no_smoke=true
             shift
+            ;;
+        --identity)
+            [[ $# -ge 2 ]] || _die "--identity requires a value"
+            sign_identity="$2"
+            shift 2
+            ;;
+        --notarize)
+            [[ $# -ge 2 ]] || _die "--notarize requires a value"
+            notary_profile="$2"
+            shift 2
             ;;
         --clean)
             clean_first=true
@@ -464,6 +488,8 @@ if ${dry_run}; then
     echo "  Logs dir:         ${LOGS_DIR}"
     echo "  --skip-env:       ${skip_env}"
     echo "  --no-smoke:       ${no_smoke}"
+    echo "  --identity:       ${sign_identity:-<deploy.sh default>}"
+    echo "  --notarize:       ${notary_profile:-<deploy.sh default>}"
     echo "  --clean:          ${clean_first}"
     echo "  --prepare-envs:   ${prepare_envs}"
     echo "  --stop-on-fail:   ${stop_on_fail}"

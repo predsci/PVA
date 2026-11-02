@@ -22,12 +22,13 @@ class _LPSSource(PrimitiveNode):
     fodder for Read's ``method='points'`` -- avoids wiring a full
     constructor chain just to supply one point)."""
 
-    def __init__(self, stack) -> None:
+    def __init__(self, stack, subtype: str = "stack") -> None:
         self._stack = stack
+        self._subtype = subtype
         super().__init__()
 
     def output_kind(self) -> Kind:
-        return Kind("dataset", "stack")
+        return Kind("dataset", self._subtype)
 
     def evaluate(self, inputs: dict[str, object]):
         return self._stack
@@ -223,6 +224,74 @@ class TestReadOverVectorFieldMaterialize:
         payload = result.root_payloads[read.id]
         assert isinstance(payload, StackDataset)
         assert set(payload.values) == set(VECTOR_COMPONENTS)
+
+    def test_points_on_fieldlines_keeps_shape(self, tmp_path):
+        import numpy as np
+        from astropy import units as u
+
+        from _pva.base.dataset import FieldLines
+
+        r = np.array([[1.3, 1.5, np.nan], [1.4, 1.6, np.nan]])
+        t = np.where(np.isnan(r), np.nan, 1.0)
+        p = np.where(np.isnan(r), np.nan, 2.0)
+        lines = FieldLines(r * u.R_sun, t * u.rad, p * u.rad)
+        graph, vf, read = _static_graph(tmp_path)
+        read.params.set("method", "points")
+        lps = _LPSSource(lines)
+        graph.add_node(lps)
+        graph.connect(lps.id, read.id, "lps")
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        payload = result.root_payloads[read.id]
+        assert isinstance(payload, FieldLines)
+        assert payload.shape == (2, 3)
+        assert list(payload.values) == list(VECTOR_COMPONENTS)
+        for name in VECTOR_COMPONENTS:
+            arr = payload.values[name].value
+            assert arr.shape == (2, 3)
+            np.testing.assert_array_equal(np.isnan(arr), np.isnan(r))
+
+    def test_points_on_value_free_grid_is_vector_grid(self, tmp_path):
+        import numpy as np
+        from astropy import units as u
+
+        grid = GridDataset(
+            np.array([1.3, 1.6]) * u.R_sun,
+            np.array([0.8, 1.6, 2.4]) * u.rad,
+            np.array([0.7, 2.0]) * u.rad,
+        )
+        graph, vf, read = _static_graph(tmp_path)
+        read.params.set("method", "points")
+        lps = _LPSSource(grid, "grid")
+        graph.add_node(lps)
+        graph.connect(lps.id, read.id, "lps")
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        payload = result.root_payloads[read.id]
+        assert isinstance(payload, GridDataset)
+        assert payload.variant == "vector"
+        assert payload.shape == (2, 3, 2)
+
+    def test_points_on_grid_with_values_is_multi_sampled_first(self, tmp_path):
+        import numpy as np
+        from astropy import units as u
+
+        grid = GridDataset(
+            np.array([1.3, 1.6]) * u.R_sun,
+            np.array([0.8, 1.6, 2.4]) * u.rad,
+            np.array([0.7, 2.0]) * u.rad,
+            {"temp": np.ones((2, 3, 2)) * u.K},
+        )
+        graph, vf, read = _static_graph(tmp_path)
+        read.params.set("method", "points")
+        lps = _LPSSource(grid, "grid")
+        graph.add_node(lps)
+        graph.connect(lps.id, read.id, "lps")
+        result = graph.evaluate([read.id])
+        assert read.id not in result.failed
+        payload = result.root_payloads[read.id]
+        assert payload.variant == "multi"
+        assert list(payload.values) == [*VECTOR_COMPONENTS, "temp"]
 
     def test_scales_false_returns_array(self, tmp_path):
         graph, vf, read = _static_graph(tmp_path)

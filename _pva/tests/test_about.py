@@ -47,3 +47,31 @@ class TestAboutDialog:
         offscreen_qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         offscreen_qapp.processEvents()
         assert not isValid(dialog)
+
+    def test_close_button_clears_the_identity_block(self, offscreen_qapp):
+        from PySide6.QtGui import QFont, QFontMetrics
+
+        from _pva.views.style import FONTS
+
+        dialog = AboutDialog()
+        dialog.show()
+        offscreen_qapp.processEvents()
+        assert dialog.height() == int(METRICS["splash_height"])
+        button = dialog.close_button.geometry()
+        assert dialog.rect().contains(button)
+        pad = float(METRICS["splash_pad"])
+        gap = pad / 4.0
+        title_font = QFont()
+        title_font.setBold(bool(FONTS["splash_title_bold"]))
+        title_font.setPointSizeF(float(FONTS["splash_title_size"]))
+        version_font = QFont()
+        version_font.setPointSizeF(float(FONTS["splash_version_size"]))
+        identity_end = (
+            pad
+            + float(METRICS["splash_logo_size"])
+            + gap
+            + QFontMetrics(title_font).height()
+            + gap
+            + 2 * (QFontMetrics(version_font).height() + gap)
+        )
+        assert button.top() >= identity_end - gap

@@ -57,6 +57,10 @@ class EvaluationError(PvaError):
         self.node_id = node_id
 
 
+class EvaluationCancelled(EvaluationError):
+    """A running node aborted because its pass was superseded."""
+
+
 class EngineError(EvaluationError):
     """An engine failed to build or a materialization call failed."""
 

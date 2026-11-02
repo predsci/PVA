@@ -1,10 +1,11 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for PVA.app.
 
-Built via ``deploy.sh`` (which exports ``PVA_VERSION`` before invoking
+Built via ``deploy.sh`` (which exports ``PVA_VERSION`` and, for a
+Developer ID build, ``PVA_SIGN_IDENTITY`` before invoking
 ``pyinstaller``), or directly:
 
-    PVA_VERSION=1.2.3 pyinstaller --noconfirm --clean \
+    PVA_VERSION=1.2.3 PVA_SIGN_IDENTITY="Developer ID Application: ..." pyinstaller --noconfirm --clean \
         --distpath pva-deploy/dist --workpath pva-deploy/build deploy/pva.spec
 
 Checked in rather than templated -- see deploy/README.md for the
@@ -22,6 +23,14 @@ REPO_ROOT = os.path.dirname(os.path.abspath(SPECPATH))
 PVA_VERSION = os.environ.get("PVA_VERSION", "0.0.0")
 # Bundle's minimum macOS (LSMinimumSystemVersion); deploy.sh sets it per variant.
 PVA_MIN_MACOS = os.environ.get("PVA_MIN_MACOS", "15.0")
+# deploy.sh exports the Developer ID identity (never the ad-hoc "-");
+# PyInstaller then signs every collected binary and the bundle with it,
+# the hardened runtime and a secure timestamp -- what notarization
+# requires. Unset/empty/"-" keeps today's ad-hoc signing.
+_SIGN_IDENTITY = os.environ.get("PVA_SIGN_IDENTITY", "").strip()
+if _SIGN_IDENTITY == "-":
+    _SIGN_IDENTITY = ""
+_ENTITLEMENTS = os.path.join(REPO_ROOT, "deploy", "entitlements.plist") if _SIGN_IDENTITY else None
 
 # collect_*() resolves packages via sys.path (importlib), not via the
 # Analysis()'s pathex -- without this, collect_data_files("_pva", ...)
@@ -31,6 +40,8 @@ PVA_MIN_MACOS = os.environ.get("PVA_MIN_MACOS", "15.0")
 # call. (Inspector round 1, 2026-09-03.)
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
+
+from _pva import __copyright__ as PVA_COPYRIGHT  # noqa: E402
 
 # Packages whose non-.py data (Qt plugins, fonts, compiled extensions,
 # .dylibs from delocated wheels) PyInstaller's default import graph
@@ -226,8 +237,8 @@ exe = EXE(
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
+    codesign_identity=_SIGN_IDENTITY or None,
+    entitlements_file=_ENTITLEMENTS,
 )
 
 coll = COLLECT(
@@ -291,6 +302,7 @@ app = BUNDLE(
     info_plist={
         "CFBundleShortVersionString": PVA_VERSION,
         "CFBundleVersion": PVA_VERSION,
+        "NSHumanReadableCopyright": f"{PVA_COPYRIGHT} Apache 2.0 license",
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": PVA_MIN_MACOS,
         "NSRequiresAquaSystemAppearance": False,

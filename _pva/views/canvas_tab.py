@@ -304,10 +304,13 @@ class CanvasTab(QWidget):
         position_row = QHBoxLayout()
         self.x_spin = CompactDoubleSpinBox(content)
         self.y_spin = CompactDoubleSpinBox(content)
-        extent = float(APP["scene_extent"])
+        # The scene grows past the base extent to keep far items
+        # reachable (GraphScene.grow_scene_rect), so the position spins
+        # accept a generous multiple of it.
+        reach = 8.0 * float(APP["scene_extent"])
         for spin in (self.x_spin, self.y_spin):
             spin.setDecimals(0)
-            spin.setRange(-extent, extent)
+            spin.setRange(-reach, reach)
         position_row.addWidget(_muted_label("X", content))
         position_row.addWidget(self.x_spin)
         position_row.addWidget(_muted_label("Y", content))

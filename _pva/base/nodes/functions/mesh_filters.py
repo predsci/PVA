@@ -91,15 +91,17 @@ edges (or, at a vertex, three) collapse to one.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 import numpy as np
 from astropy import units as u
+from mapflpy.utils import fetch_default_launch_points
 
 from ...dataset import GridDataset, StackDataset
 from ...errors import EvaluationError, ValidationError
 from ...geometry import (
+    points_from_payload,
     rtp_native,
     rtp_to_xyz,
     spherical_basis_to_xyz,
@@ -116,6 +118,7 @@ from ...mesh import (
 )
 from ...params import Parameter, ParameterSet, ParamKind
 from ...primitives import Array, Number
+from ...quantity import as_quantity, to_unit
 from ...registries import register_node
 from .._vectors import (
     _POSITION_VECTOR,
@@ -125,6 +128,7 @@ from .._vectors import (
     _triple_from_payload,
 )
 from ..abc import FunctionNode, Kind, Port
+from ..materializers import _lattice_params
 from ._scaffold import evaluation_error, get_input, guard, require
 
 __all__ = [
@@ -1495,6 +1499,123 @@ class GlyphNode(_MeshFilterBase):
         )
 
 
+def _polyline_cells(mesh: Any) -> list[np.ndarray]:
+    """The point-index array of every polyline cell of ``mesh``."""
+    conn = np.asarray(mesh.lines)
+    cells: list[np.ndarray] = []
+    idx = 0
+    while idx < conn.size:
+        n = int(conn[idx])
+        idx += 1
+        cells.append(conn[idx : idx + n])
+        idx += n
+    return cells
+
+
+def _one_line_per_seed(mesh: Any, n_seeds: int, direction: str) -> Any:
+    """Reshape a ``streamlines_from_source`` result to exactly one
+    polyline per launch point, in launch-point order.
+
+    VTK emits one cell per integration direction (a ``both`` run gives
+    a backward and a forward half per seed, each starting at the seed,
+    tagged with the same ``SeedIds``); the backward half is the one
+    whose ``IntegrationTime`` is non-positive.  With ``both`` the halves
+    are joined into one line running backward end, seed, forward end;
+    a seed with a single half keeps that half (reversed when it is the
+    backward one).  A seed that produced no streamline becomes a single
+    NaN point so a row index always names its seed."""
+    import pyvista as pv
+
+    cells = _polyline_cells(mesh) if mesh.n_points else []
+    seed_ids = (
+        np.asarray(mesh.cell_data["SeedIds"]).astype(np.int64)
+        if cells and "SeedIds" in mesh.cell_data
+        else np.zeros(0, dtype=np.int64)
+    )
+    if len(seed_ids) != len(cells):
+        cells, seed_ids = [], np.zeros(0, dtype=np.int64)
+    itime = (
+        np.asarray(mesh.point_data["IntegrationTime"], dtype=float)
+        if "IntegrationTime" in mesh.point_data
+        else None
+    )
+
+    def is_backward(ix: np.ndarray) -> bool:
+        if itime is None or ix.size < 2:
+            return False
+        vals = itime[ix]
+        return bool(np.nanmax(vals) <= 0.0 and np.nanmin(vals) < 0.0)
+
+    by_seed: dict[int, list[np.ndarray]] = {}
+    for sid, ix in zip(seed_ids.tolist(), cells):
+        by_seed.setdefault(sid, []).append(ix)
+
+    order: list[np.ndarray | None] = []
+    for sid in range(n_seeds):
+        halves = by_seed.get(sid, [])
+        if not halves:
+            order.append(None)
+            continue
+        if direction != "both":
+            order.append(halves[0])
+        elif len(halves) == 1:
+            order.append(halves[0][::-1] if is_backward(halves[0]) else halves[0])
+        else:
+            back = [h for h in halves if is_backward(h)]
+            fwd = [h for h in halves if not is_backward(h)]
+            if back and fwd:
+                order.append(np.concatenate([back[0][::-1][:-1], fwd[0]]))
+            else:
+                order.append(max(halves, key=lambda h: h.size))
+
+    # Cell index of the forward half, for ReasonForTermination.
+    cell_pos: dict[int, int] = {}
+    for pos, (sid, ix) in enumerate(zip(seed_ids.tolist(), cells)):
+        if sid not in cell_pos or not is_backward(ix):
+            cell_pos[sid] = pos
+
+    gather: list[np.ndarray] = [
+        ix if ix is not None else np.full(1, -1, dtype=np.int64) for ix in order
+    ]
+    sizes = np.array([g.size for g in gather], dtype=np.int64)
+    starts = np.cumsum(sizes) - sizes
+    # One polyline per seed: [size, start, start + 1, ...] per cell.
+    lines = np.empty(int(sizes.sum()) + sizes.size, dtype=np.int64)
+    cell_at = starts + np.arange(sizes.size)
+    lines[cell_at] = sizes
+    point_slot = np.arange(int(sizes.sum())) + np.repeat(np.arange(sizes.size) + 1, sizes)
+    lines[point_slot] = np.arange(int(sizes.sum()))
+    take = np.concatenate(gather) if gather else np.zeros(0, dtype=np.int64)
+    hole = take < 0
+
+    def regather(arr: np.ndarray) -> np.ndarray:
+        arr = np.asarray(arr)
+        if hole.any() and not np.issubdtype(arr.dtype, np.floating):
+            arr = arr.astype(np.float64)
+        out = np.empty((take.size, *arr.shape[1:]), dtype=arr.dtype)
+        valid = ~hole
+        out[valid] = arr[take[valid]]
+        if hole.any():
+            out[hole] = np.nan
+        return out
+
+    new_points = regather(np.asarray(mesh.points).reshape(-1, 3))
+    result = pv.PolyData(
+        new_points, lines=lines if lines.size else None
+    )
+    for name in mesh.point_data:
+        result.point_data[name] = regather(mesh.point_data[name])
+    result.cell_data["SeedIds"] = np.arange(n_seeds, dtype=np.int64)
+    if "ReasonForTermination" in mesh.cell_data:
+        reason = np.asarray(mesh.cell_data["ReasonForTermination"])
+        picked = np.zeros(n_seeds, dtype=reason.dtype)
+        for sid, pos in cell_pos.items():
+            if 0 <= sid < n_seeds:
+                picked[sid] = reason[pos]
+        result.cell_data["ReasonForTermination"] = picked
+    return result
+
+
 @register_node(
     family="functions",
     icon="mdi.chart-line-variant",
@@ -1502,12 +1623,21 @@ class GlyphNode(_MeshFilterBase):
     name="Streamlines",
 )
 class StreamlinesNode(_MeshFilterBase):
-    """``[x: dataset, source?: dataset] -> dataset(mesh)`` --
-    ``DataSet.streamlines`` / ``streamlines_from_source``: integrate
-    ``vectors`` from a spherical source cloud (``source_center`` /
-    ``source_radius`` / ``n_points``) or, when ``source`` is connected,
-    from that mesh's own points instead (the connected port shadows the
-    three source parameters).  Cartesian by default -- a vector field's
+    """``[x: dataset, lps?: array | dataset] -> dataset(mesh)`` --
+    ``DataSet.streamlines_from_source``: integrate ``vectors`` from a
+    set of launch points.
+
+    The output has one polyline per launch point, in launch-point order
+    (a seed that produced no streamline is a single NaN point); with
+    ``both`` the backward and forward halves are joined into one line
+    running from the backward end through the seed to the forward end.
+
+    Without ``lps`` the seeds are the Tracer's deterministic ``n`` / ``r``
+    lattice.  With ``lps`` connected (a bare ``(3, N)`` array or single
+    point, a point stack, a grid or surface, or a mesh) the connected
+    port shadows ``n`` and ``r``: a mesh seeds from its own points, any
+    other payload is read as ``(r, theta, phi)`` launch points the way the
+    Tracer reads them.  Cartesian by default -- a vector field's
     (x, y, z) components are only meaningful in physical space."""
 
     __slots__ = ()
@@ -1516,12 +1646,15 @@ class StreamlinesNode(_MeshFilterBase):
         return (
             *super().declare_ports(),
             Port(
-                "source",
-                (Kind("dataset"),),
+                "lps",
+                (Kind("primitive", "array"), Kind("dataset")),
                 optional=True,
-                shadows=("source_center", "source_radius", "n_points"),
-                label="Source",
-                doc="Seed points for the streamlines, overriding the source sphere",
+                shadows=("n", "r"),
+                label="Launch points",
+                doc=(
+                    "Launch points for the streamlines; replaces the n/r "
+                    "lattice while connected"
+                ),
             ),
         )
 
@@ -1529,9 +1662,7 @@ class StreamlinesNode(_MeshFilterBase):
         return ParameterSet(
             (
                 _array_choice_param("vectors"),
-                _position_param("source_center", label="Source Center"),
-                Parameter("source_radius", ParamKind.FLOAT, minimum=0.0),
-                Parameter("n_points", ParamKind.INT, 100, minimum=1),
+                *_lattice_params(),
                 Parameter(
                     "integration_direction",
                     ParamKind.CHOICE,
@@ -1543,51 +1674,71 @@ class StreamlinesNode(_MeshFilterBase):
             )
         )
 
+    def legacy_params(self, saved: Mapping[str, Any]) -> dict[str, Any]:
+        params = dict(saved)
+        params.pop("source_center", None)
+        params.pop("source_radius", None)
+        n_points = params.pop("n_points", None)
+        if n_points is not None and "n" not in params:
+            params["n"] = n_points
+        return params
+
+    def legacy_port(self, name: str) -> str:
+        return "lps" if name == "source" else name
+
     def _refresh_mesh_domains(self, ds: MeshDataset) -> None:
         _narrow_array_choice(self.params["vectors"], _vector_names(ds))
-        self._derive_origin_centre(ds, "source_center")
 
     def _apply(self, ds: MeshDataset) -> MeshDataset:
-        raise NotImplementedError  # evaluate is overridden (needs the source port)
+        raise NotImplementedError  # evaluate is overridden (needs the lps port)
+
+    def _seeds(self, lps: object, space: str) -> Any:
+        """The seed mesh, in the frame the working mesh is in."""
+        import pyvista as pv
+
+        if isinstance(lps, MeshDataset):
+            return to_cartesian(lps) if space == "cartesian" else lps.mesh
+        if lps is not None:
+            try:
+                pts = points_from_payload(lps)
+            except EvaluationError as exc:
+                raise evaluation_error(
+                    self, f"launch points (port 'lps'): {exc}"
+                ) from exc
+        else:
+            radius = to_unit(as_quantity(self.params["r"].forwarded_value()), u.R_sun)
+            pts = np.asarray(
+                fetch_default_launch_points(
+                    n=int(self.params["n"].value), r=float(radius.value)
+                ),
+                dtype=np.float64,
+            )
+        coords = rtp_to_xyz(pts).T if space == "cartesian" else pts.T
+        return pv.PolyData(np.ascontiguousarray(coords))
 
     def evaluate(self, inputs: dict[str, object]) -> object:
         with guard(self):
             x = get_input(self, inputs, "x")
             ds = to_mesh(x)
-            source = inputs.get("source")
+            lps = inputs.get("lps")
+            seeds = self._seeds(lps, self._space())
             vectors = self._choice("vectors")
             direction = self._choice("integration_direction") or "both"
             max_steps = self._int("max_steps", 2000)
 
             def fn(mesh: Any) -> Any:
-                if source is not None:
-                    source_mesh = (
-                        to_cartesian(to_mesh(source))
-                        if self._space() == "cartesian"
-                        else to_mesh(source).mesh
-                    )
-                    return mesh.streamlines_from_source(
-                        source_mesh,
-                        vectors=vectors,
-                        integration_direction=direction,
-                        max_steps=max_steps,
-                    )
-                space = self._space()
-                center = self._position("source_center", space)
-                radius = self._float("source_radius")
-                n_points = self._int("n_points", 100)
-                kwargs: dict[str, Any] = {
-                    "vectors": vectors,
-                    "source_center": center,
-                    "n_points": n_points,
-                    "integration_direction": direction,
-                    "max_steps": max_steps,
-                }
-                if radius is not None:
-                    kwargs["source_radius"] = radius
-                return mesh.streamlines(**kwargs)
+                return mesh.streamlines_from_source(
+                    seeds,
+                    vectors=vectors,
+                    integration_direction=direction,
+                    max_steps=max_steps,
+                )
 
-            return self._run(ds, fn)
+            result = self._run(ds, fn)
+            return MeshDataset(
+                _one_line_per_seed(result.mesh, int(seeds.n_points), direction),
+                result.units,
+            )
 
 
 @register_node(

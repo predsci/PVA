@@ -499,3 +499,11 @@ class TestNullPointsNode:
         assert r0 == pytest.approx(2.3)
         assert t0 == pytest.approx(1.2)
         assert p0 == pytest.approx(0.0, abs=1e-9)
+
+
+def test_docs_cite_plasmapy_method_reference():
+    from _pva.base import nullpoints
+    from _pva.base.nodes.functions.calculus import NullPointsNode
+
+    assert "PlasmaPy" in nullpoints.__doc__
+    assert "PlasmaPy" in NullPointsNode.__doc__

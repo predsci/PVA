@@ -2,8 +2,8 @@
 
 Pyvista-free (only ``PySide6`` and :mod:`.style` / :mod:`.branding`) --
 built and shown before ``_pva.app`` (and pyvista/VTK) import, so the
-window appears instantly with the logo, app name, version, and an
-animated "Loading..." line while the heavy import chain runs in the
+window appears instantly with the logo, app name, version, copyright, and
+an animated "Loading..." line while the heavy import chain runs in the
 background (:func:`_pva.run.import_in_background`).
 """
 
@@ -23,7 +23,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QSplashScreen, QWidget
 
-from .branding import APP_NAME, app_version, logo_pixmap
+from .branding import APP_NAME, COPYRIGHT_LINE, app_version, logo_pixmap
 from .style import APP, CHROME, FONTS, METRICS
 
 __all__ = ["PvaSplash", "paint_identity", "paint_logo"]
@@ -59,9 +59,10 @@ def paint_logo(painter: QPainter, width: float) -> float:
 
 
 def paint_identity(painter: QPainter, width: float, y: float) -> float:
-    """Paint the app name and ``v<version>`` centered in ``width``,
-    starting at ``y``; return the y below the version line plus the
-    line gap.  Shared by the splash and the About window."""
+    """Paint the app name, ``v<version>`` and the copyright line
+    centered in ``width``, starting at ``y``; return the y below the
+    copyright line plus the line gap.  Shared by the splash and the
+    About window."""
     gap = float(METRICS["splash_pad"]) / 4.0
 
     title_font = QFont()
@@ -86,6 +87,12 @@ def paint_identity(painter: QPainter, width: float, y: float) -> float:
         QRectF(0.0, y, width, version_h),
         Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
         f"v{app_version()}",
+    )
+    y += version_h + gap
+    painter.drawText(
+        QRectF(0.0, y, width, version_h),
+        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
+        COPYRIGHT_LINE,
     )
     return y + version_h + gap
 

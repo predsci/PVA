@@ -11,6 +11,37 @@ import pytest
 from _pva.cli import HeadlessArgs, headless_command, parse_headless, parse_progress_line
 
 
+class TestVersion:
+    def test_version_line_has_version_and_copyright(self):
+        import _pva
+        from _pva.cli import version_line
+
+        line = version_line()
+        assert _pva.__version__ in line
+        assert "©" in line
+
+    def test_print_version_if_requested(self, capsys):
+        import _pva
+        from _pva.cli import print_version_if_requested
+
+        assert print_version_if_requested(["--version"]) is True
+        out = capsys.readouterr().out
+        assert _pva.__version__ in out and "©" in out
+        assert print_version_if_requested(["a.pyv"]) is False
+        assert capsys.readouterr().out == ""
+
+    def test_run_main_prints_version_and_returns_zero_without_headless(
+        self, monkeypatch, capsys
+    ):
+        import _pva
+        from _pva import run
+
+        monkeypatch.setattr("sys.argv", ["pva", "--version"])
+        assert run.main() == 0
+        out = capsys.readouterr().out
+        assert _pva.__version__ in out and "©" in out
+
+
 class TestParseHeadless:
     def test_returns_none_without_headless_flag(self):
         assert parse_headless(["some.pyv"]) is None

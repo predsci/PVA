@@ -8,6 +8,7 @@ this pre-release deploy tooling)::
 
 from __future__ import annotations
 
+import os
 import platform
 import shutil
 import subprocess
@@ -27,18 +28,25 @@ PHASE_NAMES = (
     "Audit",
     "Sign",
     "Smoke test",
+    "Notarize",
     "DMG",
     "Summary",
 )
 
 
-def _run(*args: str, timeout: float = 60) -> subprocess.CompletedProcess:
+DEV_ID = "Developer ID Application: Test (ABCDE12345)"
+
+
+def _run(
+    *args: str, timeout: float = 60, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["bash", str(DEPLOY_SH), *args],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
     )
 
 
@@ -61,6 +69,11 @@ def test_sign_phase_codesigns_the_bundled_ffmpeg():
     nested = text[text.index("Codesigning nested executable") :]
     nested = nested[: nested.index('codesign failed for ${ffmpeg_path}')]
     assert '--entitlements "${ENTITLEMENTS_FILE}"' in nested
+    assert "--timestamp" in nested
+
+    app_level = text[text.index('echo "✔︎ Codesigning: ${app_path}') :]
+    app_level = app_level[: app_level.index('codesign failed for ${app_path}')]
+    assert "--timestamp" in app_level
 
 
 def test_help_exits_zero_and_prints_usage():
@@ -266,3 +279,84 @@ def _resolved_version() -> str:
     import _pva
 
     return _pva.__version__
+
+
+def test_notarize_requires_value():
+    result = _run("--notarize")
+    assert result.returncode != 0
+    assert "--notarize requires a value" in (result.stdout + result.stderr)
+
+
+def test_developer_id_without_notarize_is_rejected():
+    result = _run("--dry-run", "--skip-env", "--identity", DEV_ID)
+    assert result.returncode != 0
+    assert "--notarize" in (result.stdout + result.stderr)
+
+
+def test_notarize_with_adhoc_identity_is_rejected():
+    result = _run("--dry-run", "--skip-env", "--notarize", "PVA-notary")
+    assert result.returncode != 0
+    assert "Developer ID" in (result.stdout + result.stderr)
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_dry_run_reports_identity_and_notary_profile():
+    result = _run("--dry-run", "--skip-env", "--identity", DEV_ID, "--notarize", "PVA-notary")
+    assert result.returncode == 0, result.stderr
+    assert f"Signing identity: {DEV_ID}" in result.stdout
+    assert "Notary profile:   PVA-notary" in result.stdout
+    assert "--dry-run skips the keychain and notarytool checks" in result.stderr
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_env_vars_default_identity_and_profile():
+    env = {**os.environ, "PVA_SIGN_IDENTITY": DEV_ID, "PVA_NOTARY_PROFILE": "PVA-notary"}
+    result = _run("--dry-run", "--skip-env", env=env)
+    assert result.returncode == 0, result.stderr
+    assert f"Signing identity: {DEV_ID}" in result.stdout
+    assert "Notary profile:   PVA-notary" in result.stdout
+    assert "--dry-run skips the keychain and notarytool checks" in result.stderr
+
+
+@pytest.mark.skipif(
+    shutil.which("conda") is None, reason="conda not on PATH (preflight requires it)"
+)
+def test_flags_override_env():
+    env = {**os.environ, "PVA_SIGN_IDENTITY": DEV_ID, "PVA_NOTARY_PROFILE": "from-env"}
+    result = _run("--dry-run", "--skip-env", "--notarize", "other", env=env)
+    assert result.returncode == 0, result.stderr
+    assert "Notary profile:   other" in result.stdout
+    assert "from-env" not in result.stdout
+
+
+def test_notarize_phase_submits_zip_and_staples_app():
+    text = DEPLOY_SH.read_text()
+    notarize = text[text.index("phase_notarize() {") :]
+    notarize = notarize[: notarize.index("phase_dmg() {")]
+    assert "ditto -c -k --keepParent" in notarize
+    assert '_notarize_and_staple "${zip}" "${app_path}"' in notarize
+    assert "spctl --assess --type execute" in notarize
+
+    helper = text[text.index("_notarize_and_staple() {") :]
+    helper = helper[: helper.index("\n}\n")]
+    assert "notarytool submit" in helper
+    assert "stapler staple" in helper
+
+    dmg = text[text.index("phase_dmg() {") :]
+    dmg = dmg[: dmg.index("phase_summary() {")]
+    assert "codesign --force --timestamp" in dmg
+    assert '_notarize_and_staple "${DMG_PATH}" "${DMG_PATH}"' in dmg
+    assert "spctl --assess --type install" in dmg
+
+
+def test_build_exports_strict_bundle_codesign():
+    text = DEPLOY_SH.read_text()
+    build = text[text.index("phase_build() {") :]
+    build = build[: build.index("phase_audit() {")]
+    pyinstaller_line = next(line for line in build.splitlines() if "pyinstaller --noconfirm" in line)
+    assert "PYINSTALLER_STRICT_BUNDLE_CODESIGN_ERROR=1" in pyinstaller_line
+    assert "PVA_SIGN_IDENTITY" in build

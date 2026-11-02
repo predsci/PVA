@@ -1786,6 +1786,14 @@ class TestReadNodeOutputKind:
         node.params.set("scales", False)
         assert node.output_kind() == Kind("primitive", "array")
 
+    def test_output_kinds_include_surface(self):
+        assert Kind("dataset", "surface") in ReadNode().output_kinds()
+
+    def test_lps_port_accepts_surface(self):
+        port = {p.name: p for p in ReadNode().declare_ports()}["lps"]
+        assert Kind("dataset", "surface") in port.accepted
+        assert Kind("dataset", "grid") in port.accepted
+
     def test_output_kind_points_is_stack(self):
         node = ReadNode()
         node.params.set("method", "points")
@@ -1797,6 +1805,7 @@ class TestReadNodeOutputKind:
             Kind("dataset", "grid"),
             Kind("primitive", "array"),
             Kind("dataset", "stack"),
+            Kind("dataset", "surface"),
         }
 
 
@@ -1946,6 +1955,99 @@ class TestReadNodeEvaluate:
             [F3[1, 2, 0], F3[3, 0, 2]],
         )
         np.testing.assert_allclose(out.r.value, [R3[1], R3[3]])
+        assert out.shape == (2,)
+
+    def test_points_array_keeps_nan_columns(self, raw3d_psi):
+        node = ReadNode()
+        node.params.set("method", "points")
+        points = Array(
+            np.array([[R3[1], np.nan, R3[3]], [T3[2], np.nan, T3[0]], [P3[0], np.nan, P3[2]]])
+        )
+        out = node.evaluate({"reader": _reader(raw3d_psi), "lps": points})
+        assert out.shape == (3,)
+        sampled = np.asarray(out.values["sampled"].value, dtype=float)
+        assert np.isnan(sampled[1])
+        np.testing.assert_allclose(sampled[[0, 2]], [F3[1, 2, 0], F3[3, 0, 2]])
+
+    def test_points_on_fieldlines_keeps_shape_and_nan(self, raw3d_psi):
+        from _pva.base import FieldLines
+
+        r = np.array([[R3[1], R3[2], np.nan], [R3[3], R3[4], np.nan]])
+        t = np.array([[T3[1], T3[2], np.nan], [T3[0], T3[3], np.nan]])
+        p = np.array([[P3[0], P3[1], np.nan], [P3[2], P3[0], np.nan]])
+        lines = FieldLines(
+            r * u.R_sun, t * u.rad, p * u.rad, {"integral": np.ones((2, 3)) * u.s}
+        )
+        node = ReadNode()
+        node.params.set("method", "points")
+        out = node.evaluate({"reader": _reader(raw3d_psi), "lps": lines})
+        assert isinstance(out, FieldLines)
+        assert out.shape == (2, 3)
+        sampled = np.asarray(out.values["sampled"].value, dtype=float)
+        np.testing.assert_array_equal(np.isnan(sampled), np.isnan(r))
+        expected = np.array(
+            [[F3[1, 1, 0], F3[2, 2, 1]], [F3[3, 0, 2], F3[4, 3, 0]]]
+        )
+        np.testing.assert_allclose(sampled[:, :2], expected)
+        assert list(out.values) == ["sampled", "integral"]
+
+    def test_points_on_reader_grid_returns_grid(self, raw3d_psi):
+        grid = GridDataset(R3 * u.R_sun, T3 * u.rad, P3 * u.rad)
+        node = ReadNode()
+        node.params.set("method", "points")
+        out = node.evaluate({"reader": _reader(raw3d_psi), "lps": grid})
+        assert isinstance(out, GridDataset)
+        np.testing.assert_allclose(
+            np.asarray(out.values["sampled"].value, dtype=float), F3
+        )
+        np.testing.assert_array_equal(out.r.value, R3)
+        np.testing.assert_array_equal(out.t.value, T3)
+        np.testing.assert_array_equal(out.p.value, P3)
+
+    def test_points_on_surface_keeps_faces(self, raw3d_psi):
+        from _pva.base import SurfaceDataset
+
+        faces = np.array([3, 0, 1, 2])
+        surf = SurfaceDataset(
+            np.array([R3[1], R3[2], R3[3]]) * u.R_sun,
+            np.array([T3[1], T3[2], T3[0]]) * u.rad,
+            np.array([P3[0], P3[1], P3[2]]) * u.rad,
+            faces=faces,
+        )
+        node = ReadNode()
+        node.params.set("method", "points")
+        out = node.evaluate({"reader": _reader(raw3d_psi), "lps": surf})
+        assert isinstance(out, SurfaceDataset)
+        np.testing.assert_array_equal(out.faces, faces)
+        np.testing.assert_allclose(
+            np.asarray(out.values["sampled"].value, dtype=float),
+            [F3[1, 1, 0], F3[2, 2, 1], F3[3, 0, 2]],
+        )
+
+    def test_points_mas_grid_samples_back_exactly(self, synthetic_mas_br):
+        engine = _mas_reader_engine(synthetic_mas_br)
+        read_all = ReadNode()
+        grid = read_all.evaluate({"reader": engine})
+        node = ReadNode()
+        node.params.set("method", "points")
+        out = node.evaluate({"reader": engine, "lps": grid})
+        assert isinstance(out, GridDataset)
+        sampled = np.asarray(out.values["sampled"].value, dtype=float)
+        assert np.isfinite(sampled[-1]).all()  # outermost r shell
+        np.testing.assert_allclose(
+            sampled, np.asarray(grid.values[next(iter(grid.values))].value, dtype=float)
+        )
+
+    def test_points_psi_rsun_grid(self, raw3d_psi):
+        grid = GridDataset(
+            R3 * u.Unit("PSI_rsun"), T3 * u.rad, P3 * u.rad
+        )
+        node = ReadNode()
+        node.params.set("method", "points")
+        out = node.evaluate({"reader": _reader(raw3d_psi), "lps": grid})
+        sampled = np.asarray(out.values["sampled"].value, dtype=float)
+        assert np.isfinite(sampled).all()
+        np.testing.assert_allclose(sampled, F3)
 
     def test_table_engine_requires_method_all(self, tmp_path):
         path = tmp_path / "t.csv"

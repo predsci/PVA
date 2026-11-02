@@ -61,7 +61,7 @@ from typing import Any, ClassVar
 import astropy.units as u
 import numpy as np
 
-from ..dataset import FieldLines, StackDataset
+from ..dataset import FieldLines, GridDataset, StackDataset
 from ..engines.vector_field import VectorFieldEngine
 from ..engines.fileset import FileSetEngine
 from ..engines.geometry_file import GeometryEngine
@@ -78,8 +78,8 @@ from ..engines.tracer import (
 from ..errors import EvaluationError
 from ..geometry import points_from_payload
 from ..params import ParamKind, Parameter, ParameterSet
-from ..primitives import Array
 from ..registries import register_node
+from ..sampling import attach_samples, flatten_points, sample_flat
 from ..settings import get_settings
 from ..usedfiles import engine_files
 from .abc import Kind, MaterializerNode, Port
@@ -177,8 +177,15 @@ class ReadNode(MaterializerNode):
       An equal pair ``(v, v)`` names one coordinate: that axis comes
       back at size 1, linearly interpolated to ``v``.
     - ``'points'`` -- sample the reader at arbitrary points (``lps``);
-      output is a ``dataset(stack)`` of the points with the sampled
-      values attached (``scales`` does not apply and is hidden).
+      the output keeps the input's shape: field lines in give field
+      lines out, a grid gives the same grid, a surface keeps its
+      faces, a point stack or bare array gives a 1-D stack.  The
+      sampled array(s) come first (``sampled``, or one per vector-field
+      member), the input's own value arrays and ``time`` follow, and a
+      same-named input array is replaced.  Non-finite input points
+      (field-line padding) stay in place and sample as NaN.  Sampling a
+      full 3-D grid allocates float64 points of that size
+      (``scales`` does not apply and is hidden).
 
     ``remesh`` resolves mas mesh staggering for this call only (engine
     identity is unaffected -- SCHEMA, "Generators > Reader"); it is
@@ -241,9 +248,13 @@ class ReadNode(MaterializerNode):
                     Kind("primitive", "array"),
                     Kind("dataset", "stack"),
                     Kind("dataset", "grid"),
+                    Kind("dataset", "surface"),
                 ),
                 optional=True,
-                doc="Points to sample at (method = points)",
+                doc=(
+                    "Points to sample at (method = points); the output "
+                    "keeps this payload's shape"
+                ),
             ),
         )
 
@@ -324,6 +335,7 @@ class ReadNode(MaterializerNode):
             Kind("dataset", "grid"),
             Kind("primitive", "array"),
             Kind("dataset", "stack"),
+            Kind("dataset", "surface"),
         )
 
     # -- domains ---------------------------------------------------------
@@ -612,25 +624,16 @@ class ReadNode(MaterializerNode):
         :class:`ReaderEngine` -- the plain single-file path, and each
         of a directory set's per-sequence reads alike."""
         if method == "points":
-            points_payload = inputs.get("lps")
-            if points_payload is None:
-                self._fail("requires launch points on the 'lps' port")
-            try:
-                points = launch_points_from(points_payload)
-            except EvaluationError as exc:
-                self._fail(str(exc), cause=exc)
-            sampled = self.run_engine(
-                functools.partial(engine.call, "interpolate"),
-                "interpolate",
-                points=points,
+            payload, flat = self._flat_points(inputs)
+            sampled = sample_flat(
+                lambda pts: self.run_engine(
+                    functools.partial(engine.call, "interpolate"),
+                    "interpolate",
+                    points=pts,
+                ),
+                flat,
             )
-            values = sampled.quantity if isinstance(sampled, Array) else sampled
-            return StackDataset(
-                u.Quantity(points[0], u.R_sun),
-                u.Quantity(points[1], u.rad),
-                u.Quantity(points[2], u.rad),
-                {"sampled": values},
-            )
+            return attach_samples(payload, {"sampled": sampled[0]}, flat)
 
         routine, forwarded = self._window_kwargs(method)
         self._degrade_raw_windows(forwarded, engine.mode, routine)
@@ -664,57 +667,79 @@ class ReadNode(MaterializerNode):
             **forwarded,
         )
 
+    def _flat_points(self, inputs: dict[str, object]):
+        """The wired ``lps`` payload and its flattening (no column is
+        dropped); fails the node when it is missing or unusable."""
+        payload = inputs.get("lps")
+        if payload is None:
+            self._fail("requires launch points on the 'lps' port")
+        try:
+            return payload, flatten_points(payload)
+        except EvaluationError as exc:
+            self._fail(str(exc), cause=exc)
+
     def _materialize_vector_field_points(
         self,
         engine: VectorFieldEngine,
         inputs: dict[str, object],
         members: tuple[str, ...] | None,
-    ) -> StackDataset:
-        points_payload = inputs.get("lps")
-        if points_payload is None:
-            self._fail("requires launch points on the 'lps' port")
-        try:
-            points = launch_points_from(points_payload)
-        except EvaluationError as exc:
-            self._fail(str(exc), cause=exc)
-        return self._interpolate_vector_field(engine, points, members)
-
-    def _interpolate_vector_field(
-        self,
-        engine: VectorFieldEngine,
-        points: np.ndarray,
-        members: tuple[str, ...] | None,
-    ) -> StackDataset:
-        """One vector field ``interpolate`` call, split by name into a
-        stack of N named value arrays -- a single addressed name
-        (``members`` a 1-tuple) uses the plain single-reader ``Read``
-        convention (``'sampled'``) instead of that one name, so a
-        scalar dot drag behaves exactly like a plain reader's own
+    ) -> StackDataset | GridDataset:
+        """One vector field ``interpolate`` call over the finite points,
+        split by name into N named value arrays -- a single addressed
+        name (``members`` a 1-tuple) uses the plain single-reader
+        ``Read`` convention (``'sampled'``) instead of that one name, so
+        a scalar dot drag behaves exactly like a plain reader's own
         points read."""
-        kwargs: dict[str, Any] = {"points": points}
-        if members is not None:
-            kwargs["members"] = members
-        sampled = self.run_engine(
-            functools.partial(engine.call, "interpolate"),
-            "vector field interpolate",
-            **kwargs,
-        )
-        values = sampled.quantity if isinstance(sampled, Array) else sampled
+        payload, flat = self._flat_points(inputs)
+
+        def call(pts: np.ndarray) -> object:
+            kwargs: dict[str, Any] = {"points": pts}
+            if members is not None:
+                kwargs["members"] = members
+            return self.run_engine(
+                functools.partial(engine.call, "interpolate"),
+                "vector field interpolate",
+                **kwargs,
+            )
+
+        sampled = sample_flat(call, flat)
         names = members if members is not None else engine.value_names
-        stack_values = (
-            {"sampled": values[0]} if len(names) == 1 else dict(zip(names, values))
+        samples = (
+            {"sampled": sampled[0]}
+            if len(names) == 1
+            else {name: sampled[k] for k, name in enumerate(names)}
         )
-        return StackDataset(
-            u.Quantity(points[0], u.R_sun),
-            u.Quantity(points[1], u.rad),
-            u.Quantity(points[2], u.rad),
-            stack_values,
-        )
+        return attach_samples(payload, samples, flat)
 
 
 # ---------------------------------------------------------------------------
 # Tracer materializers
 # ---------------------------------------------------------------------------
+
+
+def _lattice_params() -> list[Parameter]:
+    """The ``n`` / ``r`` rows of the default launch-point lattice,
+    seeded from the settings creation defaults (shared by the trace and
+    particle nodes)."""
+    settings = get_settings()
+    return [
+        Parameter(
+            "n",
+            ParamKind.INT,
+            int(settings.get("tracer.n")),
+            minimum=1,
+            maximum=100_000,
+            label="Launch Points (n)",
+        ),
+        Parameter(
+            "r",
+            ParamKind.FLOAT,
+            float(settings.get("tracer.r")),
+            minimum=1.0,
+            unit="R_sun",
+            label="Launch Radius",
+        ),
+    ]
 
 
 def _trace_params() -> list[Parameter]:
@@ -735,22 +760,7 @@ def _trace_params() -> list[Parameter]:
     """
     settings = get_settings()
     return [
-        Parameter(
-            "n",
-            ParamKind.INT,
-            int(settings.get("tracer.n")),
-            minimum=1,
-            maximum=100_000,
-            label="Launch Points (n)",
-        ),
-        Parameter(
-            "r",
-            ParamKind.FLOAT,
-            float(settings.get("tracer.r")),
-            minimum=1.0,
-            unit="R_sun",
-            label="Launch Radius",
-        ),
+        *_lattice_params(),
         Parameter(
             "buffer_size",
             ParamKind.INT,
@@ -816,6 +826,50 @@ def _broadcast(values: np.ndarray, n_points: int) -> np.ndarray:
     """Per-line ``(M,)`` values broadcast to the FieldLines per-point
     ``(M, N)`` convention."""
     return np.repeat(np.asarray(values)[:, None], n_points, axis=1)
+
+
+def _compact_lines(result: TraceBundle) -> TraceBundle:
+    """Left-align every line's finite points to index 0 and trim the
+    bundle to the longest line.  mapfl pads a forward-and-backward
+    bundle at both ends (the reversed backward half ends at the seed in
+    the middle of the buffer); per-point value arrays move with their
+    points, and a row with no finite point stays all NaN."""
+    bundle = result.bundle
+    finite = np.all(np.isfinite(bundle), axis=1)  # (M, N)
+    counts = finite.sum(axis=1)
+    width = max(1, int(counts.max())) if counts.size else 1
+    order = np.argsort(~finite, axis=1, kind="stable")[:, :width]
+    keep = np.arange(width)[None, :] < counts[:, None]
+    rows = np.arange(bundle.shape[0])[:, None]
+    out = np.full((bundle.shape[0], bundle.shape[1], width), np.nan, dtype=bundle.dtype)
+    gathered = bundle[rows, :, order]  # (M, width, 3)
+    out[:] = np.where(keep[:, None, :], np.moveaxis(gathered, 2, 1), np.nan)
+    values: dict[str, np.ndarray] = {}
+    for name, arr in result.values.items():
+        moved = arr[rows, order]
+        fill = np.nan if np.issubdtype(arr.dtype, np.floating) else 0
+        values[name] = np.where(keep, moved, fill).astype(arr.dtype)
+    return TraceBundle(out, values)
+
+
+def _scatter_lines(result: TraceBundle, finite: np.ndarray) -> TraceBundle:
+    """Expand a trace of only the finite launch points back to one row
+    per launch point: rows of the non-finite ones are NaN in the
+    coordinates and in float value arrays (0 in any other dtype)."""
+    if finite.all():
+        return result
+    n_total = int(finite.size)
+    bundle = np.full(
+        (n_total, *result.bundle.shape[1:]), np.nan, dtype=result.bundle.dtype
+    )
+    bundle[finite] = result.bundle
+    values: dict[str, np.ndarray] = {}
+    for name, arr in result.values.items():
+        fill = np.nan if np.issubdtype(arr.dtype, np.floating) else 0
+        out = np.full((n_total, *arr.shape[1:]), fill, dtype=arr.dtype)
+        out[finite] = arr
+        values[name] = out
+    return TraceBundle(bundle, values)
 
 
 class _TraceLaunchMixin:
@@ -927,7 +981,13 @@ class _TraceLaunchMixin:
 class TraceDomainNode(_TraceLaunchMixin, MaterializerNode):
     """``[tracer, lps?] -> dataset(stack)`` — trace along the field,
     against it, or both ways (joined per launch point), per the
-    ``direction`` param."""
+    ``direction`` param.
+
+    Lines are compacted: every line's finite points start at index 0 and
+    the bundle is trimmed to the longest line (mapfl pads a
+    forward-and-backward bundle at both ends); per-point value arrays
+    move with their points.  A non-finite launch point comes back as an
+    all-NaN line, so line ``i`` is always launch point ``i``."""
 
     __slots__ = ("_used_files",)
 
@@ -1011,6 +1071,14 @@ class TraceDomainNode(_TraceLaunchMixin, MaterializerNode):
             f"trace routine {routine!r}",
             **kwargs,
         )
+        result = _compact_lines(result)
+        lps = inputs.get("lps")
+        if lps is not None:
+            # The launch-point conversion drops non-finite points; give
+            # each of them back as an all-NaN line so the output has one
+            # line per launch point given.
+            full = points_from_payload(lps, keep_nonfinite=True)
+            result = _scatter_lines(result, np.all(np.isfinite(full), axis=0))
         return FieldLines.from_bundle(
             result.bundle, self._line_values(result, engine.paths[0])
         )
@@ -1130,6 +1198,7 @@ class TraceMultiDomainNode(_TraceLaunchMixin, MaterializerNode):
             "multi-domain trace",
             **kwargs,
         )
+        result = _compact_lines(result)
         return FieldLines.from_bundle(
             result.bundle, self._line_values(result, cor.paths[0])
         )

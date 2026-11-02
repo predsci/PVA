@@ -1,5 +1,9 @@
 """Trilinear magnetic null-point finding (Haynes & Parnell 2007).
 
+The method is the trilinear null-point finder of Haynes & Parnell 2007
+as implemented in PlasmaPy's ``plasmapy.analysis.nullpoint``; this
+module is written independently, without that dependency.
+
 Pure numerics over a rectilinear vector field sampled as three
 same-shape arrays ``(fr, ft, fp)`` -- native units, unit-free,
 index-space throughout.  Nothing here imports Qt or pyvista; every

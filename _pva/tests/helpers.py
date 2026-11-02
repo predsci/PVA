@@ -15,6 +15,8 @@ subclasses here -- see each test file's own comment for why.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import psi_io
 from astropy import units as u
@@ -92,14 +94,12 @@ def half_mesh(
 
 def write_mas_triplet(
     directory, *, sequence: int = 2001, shift_ends: bool = False
-) -> dict[str, "Path"]:
+) -> dict[str, Path]:
     """Write a genuinely staggered synthetic MAS ``br``/``bt``/``bp``
     triplet (``HMM``/``MHM``/``MMH``, half meshes from
     :func:`half_mesh`, ``shift_ends`` forwarded) under ``directory``
     and return the three paths keyed by name.  Values are constant
     1/2/3 per file."""
-    from pathlib import Path
-
     directory = Path(directory)
     stagger = {
         "br": (half_mesh(TRIPLET_R, shift_ends=shift_ends), TRIPLET_T, TRIPLET_P),
@@ -111,6 +111,43 @@ def write_mas_triplet(
         path = directory / f"{name}{sequence:06d}.h5"
         field = np.full((r.size, t.size, p.size), float(value))
         psi_io.wrhdf_3d(str(path), r, t, p, np.ascontiguousarray(np.transpose(field)))
+        out[name] = path
+    return out
+
+
+#: Which axes (r, t, p) each MAS velocity component stores on its half
+#: mesh (``psi_io``'s per-quantity stagger).
+_VECTOR_HALF_AXES = {
+    "vr": (False, True, True),
+    "vt": (True, False, True),
+    "vp": (True, True, False),
+}
+
+
+def write_mas_vectors(
+    directory,
+    *,
+    names: tuple[str, str, str] = ("vr", "vt", "vp"),
+    values: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    sequence: int = 2001,
+) -> dict[str, Path]:
+    """Write a genuinely staggered synthetic MAS velocity triplet under
+    ``directory`` (each file on the mesh its quantity lives on, half
+    meshes from :func:`half_mesh`), constant per file, and return the
+    paths keyed by name.  ``values`` are in MAS_v (1 MAS_v is about 2.49
+    PSI_rsun per hour)."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    out: dict[str, Path] = {}
+    for name, value in zip(names, values):
+        half = _VECTOR_HALF_AXES[name]
+        axes = [
+            half_mesh(main) if is_half else main
+            for main, is_half in zip((TRIPLET_R, TRIPLET_T, TRIPLET_P), half)
+        ]
+        path = directory / f"{name}{sequence:06d}.h5"
+        field = np.full(tuple(a.size for a in axes), float(value))
+        psi_io.wrhdf_3d(str(path), *axes, np.ascontiguousarray(np.transpose(field)))
         out[name] = path
     return out
 

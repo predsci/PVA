@@ -60,6 +60,7 @@ from .pointclouds import (
     FibonacciSphereNode,
     SphericalWedgeNode,
 )
+from .lines import ArcLengthNode, LineEndpointsNode, PointDistanceNode
 from .nearest import NearestElementNode, NearestIndexNode
 from .reducers import ReducerNode
 from .registry_entries import (
@@ -103,6 +104,9 @@ __all__ = [
     "NearestIndexNode",
     "NearestElementNode",
     "StackSliceNode",
+    "LineEndpointsNode",
+    "ArcLengthNode",
+    "PointDistanceNode",
     "DownsampleNode",
     "UpsampleNode",
     "FibonacciSphereNode",

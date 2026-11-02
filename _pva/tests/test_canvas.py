@@ -5354,3 +5354,47 @@ class TestSceneInteriorDoubleClick:
         offscreen_qapp.processEvents()
         assert seen == []
         assert gid in scene._group_boxes
+
+
+@pytest.mark.gui
+class TestSceneRectGrowth:
+    """The scene rect widens to keep items placed past the base extent
+    reachable, and never shrinks below the base square."""
+
+    @staticmethod
+    def _scene():
+        from _pva.base import Graph
+        from _pva.base.nodes.constructors import GridScalarNode
+        from _pva.models.graph import GraphModel
+        from _pva.views.canvas.scene import GraphScene
+        from _pva.views.style import APP
+
+        gmodel = GraphModel(Graph())
+        gmodel.subscribe()
+        scene = GraphScene(gmodel)
+        return gmodel, scene, GridScalarNode, float(APP["scene_extent"])
+
+    def test_base_rect_is_the_extent_square(self, qapp):
+        _, scene, _, extent = self._scene()
+        rect = scene.sceneRect()
+        assert (rect.left(), rect.right()) == (-extent, extent)
+        assert (rect.top(), rect.bottom()) == (-extent, extent)
+
+    def test_node_past_the_extent_widens_the_rect(self, qapp):
+        gmodel, scene, node_cls, extent = self._scene()
+        far = node_cls()
+        far.position = (extent + 1200.0, 0.0)
+        node_id = gmodel.add_node(far)
+        item = scene._node_items[node_id]
+        rect = scene.sceneRect()
+        assert rect.contains(item.sceneBoundingRect())
+        assert rect.right() > extent + 1200.0
+        assert rect.left() == -extent  # the base square is kept
+
+    def test_rect_never_shrinks_below_the_base(self, qapp):
+        gmodel, scene, node_cls, extent = self._scene()
+        near = node_cls()
+        near.position = (100.0, 100.0)
+        gmodel.add_node(near)
+        rect = scene.sceneRect()
+        assert (rect.left(), rect.right()) == (-extent, extent)

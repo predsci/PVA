@@ -104,9 +104,13 @@ there are any.
 --env-only         stop after the Environment phase (create/update the
                     conda env, then exit)
 --skip-env         do not create/update the env, just activate it
---identity ID      codesign identity (default "-", ad-hoc)
+--identity ID      codesign identity (default: $PVA_SIGN_IDENTITY, else
+                    "-" = ad-hoc)
+--notarize PROFILE notarytool keychain profile (default:
+                    $PVA_NOTARY_PROFILE); required with a Developer ID
+                    identity
 --version X        override version (default: _pva/__init__.py __version__)
---no-dmg           stop after signing
+--no-dmg           stop after notarizing the app
 --no-smoke         skip the launch smoke test
 --smoke-timeout N  hang-safety ceiling for the smoke test, in seconds
                     (default: 180 on the host arch, 900 under Rosetta)
@@ -119,8 +123,8 @@ there are any.
 -h, --help         show help and exit
 ```
 
-Phases: Preflight, Environment, Icon, Build, Audit, Sign, Smoke test, DMG,
-Summary.
+Phases: Preflight, Environment, Icon, Build, Audit, Sign, Smoke test,
+Notarize, DMG, Summary.
 
 Example: `./deploy.sh --skip-env --out desktop` writes
 `~/Desktop/pva-deploy/<arch>-macos15/build/` (PyInstaller work tree) and
@@ -128,26 +132,99 @@ Example: `./deploy.sh --skip-env --out desktop` writes
 arch-variant folder is a single unit: delete it, or run `--clean`, to start over. Inside
 the repo, `pva-deploy/` is git-ignored.
 
-## Gatekeeper note (ad-hoc builds)
+## Signing and notarization
 
-There is no Developer ID configured, so by default the app and DMG are
-signed ad-hoc (`--identity -`) with the hardened runtime. macOS
-Gatekeeper will refuse to open an ad-hoc-signed app via a normal
-double-click. On the machine you install it on:
+A Developer ID build produces a notarized, stapled `PVA.app` and a signed,
+notarized, stapled DMG that open with a plain double-click on macOS 12-15.
+
+### One-time setup
+
+1. Join the Apple Developer Program (an individual membership is enough).
+2. Create a **Developer ID Application** certificate: Xcode > Settings >
+   Accounts > select the team > Manage Certificates > `+` > Developer ID
+   Application. It lands in the login keychain. Export a `.p12` backup
+   (Keychain Access > right-click the certificate > Export).
+3. Create an app-specific password at account.apple.com (Sign-In and
+   Security > App-Specific Passwords).
+4. Store the notary credentials in the keychain under a profile name:
+
+   ```sh
+   xcrun notarytool store-credentials PVA-notary \
+       --apple-id <apple id> --team-id <team id> --password <app-specific password>
+   ```
+
+`security find-identity -v -p codesigning` lists the exact identity string
+(`Developer ID Application: <Name> (<Team ID>)`).
+
+### Per build
+
+```sh
+./deploy.sh --identity "Developer ID Application: <Name> (<Team ID>)" --notarize PVA-notary
+```
+
+The same two values can come from the environment, which is also how
+`deploy-all.sh` (via its own `--identity`/`--notarize` flags, forwarded to
+the macOS targets only) and the docs `scripts/release.py` pick them up:
+
+```sh
+PVA_SIGN_IDENTITY="Developer ID Application: <Name> (<Team ID>)" \
+PVA_NOTARY_PROFILE=PVA-notary ./deploy-all.sh --out desktop
+```
+
+Flags override the environment. Nothing is Developer-ID-signed or
+notarized unless it is configured explicitly.
+
+### What the phases do
+
+- **Preflight** checks that the identity is in the keychain, that
+  `notarytool` and `stapler` exist, and that the keychain profile
+  authenticates, so a typo fails in seconds rather than after the build
+  (`--dry-run` skips these checks).
+- **Build** exports `PVA_SIGN_IDENTITY` to `deploy/pva.spec`, which makes
+  PyInstaller sign every collected binary and the bundle with the
+  Developer ID, the hardened runtime, `deploy/entitlements.plist` and a
+  secure timestamp (an ad-hoc signature is rejected by the notary
+  service). A bundle-sign failure is fatal
+  (`PYINSTALLER_STRICT_BUNDLE_CODESIGN_ERROR=1`).
+- **Sign** re-signs the bundled ffmpeg and then the app with a timestamp,
+  and verifies the result.
+- **Smoke test** launches the signed, hardened app, so entitlement
+  problems surface locally before anything is uploaded.
+- **Notarize** zips the app, submits it, waits for the verdict, staples
+  the ticket to the app, and requires `spctl` to report
+  `source=Notarized Developer ID`. `--no-dmg` stops here.
+- **DMG** is built from the stapled app, signed, submitted, and stapled
+  the same way. The notary output of each submission is kept in
+  `build/notary-<name>.log`.
+
+The policy is fail-closed: a Developer ID identity without `--notarize`,
+or `--notarize` with the ad-hoc identity, is an argument error before
+anything is built, and a submission whose status is not `Accepted` prints
+Apple's log and aborts the run.
+
+### Verifying a build by hand
+
+```sh
+codesign --verify --deep --strict --verbose=2 pva-deploy/<arch>-<variant>/dist/PVA.app
+spctl --assess --type execute --verbose=2 pva-deploy/<arch>-<variant>/dist/PVA.app
+spctl --assess --type install --verbose=2 pva-deploy/<arch>-<variant>/dist/PVA-*.dmg
+xcrun stapler validate pva-deploy/<arch>-<variant>/dist/PVA-*.dmg
+```
+
+Both `spctl` lines should end with `source=Notarized Developer ID`.
+
+### Ad-hoc builds
+
+`--identity -` (the default when nothing is configured) signs ad-hoc with
+the hardened runtime and skips notarization. Gatekeeper refuses to open
+such an app by double-click, and `spctl --assess` reports it as rejected
+(expected). On the machine you install it on:
 
 1. Mount the DMG and drag `PVA.app` to `/Applications`.
-2. In Finder, **right-click** (or Control-click) `PVA.app` and choose
-   **Open**.
-3. Confirm in the dialog that appears. This is a one-time step; after
-   the first approved launch, double-clicking works normally.
-
-`spctl --assess --type execute pva-deploy/<arch>-<variant>/dist/PVA.app` will report the
-app as rejected -- that is expected for an ad-hoc build and is
-informational only. This applies equally to an Intel (`x86_64`) DMG
-built via Rosetta: the same right-click > Open, once.
-
-Notarization and a real Developer ID are out of scope for now; pass
-`--identity "<Team ID>"` once one is available.
+2. Try to open `PVA.app` once; macOS blocks it.
+3. On macOS 15 and later, open System Settings > Privacy & Security,
+   scroll to the message about PVA, and click **Open Anyway**. (On macOS
+   12-14, right-click > Open also works.) This is a one-time step.
 
 ## File associations
 
@@ -318,12 +395,14 @@ overlap with the rest of the bundle). The launcher itself lands
 directly under `sys._MEIPASS` (a macOS `.app`'s
 `Contents/Frameworks`, a Linux onedir build's `_internal`), where
 `find_ffmpeg`'s `bundled_ffmpeg()` resolves it
-first, ahead of `imageio-ffmpeg` and `PATH`. The Sign phase codesigns
+first, ahead of `imageio-ffmpeg` and `PATH`. The Sign phase re-signs
 this nested executable (`Contents/Frameworks/ffmpeg`) with the app's
-entitlements before signing the `.app` itself (hardened-runtime
-library validation would otherwise reject the ad-hoc-signed libav*
-libraries it loads), and the Smoke test phase (`deploy/pva_entry.py`)
-resolves it through `find_ffmpeg`, asserts it lands under
+entitlements and a timestamp before signing the `.app` itself
+(hardened-runtime library validation would otherwise reject libav*
+libraries signed with a different identity; given a Developer ID,
+PyInstaller signs every collected binary with it), and the Smoke test
+phase (`deploy/pva_entry.py`) resolves it through `find_ffmpeg`,
+asserts it lands under
 `sys._MEIPASS`, and runs `ffmpeg -version`, checking the reported
 build lacks `--enable-gpl` and carries `--enable-libopenh264`,
 printing `PVA_SMOKE_FFMPEG <path>` on success.
@@ -366,6 +445,6 @@ and exits 1 if any target failed.
 runs `deploy.sh --env-only` for each selected macOS target and stops,
 useful for warming the selected macOS conda envs ahead of a real run.
 `--out`, `--no-smoke`, and `--clean` forward to every target;
-`--skip-env` forwards to the macOS ones only (there is no
-equivalent concept for the Dockerized Linux builds). See
+`--skip-env`, `--identity`, and `--notarize` forward to the macOS ones
+only (there is no equivalent concept for the Dockerized Linux builds). See
 `./deploy-all.sh --help` for the full flag list.

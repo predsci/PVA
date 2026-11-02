@@ -16,7 +16,8 @@ name; a missing entry is dimensionless).
   `MeshDataset`; a `MeshDataset` promotes to itself.
 - :func:`from_mesh` **demotes** a `MeshDataset` back to the best-match
   array-family payload (SCHEMA § Mesh Filters demotion rules) --
-  cell data is always dropped (documented loss).
+  cell data is always dropped (documented loss); ragged polylines are
+  NaN-padded to the longest line.
 - :func:`to_cartesian` / :func:`to_spherical` are the node-internal
   ``space`` round trip the Mesh Filters family uses for geometry that
   is only meaningful in physical (Cartesian) space (warp, glyphs,
@@ -539,10 +540,14 @@ def _points_only_stack(ds: MeshDataset) -> StackDataset:
     )
 
 
-def _try_fieldlines(ds: MeshDataset) -> FieldLines | None:
-    """Reconstruct `FieldLines` from a PolyData's ``lines`` connectivity
-    when every line has the same point count; ``None`` otherwise (the
-    caller falls back to a plain 1-D stack)."""
+def _fieldlines_from_polylines(ds: MeshDataset) -> FieldLines | None:
+    """Reconstruct `FieldLines` from a PolyData's ``lines`` connectivity.
+
+    Lines of different lengths are NaN-padded to the longest one (each
+    line's points fill its leading slots, so every row has a finite
+    prefix followed by a NaN tail; a zero-length cell is an all-NaN
+    row). Integer and boolean point arrays are cast to float64 so the
+    padding can be NaN. ``None`` only when the mesh has no line cells."""
     mesh = ds.mesh
     conn = np.asarray(mesh.lines)
     line_indices: list[np.ndarray] = []
@@ -554,22 +559,33 @@ def _try_fieldlines(ds: MeshDataset) -> FieldLines | None:
         idx += n
     if not line_indices:
         return None
-    lengths = {ix.size for ix in line_indices}
-    if len(lengths) != 1 or lengths == {0}:
-        return None
-    idx_arr = np.stack(line_indices, axis=0)  # (M, N)
+    n_lines = len(line_indices)
+    lengths = np.array([ix.size for ix in line_indices], dtype=np.int64)
+    width = max(1, int(lengths.max()))
+    flat = np.concatenate(line_indices).astype(np.int64)
+    rows = np.repeat(np.arange(n_lines), lengths)
+    cols = np.arange(flat.size) - np.repeat(np.cumsum(lengths) - lengths, lengths)
     pts = np.asarray(mesh.points)
-    r = pts[idx_arr, 0]
-    t = pts[idx_arr, 1]
-    p = pts[idx_arr, 2]
+
+    def _padded(source: np.ndarray) -> np.ndarray:
+        src = np.asarray(source)
+        if not np.issubdtype(src.dtype, np.floating):
+            src = src.astype(np.float64)
+        out = np.full((n_lines, width), np.nan, dtype=src.dtype)
+        out[rows, cols] = src[flat]
+        return out
+
+    r = _padded(pts[:, 0])
+    t = _padded(pts[:, 1])
+    p = _padded(pts[:, 2])
     values: dict[str, u.Quantity] = {}
     for name in mesh.point_data:
         arr = np.asarray(mesh.point_data[name])
         unit = ds.units.get(name, u.dimensionless_unscaled)
         ncomp = _ncomp(arr)
         for i, comp_name in enumerate(expand_array_name(name, ncomp)):
-            comp_arr = arr[idx_arr] if ncomp == 1 else arr[idx_arr, i]
-            values[comp_name] = u.Quantity(comp_arr, unit)
+            comp = arr if ncomp == 1 else arr[:, i]
+            values[comp_name] = u.Quantity(_padded(comp), unit)
     return FieldLines(
         u.Quantity(r, u.R_sun), u.Quantity(t, u.rad), u.Quantity(p, u.rad), values
     )
@@ -589,7 +605,7 @@ def _demote_polydata(ds: MeshDataset) -> StackDataset:
             faces=np.asarray(mesh.faces, dtype=np.int64),
         )
     if mesh.n_lines > 0:
-        fieldlines = _try_fieldlines(ds)
+        fieldlines = _fieldlines_from_polylines(ds)
         if fieldlines is not None:
             return fieldlines
     return _points_only_stack(ds)

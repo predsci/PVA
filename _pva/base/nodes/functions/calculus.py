@@ -697,7 +697,10 @@ class NullPointsNode(_VectorAlgebraBase):
     Parnell 2007, ``base/nullpoints.py``): a vectorized sign-change
     filter over every cell, a bilinear face-curve existence test per
     candidate cell, and Newton refinement on the trilinear
-    interpolant.
+    interpolant.  The method is the trilinear null-point finder of
+    Haynes & Parnell 2007 as implemented in PlasmaPy's
+    ``plasmapy.analysis.nullpoint``, written independently here without
+    that dependency.
 
     The output is a point cloud (``dataset(mesh)``, one point per
     null) carrying six point arrays, in this order (Plot colors by the

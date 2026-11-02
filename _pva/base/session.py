@@ -8,7 +8,7 @@ hand-editable.
 
 Document structure (top-level key order is canonical)::
 
-    version: 1.10.0
+    version: 1.11.0
     nodes:            # sorted by id
       - id: 3
         type: File            # registered type name
@@ -215,6 +215,7 @@ LEGACY_TYPES: dict[str, tuple[str, dict[str, Any]]] = {
     "Trace Forward": ("Trace Domain", {"direction": "forward"}),
     "Trace Backward": ("Trace Domain", {"direction": "backward"}),
     "Trace Forward & Backward": ("Trace Domain", {"direction": "both"}),
+    "Time Along Lines": ("Flow Along Lines", {}),
 }
 
 
@@ -1536,9 +1537,11 @@ def restore_exposed(node: Node, saved: Any, node_id: Any) -> None:
     ------
     SessionError
         If ``saved`` is not a list of strings, or any name is neither a
-        member of ``node``'s catalog nor one of its quiet ports
-        (SCHEMA: an old ``.pyv`` whose edge targets a now-unexposed
-        catalog port is refused, not silently migrated).
+        member of ``node``'s catalog nor one of its quiet ports after
+        :meth:`~_pva.base.nodes.abc.Node.legacy_port` translation (an
+        aliased name is translated, an unknown one is refused; an old
+        ``.pyv`` whose edge targets a now-unexposed catalog port is
+        refused, not silently migrated).
     """
     if saved is None:
         return
@@ -1549,6 +1552,7 @@ def restore_exposed(node: Node, saved: Any, node_id: Any) -> None:
     catalog = node.port_catalog()
     quiet = node.quiet_ports()
     for name in saved:
+        name = node.legacy_port(name)
         if name not in catalog and name not in quiet:
             raise SessionError(
                 f"node {node_id}: unknown port {name!r} "
@@ -1835,6 +1839,7 @@ def _restore_edge(graph: Graph, entry: Any) -> DataEdge:
             f"{label}: 'route' must be a list of [x, y] pairs; got {route!r}"
         )
     try:
+        port = graph.node(dst).legacy_port(port)
         edge = graph.connect(src, dst, port, component, src_port=src_port)
     except ValidationError as exc:
         raise SessionError(f"{label} could not be restored: {exc}") from exc

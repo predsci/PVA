@@ -60,6 +60,7 @@ from .notes import Note, NoteHost, NoteHostKind
 from .nodes import accumulator as _accumulator
 from .nodes import constructors as _constructors
 from .nodes import fields as _fields
+from .nodes import flow_along_lines as _flow_along_lines
 from .nodes import functions as _functions
 from .nodes import generators as _generators
 from .nodes import holders as _holders

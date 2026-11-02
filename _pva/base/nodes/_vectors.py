@@ -7,7 +7,7 @@ recurring VECTOR shape instead of two hand-kept copies:
 
 - :data:`_POSITION_VECTOR` -- a pickable r/θ/φ position (a shape's
   ``center`` / ``pointa`` / ``start`` / ``observer``; a mesh filter's
-  ``origin`` / ``low_point`` / ``high_point`` / ``source_center``).
+  ``origin`` / ``low_point`` / ``high_point``).
 - :data:`_DIRECTION_VECTOR` -- a plain Cartesian x/y/z direction/normal
   (Shapes only -- always Cartesian-labeled, unlike a mesh filter's own
   axes-agnostic ``normal``/``direction``).
