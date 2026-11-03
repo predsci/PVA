@@ -108,6 +108,15 @@ class TestKindValidation:
 # ---------------------------------------------------------------------------
 
 
+class TestDoc:
+    def test_doc_defaults_to_empty(self):
+        assert Parameter("n", ParamKind.INT, 5).doc == ""
+
+    def test_doc_round_trips_the_kwarg(self):
+        p = Parameter("n", ParamKind.INT, 5, doc="How many.")
+        assert p.doc == "How many."
+
+
 class TestRangeShape:
     def test_range_is_inclusive_pair(self):
         p = Parameter("window", ParamKind.RANGE, (1, 5))

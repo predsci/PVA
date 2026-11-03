@@ -155,7 +155,13 @@ __all__ = [
     "CANVAS_COLORS",
     "APP",
     "canvas_font",
+    "ui_font",
     "monospace_font",
+    "font_scale",
+    "nudge_font_scale",
+    "FONT_SCALE_MIN",
+    "FONT_SCALE_MAX",
+    "FONT_SCALE_STEP",
     "bold_variant",
     "shadow_margin",
     "paint_card_glow",
@@ -882,6 +888,18 @@ FONTS: dict[str, object] = {
     "family": "Roboto Condensed",
     #: The app-wide font point size; ``0`` leaves the platform default.
     "base_size": 0,
+    #: The UI font scale (SCHEMA § Global settings, Style -- Fonts): a
+    #: multiplier on every *widget* font size this module hands out --
+    #: the application font (``base_size`` or the platform default,
+    #: :func:`apply_chrome`), the pane headers / parameter labels /
+    #: captions (:func:`ui_font`), the terminal and value tables
+    #: (:func:`monospace_font`) and the chrome's px sizes
+    #: (``error_label_size`` / ``keycap_size``, :func:`chrome_tokens`)
+    #: -- but never a canvas item's (node cards, notes: zoom the canvas
+    #: instead; :func:`canvas_font`).  View ▸ Font Size and Settings ▸
+    #: Style ▸ Fonts edit it; read through :func:`font_scale`, which
+    #: clamps it to ``FONT_SCALE_MIN``..``FONT_SCALE_MAX``.
+    "scale": 1.0,
     #: A sticky note's title band point size / bold flag (SCHEMA,
     #: "Notes"); ``0`` leaves the platform default.
     "sticky_title_size": 0,
@@ -1123,6 +1141,30 @@ _FONT_ROLES: dict[str, tuple[str, str | None]] = {
 }
 
 
+#: ``FONTS["scale"]``'s clamp range and the View ▸ Font Size step
+#: (:func:`font_scale`, :func:`nudge_font_scale`).
+FONT_SCALE_MIN = 0.5
+FONT_SCALE_MAX = 3.0
+FONT_SCALE_STEP = 0.1
+
+#: The :data:`_FONT_ROLES` that dress Qt widgets rather than canvas
+#: items -- the roles :func:`ui_font` serves (and scales).
+_UI_FONT_ROLES: frozenset[str] = frozenset({"header", "param_label", "caption"})
+
+
+def font_scale() -> float:
+    """The live UI font scale (``FONTS["scale"]``), clamped to
+    ``FONT_SCALE_MIN``..``FONT_SCALE_MAX``; a non-numeric or non-finite
+    value (a hand-edited stylesheet) counts as ``1.0``."""
+    try:
+        scale = float(FONTS["scale"])  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(scale):
+        return 1.0
+    return min(max(scale, FONT_SCALE_MIN), FONT_SCALE_MAX)
+
+
 def canvas_font(role: str) -> QFont:
     """A canvas item :class:`QFont` for one role.
 
@@ -1142,13 +1184,48 @@ def canvas_font(role: str) -> QFont:
         On an unknown role.
 
     A size of ``0`` (``title``'s default) leaves the platform default
-    point size untouched.
+    point size untouched -- the application font's *unscaled* size:
+    :func:`apply_chrome` multiplies the application font by
+    ``FONTS["scale"]`` for the widgets, and a canvas item divides it
+    back out (the canvas has its own zoom; see :func:`ui_font` for the
+    widget roles that do scale).
     """
     size_key, bold_key = _FONT_ROLES[role]
     font = QFont()
     size = float(FONTS[size_key])  # type: ignore[arg-type]
     if size:
         font.setPointSizeF(size)
+    else:
+        scale = font_scale()
+        if scale != 1.0 and font.pointSizeF() > 0:
+            font.setPointSizeF(font.pointSizeF() / scale)
+    if bold_key is not None:
+        font.setBold(bool(FONTS[bold_key]))
+    return font
+
+
+def ui_font(role: str) -> QFont:
+    """A widget :class:`QFont` for one role: :func:`canvas_font`'s size
+    for ``role`` times :func:`font_scale` -- the pane title bars and
+    the main window's tab-group labels (``'header'``), the parameter
+    pane's row and group titles (``'param_label'``), and the captions
+    under them (``'caption'``, the one role shared with canvas items,
+    which keep :func:`canvas_font`'s unscaled size).  A role size of
+    ``0`` leaves the (already scaled) application font's point size
+    untouched.
+
+    Raises
+    ------
+    KeyError
+        On a role outside the widget roles (``_UI_FONT_ROLES``).
+    """
+    if role not in _UI_FONT_ROLES:
+        raise KeyError(role)
+    size_key, bold_key = _FONT_ROLES[role]
+    font = QFont()
+    size = float(FONTS[size_key])  # type: ignore[arg-type]
+    if size:
+        font.setPointSizeF(size * font_scale())
     if bold_key is not None:
         font.setBold(bool(FONTS[bold_key]))
     return font
@@ -1170,12 +1247,14 @@ def monospace_font() -> QFont:
     ``FONTS["terminal_family"]``/``["terminal_size"]`` -- shared by the
     terminal pane (``views/panes.py``'s ``_terminal_font``, now a
     one-line delegate to this) and the dataset value table's cell font
-    (``views/table_view.py``)."""
+    (``views/table_view.py``).  ``terminal_size`` is multiplied by the
+    UI font scale (:func:`font_scale`); ``0`` inherits the application
+    font, which :func:`apply_chrome` has already scaled."""
     font = QFont(str(FONTS["terminal_family"]))
     font.setStyleHint(QFont.StyleHint.Monospace)
     size = float(FONTS["terminal_size"])  # type: ignore[arg-type]
     if size:
-        font.setPointSizeF(size)
+        font.setPointSizeF(size * font_scale())
     return font
 
 
@@ -1765,8 +1844,13 @@ def chrome_tokens() -> dict[str, str]:
     tokens["severity_warning"] = SEVERITY_COLORS["warning"]
     tokens["severity_error"] = SEVERITY_COLORS["error"]
     tokens["derived_text"] = CANVAS_COLORS["derived_text"]
-    tokens["error_label_size"] = f"{int(FONTS['error_label_size'])}px"  # type: ignore[arg-type]
-    tokens["keycap_size"] = f"{int(FONTS['keycap_size'])}px"  # type: ignore[arg-type]
+    scale = font_scale()
+    tokens["error_label_size"] = (
+        f"{int(round(float(FONTS['error_label_size']) * scale))}px"  # type: ignore[arg-type]
+    )
+    tokens["keycap_size"] = (
+        f"{int(round(float(FONTS['keycap_size']) * scale))}px"  # type: ignore[arg-type]
+    )
     for key in _METRIC_QSS_TOKENS:
         tokens[key] = f"{int(METRICS[key])}px"
     tokens["unread_badge_radius"] = f"{int(METRICS['unread_badge_diameter']) // 2}px"
@@ -1860,6 +1944,11 @@ class _FontState:
     need ``global`` to flip, ruff PLW0603)."""
 
     families: tuple[str, ...] | None = None
+    #: The platform default application font, captured by
+    #: :func:`apply_chrome` the first time it runs (before it ever sets
+    #: one) -- what a blank ``FONTS["family"]`` / ``base_size`` of 0
+    #: means, and the base the UI font scale multiplies.
+    platform_font: QFont | None = None
 
 
 _font_state = _FontState()
@@ -1917,7 +2006,13 @@ def apply_chrome(app: QApplication) -> None:
     default-constructed :class:`QFont` (canvas items, panes, splash)
     picks it up; a blank ``family`` leaves the platform default, and an
     unavailable, non-blank ``family`` warns once and leaves the
-    platform font untouched.  The terminal pane always builds its own
+    platform font untouched.  The application font's point size is
+    then multiplied by the UI font scale (``FONTS["scale"]``,
+    :func:`font_scale`): the platform default (captured on the first
+    call, ``_FontState.platform_font``) or ``base_size`` times the
+    scale, re-applied in place on every later call (``views/
+    style_refresh.py``), so a View ▸ Font Size step reaches every
+    widget without a restart.  The terminal pane always builds its own
     font from ``FONTS["terminal_family"]``, independent of this.  Call
     once at startup, right after :func:`load_stylesheet` and before any
     widget is built, so every widget -- including popups such as the
@@ -1930,20 +2025,27 @@ def apply_chrome(app: QApplication) -> None:
     app.setStyleSheet(chrome_qss())
     MenuCorners.install(app)
     load_app_fonts()
+    if _font_state.platform_font is None:
+        _font_state.platform_font = QFont(app.font())
     family = str(FONTS["family"]).strip()
-    if not family:
-        return
-    if family not in QFontDatabase.families():
+    base_size = float(FONTS["base_size"])  # type: ignore[arg-type]
+    scale = font_scale()
+    if family and family not in QFontDatabase.families():
         warnings.warn(
             f"font family {family!r} (FONTS['family']) is not available; "
             "leaving the platform default font",
             stacklevel=2,
         )
+        family = ""
+    if not family and base_size <= 0 and scale == 1.0:
+        # Nothing to apply -- but a previous scaled apply must not linger.
+        if app.font() != _font_state.platform_font:
+            app.setFont(_font_state.platform_font)
         return
-    font = QFont(family)
-    base_size = float(FONTS["base_size"])  # type: ignore[arg-type]
-    if base_size > 0:
-        font.setPointSizeF(base_size)
+    font = QFont(family) if family else QFont(_font_state.platform_font)
+    unscaled = base_size if base_size > 0 else float(font.pointSizeF())
+    if base_size > 0 or (scale != 1.0 and unscaled > 0):
+        font.setPointSizeF(unscaled * scale)
     app.setFont(font)
 
 
@@ -2429,6 +2531,26 @@ def save_stylesheet(path: PathLike | None = None) -> Path | None:
     anyway).
     """
     return write_default_stylesheet(path, overwrite=True)
+
+
+def nudge_font_scale(delta: float | None) -> float:
+    """Step the UI font scale (``FONTS["scale"]``) by ``delta`` --
+    ``None`` resets it to the shipped default -- snapped to the
+    ``FONT_SCALE_STEP`` grid and clamped to ``FONT_SCALE_MIN``..
+    ``FONT_SCALE_MAX``, written through :func:`set_style_value` and
+    persisted with :func:`save_stylesheet`: View ▸ Font Size's Larger /
+    Smaller / Reset (``views/view_menu.py``).  Returns the new scale;
+    the caller pushes it into the live window
+    (:func:`~_pva.views.style_refresh.refresh_style`)."""
+    if delta is None:
+        scale = float(style_default("fonts", "scale"))  # type: ignore[arg-type]
+    else:
+        scale = font_scale() + float(delta)
+    scale = min(max(scale, FONT_SCALE_MIN), FONT_SCALE_MAX)
+    scale = round(round(scale / FONT_SCALE_STEP) * FONT_SCALE_STEP, 2)
+    set_style_value("fonts", "scale", scale)
+    save_stylesheet()
+    return scale
 
 
 def style_default_diff() -> list[tuple[str, str, object]]:

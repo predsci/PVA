@@ -21,7 +21,15 @@ class FakeViewport:
 
     def __init__(self, fail: bool = False) -> None:
         self.calls: list[tuple[Path, int | None, bool | None]] = []
+        self.html_calls: list[tuple[Path, str | None]] = []
         self.fail = fail
+
+    def export_html(self, path: Path, *, title: str | None = None) -> Path:
+        self.html_calls.append((Path(path), title))
+        if self.fail:
+            raise RuntimeError("boom")
+        Path(path).write_text("<html>fake</html>")
+        return Path(path)
 
     def screenshot(
         self,
@@ -72,6 +80,7 @@ class TestMenuShape:
         assert labels == [
             "Screenshot",
             "Screenshot As…",
+            "Save as HTML…",
             "Animate…",
             "Media Folder",
         ]
@@ -393,3 +402,136 @@ class TestCameraViewsForwarding:
             _log=lambda *a: None,
         )
         assert ExportMenu.for_window(window)._camera_views is None
+
+
+class TestSaveHtmlAs:
+    def test_dialog_path_written_with_html_default_and_logged(
+        self, offscreen_qapp, tmp_path, monkeypatch
+    ):
+        from _pva.views import capture_ui as capture_ui_mod
+
+        settings = _settings_with_dir(tmp_path)
+        viewport = FakeViewport()
+        logs: list[tuple[str, str, bool]] = []
+        menu = _menu(
+            viewport=viewport, settings=settings, log=lambda *a: logs.append(a)
+        )
+        seen: list[tuple[str, str, str]] = []
+        chosen = tmp_path / "scene.html"
+
+        def fake_get_save_file_name(parent, caption, start_path, filter_str):
+            seen.append((caption, start_path, filter_str))
+            return str(chosen), filter_str
+
+        monkeypatch.setattr(
+            capture_ui_mod.QFileDialog, "getSaveFileName", fake_get_save_file_name
+        )
+
+        result = menu.save_html_as()
+
+        assert result == chosen
+        assert chosen.exists()
+        # No graph wired in: an untitled page.
+        assert viewport.html_calls == [(chosen, None)]
+        caption, start_path, filter_str = seen[0]
+        assert caption == "Save as HTML"
+        assert start_path.startswith(str(tmp_path))
+        assert start_path.endswith(".html")
+        assert "*.html" in filter_str
+        assert logs == [("capture", f"saved {chosen}", True)]
+
+    def test_cancel_is_silent(self, offscreen_qapp, tmp_path, monkeypatch):
+        from _pva.views import capture_ui as capture_ui_mod
+
+        viewport = FakeViewport()
+        logs: list[tuple[str, str, bool]] = []
+        menu = _menu(
+            viewport=viewport,
+            settings=_settings_with_dir(tmp_path),
+            log=lambda *a: logs.append(a),
+        )
+        monkeypatch.setattr(
+            capture_ui_mod.QFileDialog, "getSaveFileName", lambda *a, **k: ("", "")
+        )
+
+        assert menu.save_html_as() is None
+        assert logs == []
+        assert viewport.html_calls == []
+
+    def test_missing_viewport_never_opens_dialog(self, offscreen_qapp, monkeypatch):
+        from _pva.views import capture_ui as capture_ui_mod
+
+        logs: list[tuple[str, str, bool]] = []
+        menu = _menu(
+            pid=None, viewport=None, main_pid=None, log=lambda *a: logs.append(a)
+        )
+
+        def fail_if_called(*_a, **_k):
+            pytest.fail("dialog must not open with no resolvable viewport")
+
+        monkeypatch.setattr(
+            capture_ui_mod.QFileDialog, "getSaveFileName", fail_if_called
+        )
+
+        assert menu.save_html_as() is None
+        assert logs == [("capture", "no Plotter to export", False)]
+
+    def test_failed_export_logs_and_returns_none(
+        self, offscreen_qapp, tmp_path, monkeypatch
+    ):
+        from _pva.views import capture_ui as capture_ui_mod
+
+        viewport = FakeViewport(fail=True)
+        logs: list[tuple[str, str, bool]] = []
+        menu = _menu(
+            viewport=viewport,
+            settings=_settings_with_dir(tmp_path),
+            log=lambda *a: logs.append(a),
+        )
+        chosen = tmp_path / "scene.html"
+        monkeypatch.setattr(
+            capture_ui_mod.QFileDialog,
+            "getSaveFileName",
+            lambda *a, **k: (str(chosen), ""),
+        )
+
+        assert menu.save_html_as() is None
+        assert not chosen.exists()
+        assert logs == [("capture", "HTML export failed: boom", False)]
+
+    def test_page_title_is_the_plotter_node_title(
+        self, offscreen_qapp, tmp_path, monkeypatch
+    ):
+        from PySide6.QtWidgets import QWidget
+
+        from _pva.views import capture_ui as capture_ui_mod
+
+        class _Node:
+            title = "Main Plotter"
+
+        class _Base:
+            def node(self, pid):
+                assert pid == 1
+                return _Node()
+
+        class _Graph:
+            base = _Base()
+
+        viewport = FakeViewport()
+        menu = ExportMenu(
+            QWidget(),
+            current_plotter_id=lambda: 1,
+            viewport_for_plotter=lambda _pid: viewport,
+            main_plotter_id=lambda: None,
+            settings=_settings_with_dir(tmp_path),
+            graph_model=_Graph,
+        )
+        chosen = tmp_path / "scene.html"
+        monkeypatch.setattr(
+            capture_ui_mod.QFileDialog,
+            "getSaveFileName",
+            lambda *a, **k: (str(chosen), ""),
+        )
+
+        assert menu.save_html_as() == chosen
+        assert viewport.html_calls == [(chosen, "Main Plotter")]

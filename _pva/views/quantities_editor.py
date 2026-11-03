@@ -48,7 +48,7 @@ from superqt import QSearchableComboBox
 from ..base.errors import ValidationError
 from ..models.params import FieldSpec, ParameterSetModel, ParamRow
 from .checkable_combo import CheckableComboBox
-from .style import APP, METRICS, canvas_font, compact_combo
+from .style import APP, METRICS, compact_combo, ui_font
 
 __all__ = ["make_quantities_editor"]
 
@@ -190,7 +190,7 @@ def make_quantities_editor(
         card = _QuantityCard(container)
         title = QLabel(entry_name, card)
         title.setProperty("role", "param_card_title")
-        title.setFont(canvas_font("caption"))
+        title.setFont(ui_font("caption"))
         card.body.addWidget(title)
         record = _CardRecord(entry_name, card)
         for spec in state["fields"]:
@@ -406,7 +406,7 @@ def _make_fixed_editor(
                 holder = _QuantityCard(container)
                 title = QLabel(str(entry_name), holder)
                 title.setProperty("role", "param_card_title")
-                title.setFont(canvas_font("caption"))
+                title.setFont(ui_font("caption"))
                 holder.body.addWidget(title)
                 for spec in state["fields"]:
                     line = QHBoxLayout()

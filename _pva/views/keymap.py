@@ -344,6 +344,11 @@ bind("view.zoom_in", "Ctrl+=")
 bind("view.zoom_out", "Ctrl+-")
 bind("view.fit_all", "Ctrl+Shift+-")
 bind("view.fit_selection", "Ctrl+Shift+=")
+# View ▸ Font Size (SCHEMA § Global settings, Style -- Fonts): the canvas
+# zoom chords with Alt/Option added; Reset has no chord (menu only).
+# One spelling per physical chord, as above.
+bind("view.font_larger", "Ctrl+Alt+=")
+bind("view.font_smaller", "Ctrl+Alt+-")
 bind("graph.optimize_layout", "Ctrl+Shift+L")
 # GroupsMenu's own "Save Group…" action only, and the File menu's own
 # "Save as Template…" and "Reload Session" -- neither has a context-menu twin.
@@ -358,7 +363,7 @@ bind("macro.edit", "Ctrl+Shift+M")
 # -- Nodes-menu node types ----------------------------------------------------
 #
 # No digits; none collide with the existing set (K, ⇧K, G, ⇧G, R, ⇧R, T, L,
-# P, ⇧C, ⇧N, ⇧P, ⌥⇧P, D, ⇧D, A, ⇧H, ⌥G, ⌥S, ⌥R, comma, brackets,
+# P, ⇧C, ⇧N, ⇧P, ⌥⇧P, D, ⇧D, A, ⇧H, ⌥G, ⌥S, ⌥R, ⌥=, ⌥-, comma, brackets,
 # Return/Enter, Backspace, F, ⇧O, Delete, Preferences, M, ⇧M, the
 # ⌘/⇧⌘ arrow nudge chords, the ⌥ arrow port-side chords).
 # Z/⇧Z are free too (Undo/Redo, bound above via StandardKey only).
@@ -442,6 +447,8 @@ COMMAND_LABELS: dict[str, tuple[str, str]] = {
     "view.zoom_out": ("Canvas", "Zoom Out"),
     "view.fit_selection": ("Canvas", "Fit Canvas to Selection"),
     "view.fit_all": ("Canvas", "Fit Canvas to Graph"),
+    "view.font_larger": ("Canvas", "Larger UI Font"),
+    "view.font_smaller": ("Canvas", "Smaller UI Font"),
     "capture.viewport": ("Export", "Screenshot"),
     "capture.viewport_as": ("Export", "Screenshot As…"),
     "capture.animate": ("Export", "Animate…"),

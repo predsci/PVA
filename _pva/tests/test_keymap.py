@@ -436,3 +436,17 @@ class TestConnectMenuShortcut:
         message = reserved_macro_keys("Ctrl+Shift+K")
         assert message is not None
         assert "Connect Menu" in message
+
+
+class TestFontSizeCommands:
+    def test_font_size_commands_bound_without_digits(self):
+        larger = [s.toString() for s in keymap.key_sequences("view.font_larger")]
+        smaller = [s.toString() for s in keymap.key_sequences("view.font_smaller")]
+        assert larger == ["Ctrl+Alt+="]
+        assert smaller == ["Ctrl+Alt+-"]
+        assert keymap.COMMAND_LABELS["view.font_larger"] == ("Canvas", "Larger UI Font")
+        assert keymap.COMMAND_LABELS["view.font_smaller"] == (
+            "Canvas",
+            "Smaller UI Font",
+        )
+        assert not any(seq[-1].isdigit() for seq in (*larger, *smaller))

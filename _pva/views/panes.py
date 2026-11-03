@@ -92,10 +92,10 @@ from .style import (
     SEVERITY_COLORS,
     apply_form_spacing,
     apply_pane_margins,
-    canvas_font,
     compact_combo,
     icon_glyph,
     monospace_font,
+    ui_font,
 )
 
 if TYPE_CHECKING:
@@ -243,7 +243,7 @@ class PaneHeader(QWidget):
         self.setProperty("role", "pane_header")
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self._label = QLabel(text, self)
-        self._label.setFont(canvas_font("header"))
+        self._label.setFont(ui_font("header"))
         pad = int(METRICS["pane_header_pad"])
         layout = QHBoxLayout(self)
         layout.setContentsMargins(pad, 0, pad, 0)
@@ -329,10 +329,10 @@ class PaneHeader(QWidget):
         return self._label.text()
 
     def refresh_style(self) -> None:
-        """Re-apply the header font (``canvas_font('header')``) and
+        """Re-apply the header font (``ui_font('header')``) and
         inset (``METRICS['pane_header_pad']``) after a live Style-page
         edit (``views/style_refresh.py``)."""
-        self._label.setFont(canvas_font("header"))
+        self._label.setFont(ui_font("header"))
         pad = int(METRICS["pane_header_pad"])
         self.layout().setContentsMargins(pad, 0, pad, 0)
 
@@ -853,7 +853,7 @@ class ParameterPane(QWidget):
         if quiet_groups:
             heading = QLabel("Optional ports", content)
             heading.setProperty("role", "muted")
-            heading.setFont(canvas_font("caption"))
+            heading.setFont(ui_font("caption"))
             outer.addWidget(heading)
             quiet_cards = QVBoxLayout()
             quiet_cards.setSpacing(int(METRICS["param_card_gap"]))
@@ -980,11 +980,11 @@ class ParameterPane(QWidget):
         header = QHBoxLayout()
         title = QLabel(f"{group.label} ({labels})" if labels else group.label, card)
         title.setProperty("role", "param_card_title")
-        title.setFont(canvas_font("param_label"))
+        title.setFont(ui_font("param_label"))
         header.addWidget(title, 1)
         caption_text = _group_caption(group)
         caption = QLabel(caption_text, card)
-        caption.setFont(canvas_font("caption"))
+        caption.setFont(ui_font("caption"))
         caption.setProperty("role", "derived")
         caption.setVisible(bool(caption_text))
         header.addWidget(caption)
@@ -1023,7 +1023,7 @@ class ParameterPane(QWidget):
             card.setProperty("role", "param_port_card")
         title = QLabel(row.label, card)
         title.setProperty("role", "param_card_title")
-        title.setFont(canvas_font("param_label"))
+        title.setFont(ui_font("param_label"))
         title.setEnabled(row.enabled)
         card.body.addWidget(title)
 
@@ -1045,7 +1045,7 @@ class ParameterPane(QWidget):
         if row.kind in _AUTO_CAPTION_KINDS or group is not None:
             caption_text = _caption_for(row, group)
             auto_label = QLabel(caption_text, card)
-            auto_label.setFont(canvas_font("caption"))
+            auto_label.setFont(ui_font("caption"))
             auto_label.setProperty("role", "derived")
             auto_label.setVisible(bool(caption_text))
             trailing.addWidget(auto_label)

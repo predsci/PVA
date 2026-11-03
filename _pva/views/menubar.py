@@ -49,6 +49,7 @@ from .menus import (
 )
 from .palette import QuickAddPalette
 from .session_ui import SessionFiles
+from .style_refresh import refresh_style
 from .view_menu import ViewMenu
 from .view_recall import install_view_recall
 
@@ -172,7 +173,11 @@ def build_menus(window: PvaMainWindow) -> None:
     window.favorites_menu.templateRequested.connect(window.core.editing.add_template)
     window.favorites_menu.on_error = window._template_error
     bar.addMenu(window.favorites_menu)
-    window.view_menu = ViewMenu(window.pane_docks, window.graph_view)
+    window.view_menu = ViewMenu(
+        window.pane_docks,
+        window.graph_view,
+        on_font_scale_changed=lambda: refresh_style(window),
+    )
     bar.addMenu(window.view_menu)
     window.macros_menu = MacrosMenu.for_window(window)
     bar.addMenu(window.macros_menu)

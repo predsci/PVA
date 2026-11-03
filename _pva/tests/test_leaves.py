@@ -515,6 +515,11 @@ class TestPlotDatasetMesh:
 
 
 class TestPlotParams:
+    def test_every_declared_parameter_has_doc(self):
+        missing = [p.name for p in PlotNode().params if not p.doc]
+        assert not missing
+        assert all(len(p.doc) <= 140 for p in PlotNode().params)
+
     def test_dataid_defaults_from_value_name(self):
         spec = PlotNode().evaluate({"in": grid(name="rho", unit=u.g / u.cm**3)})
         assert spec.args["dataid"] == "rho [g / cm3]"

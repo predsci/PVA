@@ -88,6 +88,14 @@ _COLLECT_ALL_PACKAGES = [
     # non-.py data the package itself carries, same missed-data rule
     # as psi_data/cmap above.
     "imageio_ffmpeg",
+    # trame-vtk's bundled tools/static_viewer.html is the vtk.js page
+    # base/html_export.py's Save as HTML… embeds a scene into -- not
+    # .py, so the default import-graph walk would drop it (the same
+    # missed-data rule as psi_data/cmap above); trame_client is
+    # trame_vtk's import-time dependency, whose version lookup reads
+    # the package metadata collect_all() carries along (2026-10-29).
+    "trame_vtk",
+    "trame_client",
 ]
 
 datas = []

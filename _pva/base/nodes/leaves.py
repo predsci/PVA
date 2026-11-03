@@ -1077,52 +1077,104 @@ class PlotNode(Node):
             default_cmap = None
         return ParameterSet(
             (
-                Parameter("show", ParamKind.BOOL, True),
+                Parameter(
+                    "show",
+                    ParamKind.BOOL,
+                    True,
+                    doc="Shows or hides the drawing; a hidden Plot is not evaluated.",
+                ),
                 Parameter(
                     "color_by",
                     ParamKind.CHOICE,
                     "values",
                     choices=["values", "solid", "rgba"],
                     label="Color by",
+                    doc="Colors by a value array, by one solid color, or by explicit RGBA rows from the colors port.",
                 ),
-                Parameter("dataid", ParamKind.STR, ""),
+                Parameter(
+                    "dataid",
+                    ParamKind.STR,
+                    "",
+                    doc="Names the value array that colors the drawing; blank uses the first array.",
+                ),
                 Parameter(
                     "form",
                     ParamKind.CHOICE,
                     choices=list(STACK_FORMS),
                     label="Stack Form",
+                    doc="How a stack is drawn: points, connected splines, a reconstructed surface, or its own mesh faces.",
                 ),
-                Parameter("fieldlines", ParamKind.BOOL, label="Fieldlines"),
+                Parameter(
+                    "fieldlines",
+                    ParamKind.BOOL,
+                    label="Fieldlines",
+                    doc="Draws splines with the field-line renderer, which adds polarity and random coloring.",
+                ),
                 Parameter(
                     "style",
                     ParamKind.CHOICE,
                     "surface",
                     choices=list(MESH_STYLES),
                     label="Mesh Style",
+                    doc="Draws a mesh dataset as a shaded surface, a wireframe or its points.",
                 ),
-                Parameter("axis", ParamKind.INT, 0),
+                Parameter(
+                    "axis",
+                    ParamKind.INT,
+                    0,
+                    doc=(
+                        "For points and splines, the dimension along one line; for 3-D slices, "
+                        "the fixed dimension of each sheet. A traced bundle needs 1."
+                    ),
+                ),
                 Parameter(
                     "slice_type",
                     ParamKind.CHOICE,
                     "points",
                     choices=list(SLICE_TYPES),
+                    doc="Draws a 3-D grid as a point cloud, as splines along axis, or as one quad sheet per axis index.",
                 ),
-                Parameter("polarity", ParamKind.BOOL, False, label="Polarity coloring"),
-                Parameter("random", ParamKind.BOOL, False, label="Random coloring"),
+                Parameter(
+                    "polarity",
+                    ParamKind.BOOL,
+                    False,
+                    label="Polarity coloring",
+                    doc="Colors field lines with the polarity palette; needs the payload's first array to be polarity.",
+                ),
+                Parameter(
+                    "random",
+                    ParamKind.BOOL,
+                    False,
+                    label="Random coloring",
+                    doc="Gives each field line its own random hue instead of a value-based color.",
+                ),
                 Parameter(
                     "method",
                     ParamKind.CHOICE,
                     "delaunay_2d",
                     choices=list(SURFACE_METHODS),
+                    doc="Chooses how the surface form reconstructs a sheet through the points.",
                 ),
                 Parameter(
                     "cmap",
                     ParamKind.COLORMAP,
                     default_cmap,
                     label="Colormap",
+                    doc="Maps the colored array to colors; a stock name or an @name custom colormap.",
                 ),
-                Parameter("reverse", ParamKind.BOOL, False, label="Reverse colormap"),
-                Parameter("color", ParamKind.COLOR, label="Solid color"),
+                Parameter(
+                    "reverse",
+                    ParamKind.BOOL,
+                    False,
+                    label="Reverse colormap",
+                    doc="Reverses the colormap, stock or custom.",
+                ),
+                Parameter(
+                    "color",
+                    ParamKind.COLOR,
+                    label="Solid color",
+                    doc="The single color used when coloring solid, or when the payload has no value array.",
+                ),
                 Parameter(
                     "opacity",
                     ParamKind.NUMCHOICE,
@@ -1132,26 +1184,69 @@ class PlotNode(Node):
                     step=0.05,
                     choices=list(OPACITY_TRANSFER_FUNCTIONS),
                     editor="opacity_function",
+                    doc="A number from 0 to 1, a named transfer function, or an @name curve over the color range.",
                 ),
                 Parameter(
                     "blending",
                     ParamKind.CHOICE,
                     "composite",
                     choices=list(VOLUME_BLENDINGS),
+                    doc="How a volume's samples along each ray combine into one pixel.",
                 ),
-                Parameter("shade", ParamKind.BOOL, False),
-                Parameter("clim", ParamKind.RANGE, label="Color limits"),
-                Parameter("log_scale", ParamKind.BOOL, False),
-                Parameter("show_scalar_bar", ParamKind.BOOL, True),
-                Parameter("show_edges", ParamKind.BOOL, False),
                 Parameter(
-                    "line_width", ParamKind.FLOAT, minimum=0.0
-                ),  # blank
-                Parameter("render_lines_as_tubes", ParamKind.BOOL, False),
+                    "shade",
+                    ParamKind.BOOL,
+                    False,
+                    doc="Lets the volume mapper apply lighting; some blendings ignore it.",
+                ),
                 Parameter(
-                    "point_size", ParamKind.FLOAT, minimum=0.0
+                    "clim",
+                    ParamKind.RANGE,
+                    label="Color limits",
+                    doc="The data range mapped onto the colormap; blank uses the colored array's range.",
+                ),
+                Parameter(
+                    "log_scale",
+                    ParamKind.BOOL,
+                    False,
+                    doc="Maps values to colors on a logarithmic scale; values below zero map to the lowest color.",
+                ),
+                Parameter(
+                    "show_scalar_bar",
+                    ParamKind.BOOL,
+                    True,
+                    doc="Draws the color bar for the colored array.",
+                ),
+                Parameter(
+                    "show_edges",
+                    ParamKind.BOOL,
+                    False,
+                    doc="Draws the cell edges of a surface; makes the line width and tube rows apply.",
+                ),
+                Parameter(
+                    "line_width",
+                    ParamKind.FLOAT,
+                    minimum=0.0,
+                    doc="The thickness of lines; blank uses the viewport default.",
                 ),  # blank
-                Parameter("render_points_as_spheres", ParamKind.BOOL, False),
+                Parameter(
+                    "render_lines_as_tubes",
+                    ParamKind.BOOL,
+                    False,
+                    doc="Draws lines as shaded tubes whose diameter is the line width instead of flat lines.",
+                ),
+                Parameter(
+                    "point_size",
+                    ParamKind.FLOAT,
+                    minimum=0.0,
+                    doc="The size of points; blank uses the viewport default.",
+                ),  # blank
+                Parameter(
+                    "render_points_as_spheres",
+                    ParamKind.BOOL,
+                    False,
+                    doc="Draws points as shaded spheres instead of flat dots.",
+                ),
             )
         )
 

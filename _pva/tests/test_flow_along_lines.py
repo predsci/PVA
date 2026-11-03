@@ -127,27 +127,147 @@ class TestFlowAlongLines:
         np.testing.assert_array_equal(out.values["polarity"].value, -1.0)
         assert out.time.value[0] == 5.0
 
-    def test_against_stalls_after_first_sample(self, tmp_path):
-        engine = _steady_engine(tmp_path, 0.02)
-        lines = _lines([[1.1, 1.3, 1.5, 1.7, 1.9]])
-        node = _timing(duration=1.0, samples=4, flow="against")
-        out = node.evaluate({"lines": lines, "field": engine})
-        assert np.isfinite(out.r.value[0, 0])
-        assert np.isnan(out.r.value[0, 1:]).all()
-
-    def test_auto_follows_negative_mean(self, tmp_path):
+    def test_with_flow_keeps_an_outward_line(self, tmp_path):
         c = 0.02
         engine = _steady_engine(tmp_path, c)
-        lines = _lines([[1.9, 1.7, 1.5, 1.3, 1.1]])  # inward line, outward flow
-        along = _timing(duration=1.0, samples=4, flow="along")
-        out = along.evaluate({"lines": lines, "field": engine})
-        assert np.isnan(out.r.value[0, 1:]).all()
-        auto = _timing(duration=1.0, samples=4, flow="auto")
-        out = auto.evaluate({"lines": lines, "field": engine})
+        lines = _lines([[1.1, 1.3, 1.5, 1.7, 1.9]])
+        node = _timing(duration=2.0, samples=5, flow="with")
+        node.params["duration"].set_unit("h")
+        out = node.evaluate({"lines": lines, "field": engine})
+        dr = c * V_H * 2.0 / 4
+        np.testing.assert_allclose(
+            out.r.value[0], 1.1 + dr * np.arange(5), rtol=1e-5
+        )
+
+    def test_with_flow_reverses_an_inward_line(self, tmp_path):
+        c = 0.02
+        engine = _steady_engine(tmp_path, c)
+        lines = _lines(
+            [[1.9, 1.7, 1.5, 1.3, 1.1]],
+            values={
+                "w": np.array([[5.0, 4.0, 3.0, 2.0, 1.0]]) * u.dimensionless_unscaled
+            },
+            time=np.array([5.0]) * u.day,
+        )
+        node = _timing(duration=1.0, samples=4, flow="with")
+        out = node.evaluate({"lines": lines, "field": engine})
+        dr = c * V_H * 1.0 / 3
+        np.testing.assert_allclose(
+            out.r.value[0], 1.1 + dr * np.arange(4), rtol=1e-5
+        )
+        w = out.values["w"].value[0]
+        assert w[0] == pytest.approx(1.0)
+        assert (np.diff(w) > 0).all()
+        assert out.time.value[0] == 5.0
+        elapsed = _timing(duration=1.0, samples=4, flow="with", values="elapsed")
+        elapsed.params["duration"].set_unit("h")
+        out = elapsed.evaluate({"lines": lines, "field": engine})
+        np.testing.assert_allclose(
+            out.values["elapsed"].value[0], np.linspace(0, 1.0, 4), atol=1e-12
+        )
+
+    def test_with_flow_reverses_an_inward_line_with_a_repeated_point(self, tmp_path):
+        engine = _steady_engine(tmp_path, 0.02)
+        lines = _lines([[1.7, 1.5, 1.3, 1.3, 1.1]])
+        node = _timing(duration=1.0, samples=4, flow="with")
+        out = node.evaluate({"lines": lines, "field": engine})
+        r = out.r.value[0]
+        assert r[0] == pytest.approx(1.1)
+        assert np.isfinite(r).all()
+        assert (np.diff(r) > 0).all()
+
+    def test_against_flow_starts_downstream(self, tmp_path):
+        c = 0.02
+        engine = _steady_engine(tmp_path, c)
+        lines = _lines([[1.1, 1.3, 1.5, 1.7, 1.9]])
+        node = _timing(duration=1.0, samples=4, flow="against")
+        node.params["duration"].set_unit("h")
+        out = node.evaluate({"lines": lines, "field": engine})
         dr = c * V_H * 1.0 / 3
         np.testing.assert_allclose(
             out.r.value[0], 1.9 - dr * np.arange(4), rtol=1e-5
         )
+        assert np.isfinite(out.r.value).all()
+        elapsed = _timing(duration=1.0, samples=4, flow="against", values="elapsed")
+        elapsed.params["duration"].set_unit("h")
+        out = elapsed.evaluate({"lines": lines, "field": engine})
+        np.testing.assert_allclose(
+            out.values["elapsed"].value[0], np.linspace(0, 1.0, 4), atol=1e-12
+        )
+        speed = _timing(duration=1.0, samples=4, flow="against", values="speed")
+        out = speed.evaluate({"lines": lines, "field": engine})
+        sp = out.values["speed"]
+        assert np.isfinite(sp.value).all()
+        np.testing.assert_allclose(
+            sp.to(u.Unit("MAS_v")).value, c, rtol=1e-5
+        )
+
+    def test_against_flow_on_an_inward_line(self, tmp_path):
+        c = 0.02
+        engine = _steady_engine(tmp_path, c)
+        lines = _lines([[1.9, 1.7, 1.5, 1.3, 1.1]])
+        node = _timing(duration=1.0, samples=4, flow="against")
+        out = node.evaluate({"lines": lines, "field": engine})
+        dr = c * V_H * 1.0 / 3
+        np.testing.assert_allclose(
+            out.r.value[0], 1.9 - dr * np.arange(4), rtol=1e-5
+        )
+
+    def test_orientation_uses_length_weighted_mean(self, tmp_path):
+        engine = _steady_engine(tmp_path, 0.02)
+        outer = _lines([[1.1, 1.3, 1.5, 1.7, 1.9, 1.75, 1.6]])
+        node = _timing(duration=40.0, samples=5, flow="with", stall=0.0)
+        node.params["duration"].set_unit("h")
+        out = node.evaluate({"lines": outer, "field": engine})
+        r = out.r.value[0]
+        assert r[0] == pytest.approx(1.1)
+        assert r[1] > 1.1
+        assert np.isnan(r[2:]).all()
+        mirrored = _lines([[1.6, 1.75, 1.9, 1.7, 1.5, 1.3, 1.1]])
+        out2 = node.evaluate({"lines": mirrored, "field": engine})
+        np.testing.assert_allclose(out2.r.value, out.r.value, rtol=1e-6)
+
+    def test_zero_net_flow_keeps_stored_order(self, tmp_path):
+        engine = _steady_engine(tmp_path, 0.02)
+        lines = _lines([[1.1, 1.5, 1.9, 1.5, 1.1]])
+        node = _timing(duration=40.0, samples=5, flow="with", stall=0.0)
+        node.params["duration"].set_unit("h")
+        out = node.evaluate({"lines": lines, "field": engine})
+        r = out.r.value[0]
+        assert r[0] == pytest.approx(1.1)
+        assert r[1] > 1.1
+        assert np.isnan(r[2:]).all()
+
+    def test_legacy_flow_values_load(self, tmp_path):
+        import yaml
+
+        from _pva.base.session import CURRENT_VERSION, load_session
+
+        for saved, expected in (
+            ("along", "with"),
+            ("auto", "with"),
+            ("against", "against"),
+        ):
+            doc = {
+                "version": CURRENT_VERSION,
+                "nodes": [
+                    {
+                        "id": 0,
+                        "type": "Flow Along Lines",
+                        "title": "Flow Along Lines",
+                        "position": [0.0, 0.0],
+                        "params": {"flow": saved},
+                    }
+                ],
+                "edges": [],
+                "groups": [],
+                "notes": [],
+                "camera": None,
+            }
+            target = tmp_path / f"flow-{saved}.pyv"
+            target.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+            node = load_session(target).node(0)
+            assert node.params["flow"].value == expected
 
     def test_one_d_stack_is_one_line(self, tmp_path):
         engine = _steady_engine(tmp_path, 0.02)
@@ -179,7 +299,7 @@ class TestFlowAlongLines:
     def test_all_stalled_blank_duration_fails(self, tmp_path):
         engine = _steady_engine(tmp_path, 0.02)
         lines = _lines([[1.1, 1.3, 1.5]])
-        node = _timing(samples=4, flow="against")
+        node = _timing(samples=4, stall=1.0e6)
         with pytest.raises(EvaluationError, match="stalls"):
             node.evaluate({"lines": lines, "field": engine})
 

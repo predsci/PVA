@@ -17,9 +17,10 @@ lazily, inside the method itself, so constructing a bare
 :class:`ExportMenu` -- and every screenshot action -- stays exactly as
 cheap and pyvista-free as before.  "Screenshot" saves immediately
 to the resolved screenshots folder under a timestamped name; "Screenshot
-As…" is the one dialog this module owns
+As…" and "Save as HTML…" are the two dialogs this module owns
 (:mod:`~_pva.views.session_ui` owns every *session* file dialog, not
-this one). Every screenshot outcome -- success, a missing/dead
+these); the latter writes the resolved viewport's scene as a standalone
+vtk.js page (:mod:`~_pva.base.html_export`). Every screenshot outcome -- success, a missing/dead
 viewport, an uncreatable folder, or a raised screenshot error -- logs
 one line to the Terminal pane; none of them ever raises or pops a
 modal.
@@ -56,8 +57,9 @@ __all__ = ["ExportMenu"]
 
 
 class _Screenshottable(Protocol):
-    """The one method this module needs from a live viewport --
-    :meth:`~_pva.views.viewport.PlotViewport.screenshot`'s shape,
+    """The two methods this module needs from a live viewport --
+    :meth:`~_pva.views.viewport.PlotViewport.screenshot`'s and
+    :meth:`~_pva.views.viewport.PlotViewport.export_html`'s shapes,
     duck-typed so this module never imports the (pyvista-pulling)
     viewport module."""
 
@@ -69,10 +71,12 @@ class _Screenshottable(Protocol):
         transparent_background: bool | None = None,
     ) -> Path: ...
 
+    def export_html(self, path: Path, *, title: str | None = None) -> Path: ...
+
 
 class ExportMenu(QMenu):
     """The Export submenu of File (SCHEMA, "Capture"): Screenshot /
-    Screenshot As… / Animate… / Media Folder.
+    Screenshot As… / Save as HTML… / Animate… / Media Folder.
 
     Parameters
     ----------
@@ -144,6 +148,10 @@ class ExportMenu(QMenu):
         apply_shortcut(capture_as_action, "capture.viewport_as")
         capture_as_action.triggered.connect(lambda *_a: self.capture_viewport_as())
         self.addAction(capture_as_action)
+
+        html_as_action = QAction("Save as HTML…", self)
+        html_as_action.triggered.connect(lambda *_a: self.save_html_as())
+        self.addAction(html_as_action)
 
         animate_action = QAction("Animate…", self)
         apply_shortcut(animate_action, "capture.animate")
@@ -232,6 +240,50 @@ class ExportMenu(QMenu):
             return None
         return self._capture_to(viewport, Path(path_str))
 
+    def save_html_as(self) -> Path | None:
+        """Prompt for a save path (starting in the resolved screenshots
+        folder, defaulting to the timestamped name
+        :meth:`capture_viewport` would use with an ``.html`` suffix) and
+        write the resolved viewport's scene as a standalone HTML page
+        (:meth:`~_pva.views.viewport.PlotViewport.export_html`); the
+        page's title is the Plotter node's title when a graph is wired
+        in.  A canceled dialog is silent (no log line); a missing
+        viewport logs and never opens the dialog at all -- the same
+        shape as :meth:`capture_viewport_as`."""
+        pid, viewport = self.resolve_viewport()
+        if pid is None:
+            self._log("capture", "no Plotter to export", False)
+            return None
+        if viewport is None:
+            self._log("capture", f"Plotter {pid} has no live viewport", False)
+            return None
+        directory = capture_directory(self._settings)
+        default_name = capture_filename(
+            directory, stem=CAPTURE_STEM, suffix=".html"
+        ).name
+        path_str, _filter = QFileDialog.getSaveFileName(
+            self._window,
+            "Save as HTML",
+            str(directory / default_name),
+            "HTML pages (*.html)",
+        )
+        if not path_str:
+            return None
+        return self._export_html_to(
+            viewport, Path(path_str), title=self._plotter_title(pid)
+        )
+
+    def _plotter_title(self, pid: int) -> str | None:
+        """The Plotter node's title for the page's ``<title>``, or
+        ``None`` without a wired graph (a bare screenshot-only
+        construction) or for an id the graph no longer knows."""
+        if self._graph_model is None:
+            return None
+        try:
+            return str(self._graph_model().base.node(pid).title)
+        except Exception:  # a stale id or a stand-in graph: untitled page
+            return None
+
     def open_screenshots_folder(self) -> None:
         """Create (if needed) and open the resolved screenshots folder
         in the platform file browser."""
@@ -294,3 +346,14 @@ class ExportMenu(QMenu):
             return None
         self._log("capture", f"saved {path}", True)
         return path
+
+    def _export_html_to(
+        self, viewport: _Screenshottable, path: Path, *, title: str | None
+    ) -> Path | None:
+        try:
+            out = viewport.export_html(path, title=title)
+        except Exception as exc:  # any failure logs to the Terminal, never raises
+            self._log("capture", f"HTML export failed: {exc}", False)
+            return None
+        self._log("capture", f"saved {out}", True)
+        return out

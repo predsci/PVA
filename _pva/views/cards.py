@@ -16,7 +16,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
-from .style import METRICS, canvas_font
+from .style import METRICS, ui_font
 
 __all__ = ["ParamCard", "card_row", "card_stack"]
 
@@ -68,7 +68,7 @@ def card_row(title: str, field: QWidget | QHBoxLayout, parent: QWidget) -> Param
     card = ParamCard(parent)
     label = QLabel(title, card)
     label.setProperty("role", "param_card_title")
-    label.setFont(canvas_font("param_label"))
+    label.setFont(ui_font("param_label"))
     card.body.addWidget(label)
     if isinstance(field, QHBoxLayout):
         line = field

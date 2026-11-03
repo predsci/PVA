@@ -6,12 +6,15 @@ dataset(stack)``) takes existing field lines and a steady Vector Field
 written in.  It re-times each line by the field-aligned speed and
 resamples it at uniform travel-time instants, so the point index is a
 uniform time grid and a Slice window over it follows the plasma speed.
+With flow starts each line at its upstream end and moves it downstream;
+Against flow starts at the downstream end and moves upstream.
 """
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from typing import Any
 
 import numpy as np
 from astropy import units as u
@@ -87,9 +90,17 @@ class FlowAlongLinesNode(MaterializerNode):
 
     The speed along each line is the Vector Field's velocity (at the
     reader's selected step, corotating frame) projected on the line's
-    direction, sampled at segment midpoints.  ``flow`` times each line
-    along its stored order (speed = v parallel), against it (speed =
-    minus v parallel), or per line by the sign of its mean v parallel.
+    direction, sampled at segment midpoints.  ``flow`` is With flow (the
+    particle starts at the line's upstream end and moves downstream;
+    output point ``k`` is where the plasma now at the start will be
+    after ``k`` samples of travel time) or Against flow (it starts at
+    the downstream end and moves upstream; output point ``k`` is where
+    that plasma was ``k`` samples ago).  The sign of the length-weighted
+    mean parallel speed over the line decides which end is upstream; a
+    line whose mean is zero keeps its stored order.  Index 0 is where
+    travel starts, so a line that runs the other way comes out in
+    reversed point order; ``elapsed`` is positive in both modes (time
+    back along the flow under Against flow).
     A segment slower than ``stall`` stalls the particle there: the
     line is NaN from that point on.  Output point ``k`` of every line
     is the position after ``k / (samples - 1)`` of ``duration`` (blank:
@@ -126,12 +137,11 @@ class FlowAlongLinesNode(MaterializerNode):
                 Parameter(
                     "flow",
                     ParamKind.CHOICE,
-                    "along",
-                    choices=["along", "against", "auto"],
+                    "with",
+                    choices=["with", "against"],
                     choice_labels={
-                        "along": "Along line",
-                        "against": "Against line",
-                        "auto": "Follow flow",
+                        "with": "With flow",
+                        "against": "Against flow",
                     },
                     label="Flow",
                 ),
@@ -152,6 +162,12 @@ class FlowAlongLinesNode(MaterializerNode):
                 ),
             )
         )
+
+    def legacy_params(self, saved: Mapping[str, Any]) -> dict[str, Any]:
+        params = dict(saved)
+        if params.get("flow") in ("along", "auto"):
+            params["flow"] = "with"
+        return params
 
     def output_kind(self) -> Kind:
         return Kind("dataset", "stack")
@@ -205,6 +221,7 @@ class FlowAlongLinesNode(MaterializerNode):
         counts = [s.shape[1] for s in segs]
         total = sum(counts)
         v_par: list[np.ndarray] = [np.empty(0)] * m
+        seg_len: list[np.ndarray] = [np.empty(0)] * m
         v_member_unit = None
         if total:
             mid_xyz = np.concatenate(segs, axis=1)
@@ -229,6 +246,7 @@ class FlowAlongLinesNode(MaterializerNode):
                 length = np.sqrt((seg**2).sum(axis=0))
                 with np.errstate(invalid="ignore", divide="ignore"):
                     unit_seg = seg / length
+                seg_len[i] = length
                 v_par[i] = (v_xyz[:, start : start + k] * unit_seg).sum(axis=0)
                 start += k
 
@@ -239,19 +257,35 @@ class FlowAlongLinesNode(MaterializerNode):
         flow = self.params["flow"].value
         times: list[np.ndarray] = []
         signed: list[np.ndarray] = []
+        reversed_line = np.zeros(m, dtype=bool)
         for i in range(m):
             v = v_par[i]
-            if flow == "against":
+            # The length-weighted mean parallel speed says which end is
+            # upstream: a line whose net is negative runs downstream
+            # toward index 0 and is reversed under With flow (positive
+            # net under Against flow).  Reversing negates the tangent, so
+            # the reversed line's parallel speed is -v[::-1]; Against flow
+            # negates once more.  Net: with = +v or -v[::-1];
+            # against = -v or +v[::-1].  Zero or undefined net keeps the
+            # stored order.
+            with np.errstate(invalid="ignore"):
+                net = float(np.nansum(v * seg_len[i]))
+            if flow == "with":
+                reverse = bool(net < 0.0)
+            else:
+                reverse = bool(net > 0.0)
+            negate = reverse != (flow == "against")
+            if reverse:
+                v = v[::-1]
+            if negate:
                 v = -v
-            elif flow == "auto":
-                good = v[np.isfinite(v)]
-                if good.size and good.mean() < 0.0:
-                    v = -v
+            reversed_line[i] = reverse
             signed.append(v)
             if prefix[i] >= 1:
-                times.append(
-                    travel_times(xyz_all[i, :, : prefix[i]], v, stall=stall)
-                )
+                pts = xyz_all[i, :, : prefix[i]]
+                if reverse:
+                    pts = pts[:, ::-1]
+                times.append(travel_times(pts, v, stall=stall))
             else:
                 times.append(np.empty(0))
 
@@ -288,9 +322,11 @@ class FlowAlongLinesNode(MaterializerNode):
                     name: np.asarray(q.value, dtype=np.float64).reshape(m, n)[i, :k]
                     for name, q in lines.values.items()
                 }
-            xyz_i, vals_i = resample_by_time(
-                xyz_all[i, :, :k], arrays, times[i], t_out
-            )
+            pts_i = xyz_all[i, :, :k]
+            if reversed_line[i]:
+                pts_i = pts_i[:, ::-1]
+                arrays = {name: arr[::-1] for name, arr in arrays.items()}
+            xyz_i, vals_i = resample_by_time(pts_i, arrays, times[i], t_out)
             out_xyz[i] = xyz_i
             for name, arr in vals_i.items():
                 out_values[name][i] = arr

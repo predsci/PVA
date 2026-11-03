@@ -57,7 +57,7 @@ from PySide6.QtCore import (
 from PySide6.QtWidgets import QMainWindow, QTabBar, QWidget
 
 from .floating import is_tool_window, make_independent
-from .style import canvas_font
+from .style import ui_font
 
 __all__ = [
     "polish_tab_bars",
@@ -99,7 +99,7 @@ def polish_tab_bars(
     for bar in window.findChildren(QTabBar):
         if bar.parent() is window:
             bar.setExpanding(True)
-            bar.setFont(canvas_font("header"))
+            bar.setFont(ui_font("header"))
     if watch is not None:
         watch_tab_bars(window, watch)
     sync_title_bars(window, docks)

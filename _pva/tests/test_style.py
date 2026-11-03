@@ -1913,3 +1913,124 @@ class TestPackRow:
         style.pack_row(bare, stretch=False)
         assert bare.count() == 0
         assert bare.spacing() == int(style.METRICS["form_label_spacing"])
+
+
+@pytest.mark.usefixtures("restore_style")
+class TestFontScale:
+    """``FONTS["scale"]``, the UI font scale (SCHEMA § Global settings,
+    Style -- Fonts): widget fonts scale, canvas item fonts do not."""
+
+    def test_font_scale_clamps_and_tolerates_junk(self):
+        assert style.FONTS["scale"] == 1.0
+        assert style.font_scale() == 1.0
+        style.FONTS["scale"] = 9.0
+        assert style.font_scale() == style.FONT_SCALE_MAX
+        style.FONTS["scale"] = 0.01
+        assert style.font_scale() == style.FONT_SCALE_MIN
+        style.FONTS["scale"] = float("nan")
+        assert style.font_scale() == 1.0
+        style.FONTS["scale"] = "big"
+        assert style.font_scale() == 1.0
+
+    def test_ui_font_scales_the_widget_roles_only(self):
+        style.FONTS["scale"] = 1.5
+        assert style.ui_font("param_label").pointSizeF() == pytest.approx(
+            1.5 * float(style.FONTS["param_label_size"])
+        )
+        assert style.ui_font("caption").pointSizeF() == pytest.approx(
+            1.5 * float(style.FONTS["caption_size"])
+        )
+        header = style.ui_font("header")
+        assert header.pointSizeF() == pytest.approx(
+            1.5 * float(style.FONTS["header_size"])
+        )
+        assert header.bold() == bool(style.FONTS["header_bold"])
+        # Canvas item roles keep their unscaled sizes.
+        assert style.canvas_font("port_label").pointSizeF() == style.FONTS[
+            "port_label_size"
+        ]
+        assert style.canvas_font("caption").pointSizeF() == style.FONTS["caption_size"]
+        with pytest.raises(KeyError):
+            style.ui_font("port_label")
+
+    def test_ui_font_matches_canvas_font_at_scale_one(self):
+        for role in ("header", "param_label", "caption"):
+            assert style.ui_font(role) == style.canvas_font(role)
+
+    def test_canvas_title_divides_the_scale_back_out(self, offscreen_qapp):
+        from PySide6.QtGui import QFont
+
+        style.FONTS["scale"] = 2.0
+        assert style.canvas_font("title").pointSizeF() == pytest.approx(
+            QFont().pointSizeF() / 2.0
+        )
+
+    def test_chrome_px_tokens_scale(self):
+        style.FONTS["scale"] = 1.5
+        tokens = style.chrome_tokens()
+        for key in ("error_label_size", "keycap_size"):
+            expected = int(round(float(style.FONTS[key]) * 1.5))
+            assert tokens[key] == f"{expected}px"
+
+    def test_monospace_font_scales_an_explicit_terminal_size(self):
+        style.FONTS["terminal_size"] = 10
+        style.FONTS["scale"] = 2.0
+        assert style.monospace_font().pointSizeF() == pytest.approx(20.0)
+
+    def test_apply_chrome_scales_the_app_font_and_undoes_it(self, offscreen_qapp):
+        app = offscreen_qapp
+        saved = _snapshot_chrome(app)
+        try:
+            style.apply_chrome(app)
+            base = app.font().pointSizeF()
+            assert base > 0
+            style.FONTS["scale"] = 1.5
+            style.apply_chrome(app)
+            assert app.font().family() == "Roboto Condensed"
+            assert app.font().pointSizeF() == pytest.approx(1.5 * base)
+            style.FONTS["scale"] = 1.0
+            style.apply_chrome(app)
+            assert app.font().pointSizeF() == pytest.approx(base)
+        finally:
+            _restore_chrome(app, saved)
+
+    def test_apply_chrome_scales_the_platform_font_with_a_blank_family(
+        self, offscreen_qapp
+    ):
+        app = offscreen_qapp
+        saved = _snapshot_chrome(app)
+        try:
+            style.FONTS["family"] = ""
+            style.FONTS["scale"] = 1.0
+            style.apply_chrome(app)
+            platform = app.font()
+            style.FONTS["scale"] = 2.0
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("error")
+                style.apply_chrome(app)
+            assert app.font().family() == platform.family()
+            assert app.font().pointSizeF() == pytest.approx(2.0 * platform.pointSizeF())
+            style.FONTS["scale"] = 1.0
+            style.apply_chrome(app)
+            assert app.font() == platform
+        finally:
+            _restore_chrome(app, saved)
+
+    def test_nudge_font_scale_steps_clamps_resets_and_persists(self):
+        assert style.nudge_font_scale(style.FONT_SCALE_STEP) == pytest.approx(1.1)
+        assert style.FONTS["scale"] == pytest.approx(1.1)
+        assert style.stylesheet_path().exists()
+        style.FONTS["scale"] = style.FONT_SCALE_MAX
+        assert style.nudge_font_scale(style.FONT_SCALE_STEP) == style.FONT_SCALE_MAX
+        style.FONTS["scale"] = style.FONT_SCALE_MIN
+        assert style.nudge_font_scale(-style.FONT_SCALE_STEP) == style.FONT_SCALE_MIN
+        assert style.nudge_font_scale(None) == 1.0
+        assert style.FONTS["scale"] == 1.0
+
+    def test_scale_round_trips_through_the_stylesheet(self, tmp_path):
+        path = tmp_path / "style.toml"
+        style.FONTS["scale"] = 1.3
+        style.save_stylesheet(path)
+        style.FONTS["scale"] = 1.0
+        style.load_stylesheet(path)
+        assert style.FONTS["scale"] == pytest.approx(1.3)

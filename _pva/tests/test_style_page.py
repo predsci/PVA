@@ -387,3 +387,20 @@ class TestViewportTokensNotOnStylePage:
         assert "viewport_text" not in keys
         assert "viewport_font_size" not in keys
         assert "viewport_letterbox" in keys
+
+
+def test_font_scale_spec_present_and_bounded():
+    """The UI font scale is the Fonts tab's first row, live (no
+    restart), bounded to the clamp range ``font_scale`` applies."""
+    from _pva.views.style import FONT_SCALE_MAX, FONT_SCALE_MIN, FONT_SCALE_STEP
+
+    spec = next(s for s in STYLE_SPECS if (s.section, s.key) == ("fonts", "scale"))
+    assert STYLE_SPECS[0] is spec
+    assert spec.kind is StyleKind.FLOAT
+    assert spec.tab == "Fonts"
+    assert not spec.restart
+    assert (spec.minimum, spec.maximum, spec.step) == (
+        FONT_SCALE_MIN,
+        FONT_SCALE_MAX,
+        FONT_SCALE_STEP,
+    )

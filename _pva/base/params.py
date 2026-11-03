@@ -259,6 +259,9 @@ class Parameter:
         are given.
     unit_choices : sequence of str, optional
         The unit CHOICE attached to a numeric or RANGE parameter.
+    doc : str, optional
+        One-sentence description of the parameter, shown in the node
+        reference.  Not saved with a session.  Default ``""``.
     enabled : bool, optional
         Disabled parameters (port shadowing) are excluded from
         forwarding.  Default True.
@@ -322,6 +325,7 @@ class Parameter:
         "label",
         "unit",
         "unit_choices",
+        "doc",
         "enabled",
         "pickable",
         "lock",
@@ -352,6 +356,7 @@ class Parameter:
         label: str | None = None,
         unit: str | None = None,
         unit_choices: Sequence[str] | None = None,
+        doc: str = "",
         enabled: bool = True,
         pickable: bool = False,
         lock: bool = False,
@@ -376,6 +381,7 @@ class Parameter:
         self.step = step
         self.label = label if label is not None else name.replace("_", " ").title()
         self.unit_choices = list(unit_choices) if unit_choices is not None else None
+        self.doc = doc
         self.enabled = enabled
         self._value: Any = None
         self._wired: Any = _UNWIRED

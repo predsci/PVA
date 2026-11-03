@@ -87,6 +87,7 @@ from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
+from ..base import html_export
 from ..base.gridlines import GridLinesSpec
 from ..base.picking import MeshPick, PickHits, order_by_distance
 from ..base.plot3d import (
@@ -1412,6 +1413,20 @@ class PlotViewport(QWidget):
             str(out), transparent_background=transparent_background, scale=scale
         )
         return out
+
+    def export_html(self, path: PathLike, *, title: str | None = None) -> Path:
+        """Write the viewport's scene as a standalone HTML page at
+        ``path`` (:func:`~_pva.base.html_export.export_html`) -- the
+        Export submenu's "Save as HTML…" (SCHEMA, "Capture"); returns
+        the written path (``.html`` appended when ``path`` carries no
+        HTML suffix).  Renders first, for the same reason
+        :meth:`screenshot` does: a viewport never shown/redrawn since
+        its last real render would otherwise export stale content.
+        """
+        self.plotter.render()
+        return html_export.export_html(
+            self.plotter.render_window, Path(path), title=title
+        )
 
     # -- pick-from-plotter arming (uinput / Plotter persistent pick mode) ---
 

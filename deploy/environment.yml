@@ -49,4 +49,6 @@ dependencies:
     - hapiclient==0.2.6  # Spacecraft in-situ data (vendor/cohoweb.py)
     - superqt==0.8.2  # QToggleSwitch, QCollapsible, QColormapComboBox, ...
     - cmap==0.7.2  # superqt's colormap combo backend
+    - trame-vtk==2.11.17  # Save as HTML… (base/html_export.py): the vtk.js scene serializers
+    - trame-client==4.1.4  # + the standalone viewer page; trame-client is trame-vtk's import-time dep
     - pyinstaller>=6.11

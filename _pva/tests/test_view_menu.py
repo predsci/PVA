@@ -1,7 +1,9 @@
 """Tests for views/view_menu.py: the View menu, including the four
-canvas actions."""
+canvas actions and the Font Size submenu."""
 
 from __future__ import annotations
+
+import pytest
 
 from _pva.views.keymap import COMMAND_LABELS, key_sequences
 from _pva.views.pane_docks import PANE_KEYS, PANE_TITLES
@@ -71,20 +73,24 @@ class TestViewMenu:
             [PANE_TITLES[key] for key in PANE_KEYS]
             + ["Reset pane layout"]
             + _CANVAS_LABELS
+            + ["Font Size"]
         )
 
-    def test_two_separators_around_reset_and_before_canvas_actions(
+    def test_three_separators_around_reset_canvas_actions_and_font_size(
         self, offscreen_qapp
     ) -> None:
         menu, _pane_stub, _canvas_stub = _menu(offscreen_qapp)
         actions = menu.actions()
         separators = [i for i, a in enumerate(actions) if a.isSeparator()]
-        assert len(separators) == 2
-        first, second = separators
+        assert len(separators) == 3
+        first, second, third = separators
         assert actions[first + 1].text() == "Reset pane layout"
         assert actions[first - 1].text() == PANE_TITLES[PANE_KEYS[-1]]
         assert actions[second - 1].text() == "Reset pane layout"
         assert actions[second + 1].text() == _CANVAS_LABELS[0]
+        assert actions[third - 1].text() == _CANVAS_LABELS[-1]
+        assert actions[third + 1].text() == "Font Size"
+        assert actions[third + 1].menu() is menu.font_menu
 
     def test_pane_action_raises_that_pane(self, offscreen_qapp) -> None:
         menu, pane_stub, _canvas_stub = _menu(offscreen_qapp)
@@ -121,3 +127,53 @@ class TestViewMenu:
             assert [s.toString() for s in action.shortcuts()] == expected
             action.trigger()
             assert canvas_stub.calls[-1] == attr
+
+
+class TestFontSizeSubmenu:
+    def test_submenu_actions_and_shortcuts(self, offscreen_qapp) -> None:
+        menu, _pane_stub, _canvas_stub = _menu(offscreen_qapp)
+        actions = {a.text(): a for a in menu.font_menu.actions()}
+        assert list(actions) == ["Larger", "Smaller", "Reset"]
+        for label, command in (
+            ("Larger", "view.font_larger"),
+            ("Smaller", "view.font_smaller"),
+        ):
+            expected = [s.toString() for s in key_sequences(command)]
+            assert expected
+            assert [s.toString() for s in actions[label].shortcuts()] == expected
+        assert actions["Reset"].shortcut().isEmpty()
+
+    def test_larger_smaller_reset_step_persist_and_notify(
+        self, offscreen_qapp, restore_style
+    ) -> None:
+        from _pva.views import style
+        from _pva.views.view_menu import ViewMenu
+
+        calls: list[int] = []
+        menu = ViewMenu(
+            _StubPaneDocks(),
+            _StubCanvas(),
+            on_font_scale_changed=lambda: calls.append(1),
+        )
+        actions = {a.text(): a for a in menu.font_menu.actions()}
+
+        actions["Larger"].trigger()
+        assert style.FONTS["scale"] == pytest.approx(1.1)
+        assert calls == [1]
+        assert style.stylesheet_path().exists()
+        assert "scale = 1.1" in style.stylesheet_path().read_text()
+
+        actions["Smaller"].trigger()
+        actions["Smaller"].trigger()
+        assert style.FONTS["scale"] == pytest.approx(0.9)
+
+        actions["Reset"].trigger()
+        assert style.FONTS["scale"] == 1.0
+        assert len(calls) == 4
+
+    def test_no_callback_is_fine(self, offscreen_qapp, restore_style) -> None:
+        from _pva.views import style
+
+        menu, _pane_stub, _canvas_stub = _menu(offscreen_qapp)
+        {a.text(): a for a in menu.font_menu.actions()}["Larger"].trigger()
+        assert style.FONTS["scale"] == pytest.approx(1.1)

@@ -58,6 +58,9 @@ from ..base.settings import SettingKind, SettingSpec
 from .editors import make_switch_editor
 from .settings import make_setting_editor
 from .style import (
+    FONT_SCALE_MAX,
+    FONT_SCALE_MIN,
+    FONT_SCALE_STEP,
     _SCALAR_SCHEMA,
     _SCHEMA,
     apply_form_spacing,
@@ -143,6 +146,17 @@ STYLE_TABS: tuple[str, ...] = ("Fonts", "Colors", "Canvas", "Layout", "Window")
 #: The curated (section, key) set, in tab order.
 STYLE_SPECS: tuple[StyleSpec, ...] = (
     # -- Fonts ----------------------------------------------------------
+    StyleSpec(
+        "fonts",
+        "scale",
+        "UI font scale (×; View ▸ Font Size)",
+        StyleKind.FLOAT,
+        "Fonts",
+        minimum=FONT_SCALE_MIN,
+        maximum=FONT_SCALE_MAX,
+        step=FONT_SCALE_STEP,
+        decimals=1,
+    ),
     StyleSpec("fonts", "family", "Font family", StyleKind.STR, "Fonts"),
     StyleSpec(
         "fonts", "base_size", "Base size (0 = platform)", StyleKind.INT, "Fonts"

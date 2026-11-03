@@ -392,3 +392,26 @@ def test_pva_spec_signs_with_the_deploy_identity():
     assert "codesign_identity=_SIGN_IDENTITY or None" in spec_text
     assert "entitlements_file=_ENTITLEMENTS" in spec_text
     assert '"entitlements.plist"' in spec_text
+
+
+def test_collect_all_packages_includes_trame_vtk():
+    """``trame_vtk``'s ``tools/static_viewer.html`` is the page
+    ``base/html_export.py``'s Save as HTML… embeds a scene into -- not
+    ``.py`` either, same missing-data-file risk as ``psi_data``/``cmap``
+    above -- and ``trame_client`` is its import-time dependency."""
+    spec_text = (REPO_ROOT / "deploy" / "pva.spec").read_text()
+    assert '"trame_vtk"' in spec_text
+    assert '"trame_client"' in spec_text
+
+
+def test_env_recipes_pin_trame_vtk():
+    """All three recipes carry the trame-vtk / trame-client pins the
+    Save as HTML… export needs (``base/html_export.py``)."""
+    for path in (
+        REPO_ROOT / "environment.yml",
+        REPO_ROOT / "deploy" / "environment.yml",
+        REPO_ROOT / "deploy" / "environment-macos12.yml",
+    ):
+        lines = _recipe_lines(path)
+        assert any(line.strip().startswith("- trame-vtk==") for line in lines), path
+        assert any(line.strip().startswith("- trame-client==") for line in lines), path
