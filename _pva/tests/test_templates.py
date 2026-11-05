@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
 from _pva.base import Array, Graph, SessionError, ValidationError
 from _pva.base.datafiles import DATASET_LABELS, catalog
@@ -16,6 +17,7 @@ from _pva.base.nodes.readers import (
     POT3DFileNode,
 )
 from _pva.base.nodes.snapshot import SnapshotNode
+from _pva.base.registries import hidden_types
 from _pva.tests.helpers import PathSource, mas_reader_node, point_stack
 from _pva.base.templates import (
     TEMPLATE_EXTENSION,
@@ -33,8 +35,11 @@ from _pva.base.templates import (
     scan_template_tree,
     slugify,
     stock_groups,
+    stock_groups_dir,
     template_from_doc,
     template_from_graph,
+    template_node_types,
+    template_offered,
     template_to_doc,
     user_groups,
 )
@@ -94,6 +99,82 @@ class TestScanTemplateTree:
         deep.mkdir(parents=True)
         tree = scan_template_tree(tmp_path)
         assert tree.is_empty
+
+
+def _make_speaker_tmpl(directory: Path, name: str) -> Path:
+    return save_template(
+        Template(
+            name=name,
+            nodes=(TemplateNode(type="Speaker", title="Speaker", position=(0.0, 0.0)),),
+            edges=(),
+        ),
+        directory,
+    )
+
+
+class TestOfferedOnly:
+    def test_template_node_types_pyvt(self, tmp_path: Path):
+        path = _make_speaker_tmpl(tmp_path, "Listen")
+        assert template_node_types(path) == ("Speaker",)
+
+    def test_template_node_types_pyv(self, tmp_path: Path):
+        path = tmp_path / "proj.pyv"
+        path.write_text(
+            yaml.safe_dump({"nodes": [{"type": "Read"}, {"type": "Speaker"}]}),
+            encoding="utf-8",
+        )
+        assert template_node_types(path) == ("Read", "Speaker")
+
+    def test_malformed_file_raises(self, tmp_path: Path):
+        path = tmp_path / "bad.pyvt"
+        path.write_text("just text", encoding="utf-8")
+        with pytest.raises(SessionError):
+            template_node_types(path)
+
+    def test_offered_only_hides_gated_group_by_default(self, tmp_path: Path):
+        _make_tmpl(tmp_path, "Plain")
+        _make_speaker_tmpl(tmp_path, "Listen")
+        tree = scan_template_tree(tmp_path, offered_only=True)
+        assert [name for name, _ in tree.entries] == ["Plain"]
+
+    def test_offered_only_shows_gated_group_when_feature_on(
+        self, tmp_path: Path, sonification
+    ):
+        _make_tmpl(tmp_path, "Plain")
+        _make_speaker_tmpl(tmp_path, "Listen")
+        tree = scan_template_tree(tmp_path, offered_only=True)
+        assert [name for name, _ in tree.entries] == ["Listen", "Plain"]
+
+    def test_not_offered_only_never_hides(self, tmp_path: Path):
+        _make_speaker_tmpl(tmp_path, "Listen")
+        tree = scan_template_tree(tmp_path)
+        assert [name for name, _ in tree.entries] == ["Listen"]
+        assert not template_offered(tree.entries[0][1])
+
+    def test_nested_folder_filtered(self, tmp_path: Path):
+        (tmp_path / "Sound").mkdir()
+        _make_speaker_tmpl(tmp_path / "Sound", "Listen")
+        tree = scan_template_tree(tmp_path, offered_only=True)
+        assert tree.is_empty
+        assert tree.folders == ()
+
+    def test_folder_with_an_offered_entry_is_kept(self, tmp_path: Path):
+        (tmp_path / "Sound").mkdir()
+        _make_speaker_tmpl(tmp_path / "Sound", "Listen")
+        _make_tmpl(tmp_path / "Sound", "Plain")
+        tree = scan_template_tree(tmp_path, offered_only=True)
+        assert [name for name, _ in tree.folders] == ["Sound"]
+        assert [name for name, _ in tree.folders[0][1].entries] == ["Plain"]
+
+    def test_stock_groups_have_no_hidden_files_by_default(self):
+        listed = {path for _, path in stock_groups().iter_paths()}
+        for path in stock_groups_dir().rglob("*" + TEMPLATE_EXTENSION):
+            flagged = bool(hidden_types(template_node_types(path)))
+            assert (path in listed) is not flagged
+
+    def test_stock_groups_list_every_file_when_feature_on(self, sonification):
+        listed = {path for _, path in stock_groups().iter_paths()}
+        assert listed == set(stock_groups_dir().rglob("*" + TEMPLATE_EXTENSION))
 
 
 class TestTemplateTree:
@@ -1747,3 +1828,51 @@ class TestColormapTemplates:
         instantiate_template(tmpl)
         assert resolve("ember") == self._ember()
         assert not custom_colormaps_path().exists()
+
+
+# ---------------------------------------------------------------------------
+# Stock groups gated behind the sonification feature
+# ---------------------------------------------------------------------------
+
+_GATED_STOCK_GROUPS: tuple[str, ...] = (
+    "Sonification / Audify",
+    "Sonification / Note Sequence",
+    "Sonification / Pitch Voice",
+    "Sonification / Slice Chord",
+    "Sonification / Stereo Voices",
+)
+
+
+_COLLECTED_GROUP_LABELS: set[str] = set(stock_groups().flat())
+
+
+class TestGatedStockGroups:
+    def test_collection_time_listing_ignores_the_callers_environment(self):
+        assert not [k for k in _COLLECTED_GROUP_LABELS if k.startswith("Sonification")]
+
+    def test_gated_set_is_exactly_the_sonification_folder(self):
+        everything = scan_template_tree(stock_groups_dir()).flat()
+        gated = {
+            label
+            for label, path in everything.items()
+            if hidden_types(template_node_types(path))
+        }
+        assert gated == set(_GATED_STOCK_GROUPS)
+
+    def test_default_tree_has_no_sonification_labels(self):
+        assert not [k for k in stock_groups().flat() if k.startswith("Sonification")]
+
+    @pytest.mark.parametrize("label", _GATED_STOCK_GROUPS)
+    def test_gated_group_instantiates_and_connects(self, label, sonification):
+        path = stock_groups().flat()[label]
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert compatible(doc["version"])
+        nodes, edges, _groups = instantiate_template(load_template(path))
+        graph = Graph()
+        for node in nodes:
+            graph.add_node(node)
+        for src, dst, port, component, src_port in edges:
+            graph.connect(
+                nodes[src].id, nodes[dst].id, port, component, src_port=src_port
+            )
+        assert type(nodes[-1]).__name__ == "SpeakerNode"

@@ -30,6 +30,7 @@ from typing import Protocol
 import numpy as np
 from astropy import units as u
 
+from .audio import AudioSignal
 from .dataset import (
     AXIS_NAMES,
     POINT_COMPONENTS,
@@ -495,6 +496,28 @@ def _number_table(n: Number) -> LongTable:
     return LongTable(columns, 1, (np.zeros(1, dtype=int), np.array([n.value])))
 
 
+def _audio_table(a: AudioSignal) -> LongTable:
+    prefix = "mix " if a.voices else ""
+    a = a.mixdown()
+    n = a.frames
+    index = np.arange(n)
+    time = index / a.sample_rate
+    if a.channels == 1:
+        columns = (
+            Column("index", "", "index"),
+            Column("time", "s", "coord"),
+            Column(f"{prefix}sample", "", "value"),
+        )
+        return LongTable(columns, n, (index, time, a.samples))
+    columns = (
+        Column("index", "", "index"),
+        Column("time", "s", "coord"),
+        Column(f"{prefix}left", "", "value"),
+        Column(f"{prefix}right", "", "value"),
+    )
+    return LongTable(columns, n, (index, time, a.samples[:, 0], a.samples[:, 1]))
+
+
 # ---------------------------------------------------------------------------
 # Dispatcher
 # ---------------------------------------------------------------------------
@@ -535,6 +558,8 @@ def table_for(
         return _array_table(payload, pins)
     if isinstance(payload, Number):
         return _number_table(payload)
+    if isinstance(payload, AudioSignal):
+        return _audio_table(payload)
     raise ValidationError(f"no tabular view for {type(payload).__name__}")
 
 

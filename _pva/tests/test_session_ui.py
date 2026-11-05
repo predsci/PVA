@@ -111,6 +111,14 @@ class TestWindowTitle:
     def test_shows_the_file_name(self):
         assert window_title(Path("/a/b/scene.pyv")) == "PVA — scene.pyv"
 
+    def test_sonification_suffix(self):
+        assert window_title(None, sonification=True) == "PVA — untitled · Sonification"
+        assert (
+            window_title(Path("/a/b/scene.pyv"), sonification=True)
+            == "PVA — scene.pyv · Sonification"
+        )
+        assert window_title(None, sonification=False) == "PVA — untitled"
+
 
 # ---------------------------------------------------------------------------
 # Save / Save As

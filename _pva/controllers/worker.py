@@ -131,10 +131,12 @@ from collections.abc import Callable, Iterable
 from PySide6.QtCore import QObject, QThread, Signal, Slot
 
 from ..base.errors import EvaluationError, PvaError, ValidationError
+from ..base.features import sonification_enabled
 from ..base.graph import Graph, PassResult
 from ..base.nodes.abc import GeneratorNode, Node
 from ..base.nodes.leaves import CameraNode, ExporterNode, PlotNode
 from ..base.nodes.plotter import PlotterNode
+from ..base.nodes.sonification import SpeakerNode
 from ..models.payload import summarize_payload
 from ..models.terminal import LogRecord
 from .abc import chain_callbacks
@@ -267,12 +269,15 @@ class EvaluationScheduler:
         port** (render-only otherwise -- SCHEMA, Leaves), each active
         Camera node **wired into a Plotter with at least one connected
         producer port** (its pull evaluates exactly those ports'
-        chains), an Exporter with Auto Export on and its input
+        chains), each active Speaker with its input connected (no
+        Plotter needed; only while the sonification feature is on, since
+        otherwise nothing plays the audio), an Exporter with Auto Export
+        on and its input
         connected plus that input's producer (so the producer's payload
         is a root payload for the write), and the queued one-shot
         roots (evaluate-now presses, export pulls).  Duplicates keep
         their first occurrence.  The one-shot queue is *not* consumed
-        here — snapshotting/consuming happens at pass start.
+        here -- snapshotting/consuming happens at pass start.
         """
         roots: list[int] = []
         seen: set[int] = set()
@@ -285,6 +290,12 @@ class EvaluationScheduler:
                     node.active
                     and bool(self._graph.producers(node.id))
                     and self._wired_to_plotter(node.id)
+                )
+            elif isinstance(node, SpeakerNode):
+                wanted = (
+                    sonification_enabled()
+                    and node.active
+                    and bool(self._graph.producers(node.id))
                 )
             elif isinstance(node, ExporterNode):
                 producers = self._graph.producers(node.id)

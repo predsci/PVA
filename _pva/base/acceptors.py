@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from .adapters import admits
 from .errors import ValidationError
+from .features import feature_enabled, sonification_enabled
 from .nodes.abc import GeneratorNode, Kind, MaterializerNode, kind_of
 from .nodes.holders import EventHolderNode
 from .nodes.plotter import PlotterNode
@@ -71,7 +72,7 @@ FLAT_CAP: int = 10
 #: that has already been built is cheap to reuse, and registries are
 #: write-once (SCHEMA, "Registries").
 _TABLE_CACHE: dict[
-    tuple[str, ...], dict[str, tuple[tuple[str, tuple[Kind, ...]], ...]]
+    tuple[tuple[str, ...], bool], dict[str, tuple[tuple[str, tuple[Kind, ...]], ...]]
 ] = {}
 
 
@@ -81,19 +82,19 @@ def input_port_table(
     """Every addable, non-holder type's declared input ports, in
     declared order, as ``(port name, accepted kinds)`` pairs.
 
-    Skips types with no ``menu_path`` (Snapshot -- never user-added)
-    and every :class:`~_pva.base.nodes.holders.EventHolderNode`
-    subclass (added only through the holder menu, never an acceptor
-    pick).  Each remaining type is instantiated once (``spec.cls()``)
+    Skips types with no ``menu_path`` (Snapshot -- never user-added),
+    types whose feature switch is off, and every
+    :class:`~_pva.base.nodes.holders.EventHolderNode` subclass (added only
+    through the holder menu, never an acceptor pick).  Each remaining type is instantiated once (``spec.cls()``)
     to read its declared ``inputs``.
     """
-    key = tuple(registry.keys())
+    key = (tuple(registry.keys()), sonification_enabled())
     cached = _TABLE_CACHE.get(key)
     if cached is not None:
         return cached
     table: dict[str, tuple[tuple[str, tuple[Kind, ...]], ...]] = {}
     for type_name, spec in registry.items():
-        if not spec.menu_path:
+        if not spec.menu_path or not feature_enabled(spec.feature):
             continue
         if issubclass(spec.cls, EventHolderNode):
             continue

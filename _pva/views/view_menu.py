@@ -1,7 +1,7 @@
 """``ViewMenu``: the View menu.
 
 One raise action per dockable bottom pane (:data:`~_pva.views.
-pane_docks.PANE_KEYS`, static titles -- the Parameters dock's live
+pane_docks.active_pane_keys`, static titles -- the Parameters dock's live
 title is not used here), then "Reset pane layout"
 (:meth:`~_pva.views.pane_docks.PaneDocks.reset_layout`), then a
 separator and the four canvas actions (Zoom In / Zoom Out / Fit Canvas
@@ -88,9 +88,11 @@ class ViewMenu(QMenu):
     ) -> None:
         super().__init__("View", parent)
         self._on_font_scale_changed = on_font_scale_changed
-        for key in PANE_KEYS:
-            action = QAction(PANE_TITLES[key], self)
-            action.triggered.connect(partial(pane_docks.raise_pane, key))
+        self._pane_docks = pane_docks
+        self._pane_actions: dict[str, QAction] = {}
+        for key in pane_docks.docks:
+            action = self._make_pane_action(key)
+            self._pane_actions[key] = action
             self.addAction(action)
         self.addSeparator()
         reset_action = QAction("Reset pane layout", self)
@@ -116,6 +118,38 @@ class ViewMenu(QMenu):
             action.triggered.connect(partial(self._nudge_font_scale, delta))
             self.font_menu.addAction(action)
         self.addMenu(self.font_menu)
+
+    def _make_pane_action(self, key: str) -> QAction:
+        action = QAction(PANE_TITLES[key], self)
+        action.triggered.connect(partial(self._pane_docks.raise_pane, key))
+        return action
+
+    def set_pane_action(self, key: str, present: bool) -> None:
+        """Show or hide pane ``key``'s raise action (an optional pane
+        added or removed while the window runs), keeping the actions in
+        :data:`~_pva.views.pane_docks.PANE_KEYS` order ahead of the
+        first separator.  A request matching the current state does
+        nothing."""
+        if present == (key in self._pane_actions):
+            return
+        if not present:
+            action = self._pane_actions.pop(key)
+            self.removeAction(action)
+            action.deleteLater()
+            return
+        action = self._make_pane_action(key)
+        later = PANE_KEYS[PANE_KEYS.index(key) + 1 :]
+        before = next(
+            (self._pane_actions[k] for k in later if k in self._pane_actions), None
+        )
+        if before is None:
+            before = next(a for a in self.actions() if a.isSeparator())
+        self.insertAction(before, action)
+        self._pane_actions = {
+            k: action if k == key else self._pane_actions[k]
+            for k in PANE_KEYS
+            if k == key or k in self._pane_actions
+        }
 
     def _nudge_font_scale(self, delta: float | None, *_args: object) -> float:
         """Step (or reset, ``delta=None``) the UI font scale and notify

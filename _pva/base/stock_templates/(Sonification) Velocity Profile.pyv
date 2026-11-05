@@ -1,0 +1,139 @@
+version: 1.12.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [2460, 0]
+- id: 1
+  type: MAS File
+  title: Coronal run
+  position: [40, 60]
+  params:
+    source: psi-data-utils-run
+    dataset: MAS corona
+    quantities:
+    - {name: vr, quantity: ''}
+    - {name: vt, quantity: ''}
+    - {name: vp, quantity: ''}
+- id: 2
+  type: Vector Field
+  title: V field
+  position: [340, 60]
+- id: 3
+  type: Read
+  title: Radial Line
+  position: [640, 60]
+  params:
+    method: index
+    t_index: [55, 55]
+    p_index: [48, 48]
+  locks:
+  - t_index
+  - p_index
+- id: 4
+  type: Plot
+  title: Plot
+  position: [930, 0]
+  params:
+    form: points
+    render_points_as_spheres: true
+    point_size: 5.0
+    cmap: viridis
+- id: 5
+  type: Magnitude
+  title: Speed
+  position: [970, 180]
+- id: 6
+  type: Pitch Map
+  title: Speed Pitch
+  position: [1270, 180]
+  params:
+    percentiles: [1.0, 99.0]
+- id: 7
+  type: Absolute
+  title: '|v_theta|'
+  position: [970, 300]
+  params:
+    target: [values_theta]
+- id: 8
+  type: Level Map
+  title: Theta Level
+  position: [1270, 300]
+  params:
+    percentiles: [1.0, 99.0]
+- id: 9
+  type: Absolute
+  title: '|v_phi|'
+  position: [970, 420]
+  params:
+    target: [values_phi]
+- id: 10
+  type: Level Map
+  title: Phi Level
+  position: [1270, 420]
+  params:
+    percentiles: [1.0, 99.0]
+- id: 11
+  type: Oscillator
+  title: Theta Voice
+  position: [1570, 180]
+- id: 12
+  type: Oscillator
+  title: Phi Voice
+  position: [1570, 300]
+- id: 13
+  type: Stereo
+  title: Stereo
+  position: [1870, 180]
+- id: 14
+  type: Speaker
+  title: Speaker
+  position: [2170, 180]
+edges:
+- {src: 1, dst: 2, port: r, component: vr}
+- {src: 1, dst: 2, port: t, component: vt}
+- {src: 1, dst: 2, port: p, component: vp}
+- {src: 2, dst: 3, port: reader}
+- {src: 3, dst: 4, port: in}
+- {src: 3, dst: 5, port: v}
+- {src: 5, dst: 6, port: x}
+- {src: 3, dst: 7, port: x}
+- {src: 7, dst: 8, port: x, component: values_theta}
+- {src: 3, dst: 9, port: x}
+- {src: 9, dst: 10, port: x, component: values_phi}
+- {src: 6, dst: 11, port: f}
+- {src: 8, dst: 11, port: a}
+- {src: 6, dst: 12, port: f}
+- {src: 10, dst: 12, port: a}
+- {src: 11, dst: 13, port: left}
+- {src: 12, dst: 13, port: right}
+- {src: 13, dst: 14, port: x}
+- {src: 4, dst: 0, port: scene}
+groups:
+- {id: 0, name: V Vector Field, members: [1, 2, 3], collapsed: false, parent: null}
+- {id: 1, name: Radial Line Audio, members: [5, 6, 7, 8, 9, 10, 11, 12, 13, 14], collapsed: false, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    (Sonification) Velocity Profile listens to the solar wind along one radial line through a MAS corona run. The radial velocity, theta and phi components are read as a vector field, and a single Read pins one theta and one phi index so only the radial profile remains.
+
+    Pitch follows the flow speed |v| outward along the line (220 to 880 Hz). The left ear's loudness follows |v_theta| and the right ear's loudness follows |v_phi|, so each ear gets louder where the flow turns more toward theta (left) or phi (right), relative to the rest of the line. The Plot shows the same line as points, colored by the first array.
+
+    To listen (the sonification feature switch must be on), open the Audio pane, pick the Speaker, and press Play. Change t_index and p_index on the Radial Line node to pick a different line.
+
+    Built from: Groups ▸ Stock ▸ Fields ▸ V Vector Field; Groups ▸ Stock ▸ Sonification ▸ Stereo Voices.
+- id: 1
+  title: V Vector Field
+  body: The MAS corona velocity components (vr, vt, vp) as a vector field, read along one radial line.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Radial Line Audio
+  body: Speed sets the pitch of both voices; the theta component sets the left-ear loudness and the phi component the right-ear loudness.
+  collapsed: true
+  group: 1
+camera: null
+plotter: 0

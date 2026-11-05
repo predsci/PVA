@@ -185,6 +185,8 @@ class CanvasTab(QWidget):
     reloadRequested = Signal()
     #: The cog button: open the Settings window.
     settingsRequested = Signal()
+    #: The sonification indicator was clicked: ask to toggle the feature.
+    sonificationToggleRequested = Signal()
 
     def __init__(
         self,
@@ -272,6 +274,16 @@ class CanvasTab(QWidget):
             button.setIcon(qta_icon(icon_key))
         pack_row(buttons_row)
         # After the packed row's trailing stretch: right-aligned.
+        #: The sonification indicator: shown only while the feature is on;
+        #: clicking it asks to toggle the feature.
+        self.sonification_button = QToolButton(content)
+        self.sonification_button.setText("Sonification")
+        self.sonification_button.setToolTip("Sonification features on")
+        self.sonification_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonIconOnly
+        )
+        self.sonification_button.setIcon(qta_icon("mdi.music-note"))
+        self.sonification_button.setVisible(False)
         self.reload_button = QToolButton(content)
         self.reload_button.setText("Reload")
         self.reload_button.setToolTip("Reload Session from file")
@@ -283,6 +295,7 @@ class CanvasTab(QWidget):
         self.settings_button.setToolTip("Settings…")
         self.settings_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
         self.settings_button.setIcon(qta_icon("mdi.cog"))
+        buttons_row.addWidget(self.sonification_button)
         buttons_row.addWidget(self.reload_button)
         buttons_row.addWidget(self.settings_button)
         icon_px = int(METRICS["icon_size"])
@@ -292,6 +305,7 @@ class CanvasTab(QWidget):
             self.fit_button,
             self.fit_selection_button,
             self.run_button,
+            self.sonification_button,
             self.reload_button,
             self.settings_button,
         ):
@@ -416,6 +430,9 @@ class CanvasTab(QWidget):
         self.auto_switch.toggled.connect(self.autoExecuteToggled)
         self.reload_button.clicked.connect(lambda: self.reloadRequested.emit())
         self.settings_button.clicked.connect(lambda: self.settingsRequested.emit())
+        self.sonification_button.clicked.connect(
+            lambda: self.sonificationToggleRequested.emit()
+        )
 
         self.refresh_style()
         for attr, key in self._GRID_KEYS:
@@ -463,6 +480,11 @@ class CanvasTab(QWidget):
     def set_reload_enabled(self, flag: bool) -> None:
         """Enable :attr:`reload_button` (the session has a file)."""
         self.reload_button.setEnabled(bool(flag))
+
+    def set_sonification_indicator(self, on: bool) -> None:
+        """Show :attr:`sonification_button` while the sonification
+        feature is on; hide it otherwise."""
+        self.sonification_button.setVisible(bool(on))
 
     # -- Auto execution --------------------------------------------------
 

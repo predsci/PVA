@@ -19,7 +19,7 @@ callables: each maps a tuple of input units to the output unit.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -28,6 +28,7 @@ import astropy.units as u
 from ..utils.registry import Registry
 from .engines.abc import Engine
 from .errors import ValidationError
+from .features import feature_enabled
 from .nodes.abc import Node
 
 __all__ = [
@@ -35,6 +36,7 @@ __all__ = [
     "NodeSpec",
     "NODE_REGISTRY",
     "register_node",
+    "hidden_types",
     "UnitPolicy",
     "preserve",
     "dimensionless",
@@ -81,12 +83,18 @@ class NodeSpec:
         The qtawesome-style icon key (e.g. ``'mdi.file-outline'``).
     menu_path : tuple of str
         The Nodes-menu tree path (e.g. ``('Functions', 'Binary Functions')``).
+    feature : str, optional
+        The :mod:`~_pva.base.features` switch gating where the type is
+        offered to the user; ``None`` (the default) is always offered.
+        A gated type stays registered, so sessions containing it load
+        whatever the switch says.
     """
 
     cls: type[Node]
     family: str
     icon: str
     menu_path: tuple[str, ...]
+    feature: str | None = None
 
     def __post_init__(self) -> None:
         if not (isinstance(self.cls, type) and issubclass(self.cls, Node)):
@@ -112,6 +120,7 @@ def register_node(
     icon: str,
     menu_path: Sequence[str],
     name: str | None = None,
+    feature: str | None = None,
 ) -> Callable[[_N], _N]:
     """Class decorator registering a Node subclass in :data:`NODE_REGISTRY`.
 
@@ -127,6 +136,9 @@ def register_node(
         The Nodes-menu tree path.
     name : str, optional
         The type name to register under; defaults to the class name.
+    feature : str, optional
+        The feature switch gating where the type is offered (see
+        :attr:`NodeSpec.feature`).
 
     Raises
     ------
@@ -138,11 +150,36 @@ def register_node(
 
     def _register(cls: _N) -> _N:
         type_name = name if name is not None else cls.__name__
-        NODE_REGISTRY.register(type_name, NodeSpec(cls, family, icon, tuple(menu_path)))
+        NODE_REGISTRY.register(
+            type_name, NodeSpec(cls, family, icon, tuple(menu_path), feature)
+        )
         cls.type_name = type_name
         return cls
 
     return _register
+
+
+def hidden_types(type_names: Iterable[str]) -> tuple[str, ...]:
+    """The registered names among ``type_names`` whose feature is off.
+
+    Parameters
+    ----------
+    type_names : iterable of str
+        Node type names, e.g. those a template or session file uses.
+
+    Returns
+    -------
+    tuple of str
+        The names whose :attr:`NodeSpec.feature` is disabled, in input
+        order.  Unregistered names are ignored (the loader reports
+        those separately).
+    """
+    return tuple(
+        name
+        for name in type_names
+        if name in NODE_REGISTRY
+        and not feature_enabled(NODE_REGISTRY.get(name).feature)
+    )
 
 
 # ---------------------------------------------------------------------------

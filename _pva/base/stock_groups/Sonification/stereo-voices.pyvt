@@ -1,0 +1,25 @@
+version: 1.12.0
+name: Stereo Voices
+nodes:
+- type: Oscillator
+  title: Left Voice
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+- type: Oscillator
+  title: Right Voice
+  position: [0, 120]
+  ports: {inputs: left, outputs: right}
+- type: Stereo
+  title: Stereo
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+- type: Speaker
+  title: Speaker
+  position: [600, 0]
+  ports: {inputs: left, outputs: right}
+edges:
+- {src: 0, dst: 2, port: left}
+- {src: 1, dst: 2, port: right}
+- {src: 2, dst: 3, port: x}
+groups: []
+notes: []

@@ -18,8 +18,9 @@ offscreen ``QApplication`` for pyvista-free widget modules),
 (``FakeTracerMP`` monkeypatched into the tracer engine module),
 :func:`stub_engine` (a fresh :class:`~_pva.tests.helpers.StubEngine`),
 :func:`restore_style` (snapshot/restore the live ``views.style``
-tables).  The markers they pair with (``realdata``, ``network``,
-``gui``) are declared in ``pyproject.toml``.
+tables), :func:`sonification` (the sonification feature switched on;
+an autouse fixture resets the feature cache around every test).  The
+markers they pair with (``realdata``, ``network``, ``gui``) are declared in ``pyproject.toml``.
 
 Plain (non-fixture) test doubles and payload factories live in
 ``helpers.py`` alongside this file.
@@ -28,6 +29,7 @@ Plain (non-fixture) test doubles and payload factories live in
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +37,7 @@ import psi_io
 import pytest
 
 from _pva.base import custom_colormaps
+from _pva.base.features import SONIFICATION_ENV, reset_feature_cache
 from _pva.base.opacity_functions import clear_overlay, set_library
 from _pva.tests.helpers import (
     MAS_F,
@@ -45,6 +48,16 @@ from _pva.tests.helpers import (
     StubEngine,
     write_mas_file,
 )
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Isolate the whole session from the caller's PVA home and
+    sonification switch before any test module is collected, so
+    import-time listings of the stock files (parametrized ids) see the
+    default, feature-off world."""
+    os.environ["PVA_HOME"] = tempfile.mkdtemp(prefix="pva-test-home-")
+    os.environ.pop(SONIFICATION_ENV, None)
+    reset_feature_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -65,6 +78,26 @@ def pva_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     clear_overlay()
     custom_colormaps.set_library(None)
     custom_colormaps.clear_overlay()
+
+
+@pytest.fixture(autouse=True)
+def _reset_features():
+    """Forget the process-wide feature-switch answers around every test
+    so one test's environment never leaks into the next."""
+    reset_feature_cache()
+    yield
+    reset_feature_cache()
+
+
+@pytest.fixture
+def sonification(monkeypatch: pytest.MonkeyPatch):
+    """Turn the sonification feature on for the test: the Sonification
+    menu entries, acceptor rows, Audio pane and Speaker demand root
+    exist only while it is on."""
+    monkeypatch.setenv(SONIFICATION_ENV, "1")
+    reset_feature_cache()
+    yield
+    reset_feature_cache()
 
 
 #: Local directories real MAS sample data might live under, in the

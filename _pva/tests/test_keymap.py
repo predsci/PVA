@@ -33,6 +33,17 @@ class TestKeymap:
             assert type_name in NODE_REGISTRY, command
             assert type_name in addable, command
 
+    def test_feature_toggle_chord_is_not_bound(self):
+        # The hidden sonification toggle is an unlisted QShortcut; no
+        # command may claim its chord.
+        from PySide6.QtGui import QKeySequence
+
+        from _pva.views.feature_toggle import FEATURE_TOGGLE_KEYS
+
+        chord = QKeySequence(FEATURE_TOGGLE_KEYS)
+        for command in keymap.KEYMAP:
+            assert chord not in keymap.key_sequences(command), command
+
     def test_group_commands_bound(self):
         assert keymap.key_sequences("graph.group")[0].toString() == "Ctrl+G"
         assert keymap.key_sequences("graph.ungroup")[0].toString() == "Ctrl+Shift+G"

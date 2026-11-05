@@ -424,6 +424,10 @@ class PvaMainWindow(MainWindow):
             arm_pick=self.core.uinput.arm_plotter_pick,
             camera_views=self.camera_views,
             make_camera_node=self.core.editing.add_camera_node,
+            evaluate_now=self.core.dispatch.evaluate_now,
+            log=lambda source, message, ok: self.core.editing.log(
+                "info" if ok else "warning", message, title=source
+            ),
         )
         self.parameter_pane = self.pane_docks.parameter_pane
         self.terminal_pane = self.pane_docks.terminal_pane
@@ -469,6 +473,9 @@ class PvaMainWindow(MainWindow):
         )
         core.graph_model.nodeDirtied.connect(self.feedback_relay.node_dirtied)
         self.dataset_tables = install_dataset_tables(self)
+        core.dispatch.on_pass_completed = chain_callbacks(
+            core.dispatch.on_pass_completed, self.pane_docks.audio_pass_completed
+        )
         signal_close = getattr(self, "signal_close", None)
         if signal_close is not None:
             signal_close.connect(self.viewport.plotter.close)

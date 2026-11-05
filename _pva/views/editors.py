@@ -31,7 +31,7 @@ from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
 from cmap import Colormap
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QMouseEvent,
@@ -85,6 +85,7 @@ from ..base.units import (
 from ..models.params import ParameterSetModel, ParamRow
 from .colormap_dialog import open_colormap_editor
 from .datetime_edit import OptionalDateTimeEdit
+from .dial import DIAL_COMMIT_INTERVAL_MS, DialKnob, parse_dial_hint
 from .opacity_dialog import open_opacity_editor
 from .pattern_dialog import open_pattern_editor
 from .quantities_editor import make_quantities_editor
@@ -463,6 +464,7 @@ def display_row(row: ParamRow) -> tuple[ParamRow, Callable[[Any], Any]]:
                 row,
                 value=to_display(row.value, stored),
                 derived=to_display(row.derived, stored),
+                default=to_display(row.default, stored),
                 minimum=to_display(row.minimum, stored),
                 maximum=to_display(row.maximum, stored),
                 step=to_display(row.step, stored),
@@ -557,7 +559,114 @@ def make_spin_editor(
         w.blockSignals(False)
         w.setEnabled(r.enabled)
 
+    is_dial, log = parse_dial_hint(row.editor)
+    if is_dial and row.minimum is not None and row.maximum is not None:
+        return _wrap_with_dial(
+            spin,
+            update,
+            row,
+            integer=integer,
+            log=log,
+            commit=lambda v: commit(name, int(v) if integer and v is not None else back(v)),
+        )
     return spin, update
+
+
+def _sync_dial(dial: DialKnob, spin: Any, row: ParamRow) -> None:
+    """Bring ``dial`` in line with ``spin`` and the (display-unit)
+    ``row``: range, step, reset target (derived default, else the
+    declared default), blank state, and value."""
+    dial.blockSignals(True)
+    dial.setRange(float(row.minimum), float(row.maximum))
+    dial.setUnitStep(None if row.step is None else float(row.step))
+    reset = row.derived if row.derived is not None else row.default
+    dial.setDefault(None if reset is None else float(reset))
+    value = spin.optional_value()
+    if value is None:
+        dial.setValue(float(row.derived) if row.derived is not None else dial.minimum())
+        dial.setBlank(True)
+    else:
+        dial.setValue(float(value))
+    dial.setEnabled(row.enabled)
+    dial.blockSignals(False)
+
+
+def _wrap_with_dial(
+    spin: QWidget,
+    spin_update: Callable[[ParamRow], None],
+    row: ParamRow,
+    *,
+    integer: bool,
+    log: bool,
+    commit: Callable[[Any], None],
+) -> tuple[QWidget, Callable[[ParamRow], None]]:
+    """The ``[DialKnob][spin]`` composite a bounded INT/FLOAT row with
+    ``editor="dial"`` shows.  The spin box stays the value authority;
+    the knob follows it, updates it live while dragging, and commits
+    through the same ``commit`` -- throttled while dragging, finally
+    when the gesture ends."""
+    container = QWidget()
+    layout = QHBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(int(METRICS["form_row_spacing"]))
+    dial = DialKnob(integer=integer, log=log)
+    layout.addWidget(dial)
+    layout.addWidget(spin, 1)
+    _sync_dial(dial, spin, row)
+
+    # A drag commits live, at most once per interval; the release makes
+    # the final commit.
+    timer = QTimer(container)
+    timer.setSingleShot(True)
+    timer.setInterval(DIAL_COMMIT_INTERVAL_MS)
+
+    def on_drag(v: float) -> None:
+        spin.set_optional_value(int(round(v)) if integer else v)
+        if not timer.isActive():
+            timer.start()
+
+    def on_finished() -> None:
+        timer.stop()
+        commit(spin.optional_value())
+
+    def on_cleared() -> None:
+        timer.stop()
+        spin.set_optional_value(None)
+        commit(None)
+
+    def flush_pending_commit() -> None:
+        if timer.isActive():
+            timer.stop()
+            commit(spin.optional_value())
+
+    timer.timeout.connect(lambda: commit(spin.optional_value()))
+    container.flush_pending_commit = flush_pending_commit  # type: ignore[attr-defined]
+
+    def on_spin_edited(_v: Any) -> None:
+        _sync_dial(dial, spin, shown_row[0])
+
+    shown_row = [row]
+    dial.valueChanged.connect(on_drag)
+    dial.editingFinished.connect(on_finished)
+    dial.cleared.connect(on_cleared)
+    spin.edited.connect(on_spin_edited)
+
+    def update(r: ParamRow) -> None:
+        if dial.dragging:
+            # The model echo of an earlier live commit must not fight the
+            # gesture: refresh the knob's frame, leave its value and the
+            # spin where the drag put them.
+            shown = r if integer else display_row(r)[0]
+            dial.setRange(float(shown.minimum), float(shown.maximum))
+            dial.setUnitStep(None if shown.step is None else float(shown.step))
+            container.setEnabled(r.enabled)
+            return
+        spin_update(r)
+        shown_row[0] = r if integer else display_row(r)[0]
+        _sync_dial(dial, spin, shown_row[0])
+        container.setEnabled(r.enabled)
+
+    return container, update
 
 
 def make_range_editor(

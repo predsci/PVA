@@ -36,6 +36,7 @@ from .branding import DOCS_URL, FEEDBACK_URL, TEMPLATES_URL
 from .capture_ui import ExportMenu
 from .datafiles_ui import DatafileDownloadUI
 from .favorites_ui import FavoritesMenu, on_palette_accepted
+from .feature_toggle import install_feature_toggle
 from .keymap import key_sequences
 from .macro_ui import MacrosMenu
 from . import menus
@@ -189,6 +190,7 @@ def build_menus(window: PvaMainWindow) -> None:
     # installed application filter runs first, so a bare-digit macro
     # never fires inside a viewport.
     install_view_recall(window)
+    install_feature_toggle(window)
     for sequence in key_sequences("graph.delete"):
         shortcut = QShortcut(sequence, window.graph_view)
         shortcut.activated.connect(window._on_delete_selection)

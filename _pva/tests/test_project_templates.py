@@ -3,6 +3,7 @@ project-template discovery (SCHEMA, "GUI surfaces")."""
 
 from __future__ import annotations
 
+import importlib.resources
 from pathlib import Path
 
 import pytest
@@ -24,12 +25,14 @@ from _pva.base.project_templates import (
     stock_project_templates,
     user_project_templates,
 )
+from _pva.base.registries import hidden_types
 from _pva.base.session import EXTENSION, load_session
 from _pva.base.templates import (
     TemplateTree,
     instantiate_template,
     load_template,
     stock_groups,
+    template_node_types,
 )
 
 
@@ -104,6 +107,50 @@ def _all_labels(tree: TemplateTree) -> set[str]:
 #: "referenced in notes" requirement checks a project template's group
 #: names against this set.
 _STOCK_GROUP_LABELS: set[str] = _all_labels(stock_groups())
+
+
+def _write_pyv(path: Path, *types: str) -> Path:
+    path.write_text(
+        yaml.safe_dump({"nodes": [{"type": name} for name in types]}),
+        encoding="utf-8",
+    )
+    return path
+
+
+class TestOfferedOnly:
+    def test_hides_gated_project_by_default(self, tmp_path: Path):
+        _write_pyv(tmp_path / "plain.pyv", "Read")
+        _write_pyv(tmp_path / "listen.pyv", "Read", "Speaker")
+        tree = scan_project_tree(tmp_path, offered_only=True)
+        assert [name for name, _ in tree.entries] == ["plain"]
+
+    def test_shows_gated_project_when_feature_on(self, tmp_path: Path, sonification):
+        _write_pyv(tmp_path / "plain.pyv", "Read")
+        _write_pyv(tmp_path / "listen.pyv", "Speaker")
+        tree = scan_project_tree(tmp_path, offered_only=True)
+        assert [name for name, _ in tree.entries] == ["listen", "plain"]
+
+    def test_default_scan_lists_gated_project_without_opening_it(self, tmp_path: Path):
+        path = _touch(tmp_path / "listen.pyv", "not: [valid yaml")
+        tree = scan_project_tree(tmp_path)
+        assert tree.entries == (("listen", path),)
+
+    def test_nested_folder_filtered(self, tmp_path: Path):
+        (tmp_path / "Sound").mkdir()
+        _write_pyv(tmp_path / "Sound" / "listen.pyv", "Speaker")
+        assert scan_project_tree(tmp_path, offered_only=True).is_empty
+
+    def test_stock_projects_have_no_hidden_files_by_default(self):
+        root = Path(str(importlib.resources.files("_pva.base") / "stock_templates"))
+        listed = {path for _, path in stock_project_templates().iter_paths()}
+        for path in root.rglob("*" + EXTENSION):
+            flagged = bool(hidden_types(template_node_types(path)))
+            assert (path in listed) is not flagged
+
+    def test_stock_projects_list_every_file_when_feature_on(self, sonification):
+        root = Path(str(importlib.resources.files("_pva.base") / "stock_templates"))
+        listed = {path for _, path in stock_project_templates().iter_paths()}
+        assert listed == set(root.rglob("*" + EXTENSION))
 
 
 class TestStockProjectTemplates:
@@ -477,3 +524,79 @@ def test_in_situ_vs_model_converts_model_to_gauss() -> None:
     assert source["params"] == {"method": "points"}
     consumer = next(e for e in doc["edges"] if e["src"] == convert["id"])
     assert by_id[consumer["dst"]]["type"] == "Plot"
+
+
+# ---------------------------------------------------------------------------
+# Stock project templates gated behind the sonification feature
+# ---------------------------------------------------------------------------
+
+_GATED_STOCK_PROJECT_TEMPLATES: tuple[str, ...] = (
+    "(Sonification) In Situ vs Model",
+    "(Sonification) Null Point Notes",
+    "(Sonification) Slice Chords",
+    "(Sonification) Velocity Profile",
+)
+
+
+#: The stock listing as seen at collection time (module import).
+_COLLECTED: set[str] = set(stock_project_templates().flat())
+
+
+def _stock_project_root() -> Path:
+    return Path(str(importlib.resources.files("_pva.base") / "stock_templates"))
+
+
+class TestGatedStockProjectTemplates:
+    def test_collection_time_listing_ignores_the_callers_environment(self):
+        assert not _COLLECTED & set(_GATED_STOCK_PROJECT_TEMPLATES)
+
+    def test_gated_titles_are_exactly_the_four(self):
+        gated = {
+            path.stem
+            for path in _stock_project_root().rglob("*" + EXTENSION)
+            if hidden_types(template_node_types(path))
+        }
+        assert gated == set(_GATED_STOCK_PROJECT_TEMPLATES)
+
+    def test_absent_from_the_default_tree(self):
+        listed = {name for name, _ in stock_project_templates().iter_paths()}
+        assert not listed & set(_GATED_STOCK_PROJECT_TEMPLATES)
+
+    @pytest.mark.parametrize("label", _GATED_STOCK_PROJECT_TEMPLATES)
+    def test_gated_template_is_well_formed(self, label: str, sonification) -> None:
+        from _pva.base.nodes.sonification import SpeakerNode
+
+        path = stock_project_templates().flat()[label]
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert compatible(doc["version"])
+        graph = load_session(path)
+
+        assert isinstance(graph.node(graph.main_plotter_id), XYZPlotterNode)
+        plotter_ids = {n.id for n in graph.nodes() if isinstance(n, PlotterNode)}
+        scene_srcs = {
+            edge.src
+            for edge in graph.data_edges()
+            if edge.dst in plotter_ids and edge.port == "scene"
+        }
+        for node in graph.nodes():
+            if isinstance(node, PlotNode):
+                assert node.id in scene_srcs, f"{label}: Plot {node.id} not in scene"
+            if node.id != graph.main_plotter_id:
+                assert node.id in scene_srcs or any(
+                    node.id in (e.src, e.dst) for e in graph.data_edges()
+                ), f"{label}: node {node.id} is wired to nothing"
+
+        speakers = [n for n in graph.nodes() if isinstance(n, SpeakerNode)]
+        assert speakers, f"{label}: no Speaker"
+        for speaker in speakers:
+            assert any(e.dst == speaker.id for e in graph.data_edges()), (
+                f"{label}: Speaker {speaker.id} has no connected input"
+            )
+
+        for entry in doc["nodes"]:
+            assert "state" not in entry and "cache_policy" not in entry
+        free_notes = [n for n in graph.notes() if n.host is None]
+        assert any(n.body.strip() for n in free_notes)
+        hosted = {n.host[1] for n in graph.notes() if n.host and n.host[0] == "group"}
+        for group in graph.groups():
+            assert group.id in hosted, f"{label}: group {group.name!r} has no note"

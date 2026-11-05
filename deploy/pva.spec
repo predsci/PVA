@@ -15,12 +15,16 @@ that a hand-tuned, version-controlled spec beats regenerating one).
 
 import glob
 import os
+import re
 import sys
 
 from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 REPO_ROOT = os.path.dirname(os.path.abspath(SPECPATH))
 PVA_VERSION = os.environ.get("PVA_VERSION", "0.0.0")
+# Info.plist versions must be numeric: drop the optional trailing variant
+# letter (``1.10.1s`` -> ``1.10.1``); file names keep the full string.
+PVA_PLIST_VERSION = re.sub(r"(?<=\d)[a-z]$", "", PVA_VERSION)
 # Bundle's minimum macOS (LSMinimumSystemVersion); deploy.sh sets it per variant.
 PVA_MIN_MACOS = os.environ.get("PVA_MIN_MACOS", "15.0")
 # deploy.sh exports the Developer ID identity (never the ad-hoc "-");
@@ -105,8 +109,10 @@ binaries = []
 # import already reaches PyInstaller's own import-graph walk, but it
 # is listed explicitly for safety. scipy.interpolate backs the smooth
 # custom opacity functions (_pva.base.opacity_functions), imported
-# inside the sampling method.
-hiddenimports = ["psutil", "scipy.interpolate"]
+# inside the sampling method. PySide6.QtMultimedia backs the Audio
+# pane's playback (_pva.views.audio_player) and is imported lazily
+# there; verify plugins/multimedia is present in the built app.
+hiddenimports = ["psutil", "scipy.interpolate", "PySide6.QtMultimedia"]
 
 for _pkg in _COLLECT_ALL_PACKAGES:
     _datas, _binaries, _hiddenimports = collect_all(_pkg)
@@ -308,8 +314,8 @@ app = BUNDLE(
     icon=os.path.join(REPO_ROOT, "deploy", "icon", "pva.icns"),
     bundle_identifier="com.predsci.pva",
     info_plist={
-        "CFBundleShortVersionString": PVA_VERSION,
-        "CFBundleVersion": PVA_VERSION,
+        "CFBundleShortVersionString": PVA_PLIST_VERSION,
+        "CFBundleVersion": PVA_PLIST_VERSION,
         "NSHumanReadableCopyright": f"{PVA_COPYRIGHT} Apache 2.0 license",
         "NSHighResolutionCapable": True,
         "LSMinimumSystemVersion": PVA_MIN_MACOS,

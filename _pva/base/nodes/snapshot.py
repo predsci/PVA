@@ -26,6 +26,7 @@ import numpy as np
 from astropy import units as u
 
 from ...utils.typing import PathLike
+from ..audio import AudioSignal
 from ..dataset import (
     FieldLines,
     GridDataset,
@@ -54,6 +55,7 @@ _SNAPSHOT_TYPES = (
     StackDataset,
     VolumeDataset,
     MeshDataset,
+    AudioSignal,
 )
 
 
@@ -190,6 +192,11 @@ def _payload_meta(
             meta["faces"] = faces_key
         if isinstance(payload, StackDataset) and payload.time is not None:
             meta["time"] = _quantity_entry(arrays, f"{prefix}time", payload.time)
+    elif isinstance(payload, AudioSignal):
+        arrays[f"{prefix}samples"] = payload.samples
+        meta["sample_rate"] = payload.sample_rate
+        meta["voices"] = list(payload.voices)
+        meta["samples"] = f"{prefix}samples"
     elif isinstance(payload, VolumeDataset):
         meta["origin"] = _quantity_entry(arrays, f"{prefix}origin", payload.origin)
         meta["spacing"] = _quantity_entry(arrays, f"{prefix}spacing", payload.spacing)
@@ -340,6 +347,13 @@ def _load_one(data: Any, meta: dict[str, Any], where: str, base_dir: Path) -> ob
             for entry in meta["values"]
         }
         return VolumeDataset(origin, spacing, values)
+    if cls_name == "AudioSignal":
+        key = meta.get("samples", "samples")
+        if key not in data:
+            raise SessionError(f"{where}: missing array {key!r}")
+        return AudioSignal(
+            data[key], int(meta["sample_rate"]), tuple(meta.get("voices", ()))
+        )
     if cls_name == "MeshDataset":
         return _load_mesh(meta, where, base_dir)
     raise SessionError(f"{where}: unknown payload class {cls_name!r}")

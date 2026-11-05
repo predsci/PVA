@@ -61,6 +61,13 @@ class TestParseHeadless:
         assert args.keep_frames is False
         assert args.frames_only is False
 
+    def test_sonification_flag_parses_with_headless(self):
+        args = parse_headless(
+            ["--headless", "a.pyv", "--screenshot", "o.png", "--sonification"]
+        )
+        assert isinstance(args, HeadlessArgs)
+        assert args.screenshot == Path("o.png")
+
     def test_frames_only_flag(self):
         args = parse_headless(["--headless", "a.pyv", "--animate", "--frames-only"])
         assert args.frames_only is True

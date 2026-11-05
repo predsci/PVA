@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, ClassVar, NoReturn
 
+from ..audio import AudioSignal
 from ..dataset import GridDataset, StackDataset, SurfaceDataset, VolumeDataset
 from ..engines.abc import Engine
 from ..errors import EvaluationError, ValidationError
@@ -110,7 +111,8 @@ class Kind:
         One of ``'primitive'`` | ``'dataset'`` | ``'generator'`` |
         ``'render'``.
     subtype : str, optional
-        The refinement (``'number'`` / ``'array'`` for primitives;
+        The refinement (``'number'`` / ``'array'`` / ``'time'`` /
+        ``'audio'`` for primitives;
         ``'grid'`` / ``'stack'`` / ``'surface'`` / ``'volume'`` for
         datasets; ``'reader'`` / ``'tracer'`` / ``'spacecraft'`` for
         generators; ``'actor'`` / ``'camera'`` for render).  ``None`` on
@@ -160,7 +162,7 @@ def kind_of(payload: object) -> Kind:
     Parameters
     ----------
     payload : object
-        A payload value: `Number`, `Array`, `MeshDataset`,
+        A payload value: `Number`, `Array`, `AudioSignal`, `MeshDataset`,
         `GridDataset`, `StackDataset` / `FieldLines` / `SurfaceDataset`,
         `VolumeDataset`, or an `Engine` handle.  A `FileRef` is never a
         payload (Stage b, "readers as primitives") — it is the Reader
@@ -169,7 +171,7 @@ def kind_of(payload: object) -> Kind:
     Returns
     -------
     Kind
-        ``primitive(number|array)``, ``dataset(mesh)``,
+        ``primitive(number|array|time|audio)``, ``dataset(mesh)``,
         ``dataset(grid)``, ``dataset(stack)``, ``dataset(surface)``,
         ``dataset(volume)``, or ``generator(<engine subtype>)``.
 
@@ -184,6 +186,8 @@ def kind_of(payload: object) -> Kind:
         return Kind("primitive", "array")
     if isinstance(payload, TimeStamp):
         return Kind("primitive", "time")
+    if isinstance(payload, AudioSignal):
+        return Kind("primitive", "audio")
     if isinstance(payload, MeshDataset):  # checked before the array datasets
         return Kind("dataset", "mesh")
     if isinstance(payload, VolumeDataset):  # checked before GridDataset
@@ -202,7 +206,7 @@ def kind_of(payload: object) -> Kind:
         return Kind("render", "camera")
     raise ValidationError(
         f"{type(payload).__name__} is not a payload type; expected Number, "
-        "Array, TimeStamp, MeshDataset, GridDataset, StackDataset, "
+        "Array, TimeStamp, AudioSignal, MeshDataset, GridDataset, StackDataset, "
         "FieldLines, SurfaceDataset, VolumeDataset, Engine, RenderSpec, "
         "or CameraSpec"
     )

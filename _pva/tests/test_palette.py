@@ -56,6 +56,24 @@ class TestPaletteEntries:
         assert entry.context in entry.label
 
 
+class TestRefreshNodeEntries:
+    def test_follows_the_feature_switch(self, offscreen_qapp, sonification):
+        import os
+
+        from _pva.base.features import set_sonification
+
+        pal = palette.QuickAddPalette(NODE_REGISTRY)
+        names = lambda: {e.name for e in pal._node_entries}  # noqa: E731
+        assert "Speaker" in names()
+        os.environ.pop("PVA_SONIFICATION")
+        set_sonification(False)
+        pal.refresh_node_entries()
+        assert "Speaker" not in names()
+        set_sonification(True)
+        pal.refresh_node_entries()
+        assert "Speaker" in names()
+
+
 class TestFuzzyScore:
     def test_subsequence_matches_and_non_subsequence_does_not(self):
         assert palette.fuzzy_score("gv", "GridVector") is not None

@@ -147,6 +147,24 @@ class TestEmptySelection:
         assert bar.output_combo.isEnabled() is False
 
 
+class TestSonificationIndicator:
+    def test_hidden_by_default_and_shown_on_request(self, offscreen_qapp, restore_style):
+        bar, _view = _tab(GraphModel(Graph()))
+        assert bar.sonification_button.isVisibleTo(bar) is False
+        bar.set_sonification_indicator(True)
+        assert bar.sonification_button.isVisibleTo(bar) is True
+        bar.set_sonification_indicator(False)
+        assert bar.sonification_button.isVisibleTo(bar) is False
+
+    def test_click_requests_the_toggle(self, offscreen_qapp, restore_style):
+        bar, _view = _tab(GraphModel(Graph()))
+        seen: list[bool] = []
+        bar.sonificationToggleRequested.connect(lambda: seen.append(True))
+        bar.set_sonification_indicator(True)
+        bar.sonification_button.click()
+        assert seen == [True]
+
+
 class TestSingleSelection:
     def test_shows_position_and_edits_live(self, offscreen_qapp, restore_style):
         gmodel = GraphModel(Graph())
@@ -684,7 +702,8 @@ class TestRowPacking:
         gmodel = GraphModel(Graph())
         tab, _view = _tab(gmodel)
         row = tab.buttons_row
-        assert row.itemAt(row.count() - 3).spacerItem() is not None
+        assert row.itemAt(row.count() - 4).spacerItem() is not None
+        assert row.itemAt(row.count() - 3).widget() is tab.sonification_button
         assert row.itemAt(row.count() - 2).widget() is tab.reload_button
         assert row.itemAt(row.count() - 1).widget() is tab.settings_button
 

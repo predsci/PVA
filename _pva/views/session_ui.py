@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any
 from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QFileDialog, QMessageBox, QWidget
 
+from ..base.features import sonification_enabled
 from ..base.paths import ensure_dir, sessions_dir, templates_dir
 from ..base.recents import (
     clear_recents as _clear_recents_file,
@@ -67,12 +68,14 @@ if TYPE_CHECKING:
 __all__ = ["window_title", "ask_discard", "SessionFiles"]
 
 
-def window_title(path: PathLike | None) -> str:
+def window_title(path: PathLike | None, *, sonification: bool = False) -> str:
     """The main window's title: the session file's name, or
     ``"untitled"`` when no path is known (SCHEMA "GUI surfaces": the
-    title shows the session file name or "untitled")."""
+    title shows the session file name or "untitled"), with a
+    `` · Sonification`` suffix while the sonification feature is on."""
     name = Path(path).name if path is not None else "untitled"
-    return f"PVA — {name}"
+    suffix = " · Sonification" if sonification else ""
+    return f"PVA — {name}{suffix}"
 
 
 def ask_discard(parent: QWidget | None) -> str:
@@ -339,8 +342,13 @@ class SessionFiles(QObject):
 
     def update_title(self) -> None:
         """Re-render the main window's title from
-        :attr:`~_pva.controllers.session.SessionController.current_path`."""
-        self._window.setWindowTitle(window_title(self.session.current_path))
+        :attr:`~_pva.controllers.session.SessionController.current_path`,
+        with the sonification suffix while that feature is on."""
+        self._window.setWindowTitle(
+            window_title(
+                self.session.current_path, sonification=sonification_enabled()
+            )
+        )
         if self.on_path_changed is not None:
             self.on_path_changed(self.session.current_path)
 

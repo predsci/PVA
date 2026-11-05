@@ -156,6 +156,10 @@ class ParamRow:
     editor : str or None
         The specialized editor the form offers beside the generic one
         (:attr:`~_pva.base.params.Parameter.editor`).
+    default : object or None
+        The parameter's declared default
+        (:attr:`~_pva.base.params.Parameter.default`), for an editor's
+        reset gesture.
     """
 
     name: str
@@ -186,6 +190,7 @@ class ParamRow:
     display_units: tuple[str | None, ...] | None
     fields: tuple[FieldSpec, ...] | None
     editor: str | None = None
+    default: Any = None
 
 
 class ParameterSetModel(BaseModel):
@@ -397,6 +402,7 @@ class ParameterSetModel(BaseModel):
             display_units=param.display_units,
             fields=fields,
             editor=param.editor,
+            default=param.default,
         )
 
     # -- editing (delegation only) --------------------------------------------

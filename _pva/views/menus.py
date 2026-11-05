@@ -136,6 +136,7 @@ from PySide6.QtWidgets import (
 
 from ..base.acceptors import FLAT_CAP, split_for_menu
 from ..base.errors import SessionError
+from ..base.features import feature_enabled
 from ..base.paths import groups_dir
 from ..base.project_templates import stock_project_templates, user_project_templates
 from ..base.registries import NodeSpec
@@ -158,6 +159,8 @@ __all__ = [
     "addable_specs",
     "menu_tree",
     "build_add_menu",
+    "clear_menu_tree",
+    "refill_add_menu",
     "build_acceptor_menu",
     "recent_entries",
     "FileMenu",
@@ -197,9 +200,13 @@ def addable_specs(
     One definition of addable, shared by the Nodes menu and the quick-add
     palette: a type with a non-empty ``menu_path`` (the Snapshot node
     registers with an empty path -- it is created by Deep Copy, never
-    added).
+    added) and whose feature switch, if any, is on.
     """
-    return [(type_name, spec) for type_name, spec in registry.items() if spec.menu_path]
+    return [
+        (type_name, spec)
+        for type_name, spec in registry.items()
+        if spec.menu_path and feature_enabled(spec.feature)
+    ]
 
 
 def _tree_from_specs(specs: list[tuple[str, NodeSpec]]) -> dict[str, Any]:
@@ -325,8 +332,8 @@ def build_add_menu(
     Notes
     -----
     The returned menu carries its :class:`_MenuClickTracker` as
-    ``menu.click_tracker`` (tests only -- nothing else needs it,
-    ``on_add`` already reads it through the closure above).
+    ``menu.click_tracker``, kept for :func:`refill_add_menu` (which hands
+    it to the rebuilt entries) and for tests.
     """
     menu = QMenu("Nodes", parent)
     tracker = _MenuClickTracker()
@@ -334,6 +341,31 @@ def build_add_menu(
     _fill_menu(menu, menu_tree(registry), on_add, tracker)
     menu.click_tracker = tracker
     return menu
+
+
+def clear_menu_tree(menu: QMenu) -> None:
+    """Empty ``menu`` and schedule its submenus for deletion.
+
+    ``QMenu.clear`` removes the actions, including the submenu entries,
+    but leaves the submenu widgets alive as children of ``menu``; those
+    are queued for deletion here so refilling does not accumulate them.
+    """
+    submenus = [child for child in menu.children() if isinstance(child, QMenu)]
+    menu.clear()
+    for child in submenus:
+        child.deleteLater()
+
+
+def refill_add_menu(
+    menu: QMenu,
+    registry: Registry[str, NodeSpec],
+    on_add: Callable[..., None],
+) -> None:
+    """Rebuild a menu made by :func:`build_add_menu` from the registry's
+    current gated state, keeping its click tracker (so a feature switch
+    flipped at runtime shows or hides the gated entries)."""
+    clear_menu_tree(menu)
+    _fill_menu(menu, menu_tree(registry), on_add, menu.click_tracker)
 
 
 # ---------------------------------------------------------------------------
@@ -1320,6 +1352,14 @@ class GroupsMenu(QMenu):
         apply_shortcut(save_action, "graph.save_group")
         save_action.triggered.connect(lambda *_a: self._on_save_template())
         self.addAction(save_action)
+
+    def refresh_stock(self) -> None:
+        """Rebuild the Stock submenu from the stock groups now offered
+        (a feature switch flipped at runtime shows or hides entries)."""
+        clear_menu_tree(self._stock_menu)
+        _fill_template_menu(
+            self._stock_menu, stock_groups(), self._on_template_picked
+        )
 
     def set_selection_state(self, n_selected: int, any_grouped: bool) -> None:
         """Enable/disable Group / Ungroup per :func:`groups_menu_spec`."""

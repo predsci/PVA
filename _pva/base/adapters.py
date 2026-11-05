@@ -24,6 +24,7 @@ from collections.abc import Iterable
 import numpy as np
 from astropy import units as u
 
+from .audio import AudioSignal
 from .dataset import GridDataset, StackDataset
 from .errors import EvaluationError, ValidationError
 from .geometry import points_from_payload
@@ -43,12 +44,14 @@ __all__ = [
 
 _NUMBER = Kind("primitive", "number")
 _ARRAY = Kind("primitive", "array")
+_AUDIO = Kind("primitive", "audio")
 
 #: What a payload of a given kind may become (in order of preference).
 #: Volume, time, generator and render payloads adapt to nothing.
 COERCIONS: dict[Kind, tuple[Kind, ...]] = {
     _NUMBER: (_ARRAY,),
     _ARRAY: (_NUMBER,),
+    _AUDIO: (_ARRAY,),
     Kind("dataset", "grid"): (_ARRAY, _NUMBER),
     Kind("dataset", "stack"): (_ARRAY, _NUMBER),
     Kind("dataset", "surface"): (_ARRAY, _NUMBER),
@@ -201,6 +204,11 @@ def adapt_payload(port: Port, payload: object) -> object:
     if port.accepts(kind) or not admits(port.accepted, kind):
         return payload
     current = payload
+    if isinstance(current, AudioSignal):
+        # Voices pass through as the leading axes of the array.
+        current = Array(u.Quantity(current.samples, u.dimensionless_unscaled))
+        if port.accepts(_ARRAY):
+            return current
     if kind.currency == "dataset":
         try:
             current = default_array(payload)

@@ -22,6 +22,7 @@ from _pva.base.registries import (
     derive_power,
     derive_sqrt,
     dimensionless,
+    hidden_types,
     preserve,
     reciprocal,
     register_engine,
@@ -199,6 +200,35 @@ class TestNodeRegistry:
         for name in names:
             assert NODE_REGISTRY.get(name).family == "datasets"
 
+    def test_feature_defaults_to_none(self):
+        spec = NodeSpec(_make_node_class(), "functions", "mdi.plus", ["A"])
+        assert spec.feature is None
+
+    def test_register_node_passes_the_feature_through(self, monkeypatch):
+        from _pva.base import registries
+        from _pva.utils.registry import Registry
+
+        scratch = Registry("scratch")
+        monkeypatch.setattr(registries, "NODE_REGISTRY", scratch)
+        cls = _make_node_class()
+        register_node(
+            family="functions",
+            icon="mdi.plus",
+            menu_path=("Gated",),
+            name="GatedTest_feature",
+            feature="sonification",
+        )(cls)
+        assert scratch.get("GatedTest_feature").feature == "sonification"
+
+    def test_only_the_sonification_types_are_gated(self):
+        gated = {n for n, s in NODE_REGISTRY.items() if s.feature is not None}
+        assert gated == {
+            "Pitch Map", "Level Map", "Harmonize", "Voices", "Audify",
+            "Oscillator", "Notes", "Mix", "Fade", "Stereo", "Speaker",
+            "Audio Exporter",
+        }
+        assert {NODE_REGISTRY.get(n).feature for n in gated} == {"sonification"}
+
     def test_nodespec_frozen_and_menu_path_tuple(self):
         spec = NodeSpec(_make_node_class(), "functions", "mdi.plus", ["A", "B"])
         assert spec.menu_path == ("A", "B")
@@ -325,3 +355,14 @@ class TestEngineRegistry:
         register_engine("dup_engine_14")(_make_engine_class())
         with pytest.raises(ValueError):
             register_engine("dup_engine_14")(_make_engine_class())
+
+
+class TestHiddenTypes:
+    def test_default_hides_gated_type(self):
+        assert hidden_types(["Read", "Speaker"]) == ("Speaker",)
+
+    def test_feature_on_hides_nothing(self, sonification):
+        assert hidden_types(["Read", "Speaker"]) == ()
+
+    def test_unknown_names_ignored(self):
+        assert hidden_types(["No Such Type 14", "Read"]) == ()

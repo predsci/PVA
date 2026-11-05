@@ -657,6 +657,10 @@ METRICS: dict[str, float] = {
     #: ``GroupCardItem`` stays opaque.  A light enough tint that edges
     #: beneath read clearly even in a deeply nested box.
     "group_fill_opacity": 0.4,
+    #: Edge length of a parameter ``DialKnob`` (``views/dial.py``), px.
+    "dial_size": 40.0,
+    #: Stroke width of a ``DialKnob``'s track and value arc, px.
+    "dial_track_px": 3.0,
     #: Form field outer minimum height, in px (chrome.qss token
     #: ``field_min_h``; also the ``QComboBox::drop-down`` width and the
     #: derivation of ``field_content_h``).

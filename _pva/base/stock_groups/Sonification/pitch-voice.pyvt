@@ -1,0 +1,22 @@
+version: 1.12.0
+name: Pitch Voice
+nodes:
+- type: Pitch Map
+  title: Pitch Map
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+  params:
+    percentiles: [1.0, 99.0]
+- type: Oscillator
+  title: Oscillator
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+- type: Speaker
+  title: Speaker
+  position: [600, 0]
+  ports: {inputs: left, outputs: right}
+edges:
+- {src: 0, dst: 1, port: f}
+- {src: 1, dst: 2, port: x}
+groups: []
+notes: []

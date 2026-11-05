@@ -5,7 +5,7 @@ Groups menu (replacing Quick Add), and the Actions menu.
 from __future__ import annotations
 
 import pytest
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QEvent, QObject, Signal
 from PySide6.QtGui import QAction
 
 from _pva.base.nodes import (  # noqa: F401 -- populate NODE_REGISTRY
@@ -30,7 +30,7 @@ from _pva.views import (
 from _pva.views import groups_menu_spec, GroupsMenu
 from _pva.views import ask_group_name, ask_name, ask_save_name, load_template_or_report, groups_snapshot
 from _pva.views import FileMenu, recent_entries
-from _pva.views import build_add_menu
+from _pva.views import build_add_menu, clear_menu_tree, refill_add_menu
 from _pva.tests.helpers import all_actions
 
 
@@ -63,6 +63,17 @@ class TestMenuTree:
         # menu path: it is created by Deep Copy, never Nodes-menu created.
         assert "Snapshot" in NODE_REGISTRY
         assert "Snapshot" not in all_actions(menu_tree(NODE_REGISTRY))
+
+    def test_sonification_menu_hidden_by_default(self):
+        assert "Sonification" in {s.menu_path[0] for s in NODE_REGISTRY.values() if s.menu_path}
+        assert "Sonification" not in menu_tree(NODE_REGISTRY)["submenus"]
+        assert "Speaker" not in all_actions(menu_tree(NODE_REGISTRY))
+
+    def test_sonification_menu_present_with_the_feature(self, sonification):
+        tree = menu_tree(NODE_REGISTRY)
+        assert "Sonification" in tree["submenus"]
+        assert "Speaker" in all_actions(tree)
+        assert "Snapshot" not in all_actions(tree)
 
     def test_materializers_join_their_generators_submenu(self):
         # Each generator's materializers move into its own submenu,
@@ -440,6 +451,68 @@ class TestBuildAddMenuClickTracking:
 # -----------------------------------------------------------------------------
 # Actions menu enablement (Evaluate/Copy/Deep Copy/Delete/Group/Ungroup)
 # -----------------------------------------------------------------------------
+
+
+def _submenu_count(tree) -> int:
+    return len(tree["submenus"]) + sum(
+        _submenu_count(sub) for sub in tree["submenus"].values()
+    )
+
+
+class TestRefillAddMenu:
+    @staticmethod
+    def _top_titles(menu) -> set[str]:
+        return {a.text() for a in menu.actions() if a.menu() is not None}
+
+    def test_refill_follows_the_feature_switch(self, offscreen_qapp, sonification):
+        from PySide6.QtWidgets import QMenu
+        from _pva.base.features import set_sonification
+
+        menu = build_add_menu(NODE_REGISTRY, lambda *a, **kw: None)
+        assert "Sonification" in self._top_titles(menu)
+
+        # The fixture's environment override pins the switch; drop it to
+        # drive the persisted one.
+        import os
+
+        os.environ.pop("PVA_SONIFICATION")
+        set_sonification(False)
+        refill_add_menu(menu, NODE_REGISTRY, lambda *a, **kw: None)
+        assert "Sonification" not in self._top_titles(menu)
+        assert "Speaker" not in {a.text() for a in all_menu_actions(menu)}
+
+        set_sonification(True)
+        refill_add_menu(menu, NODE_REGISTRY, lambda *a, **kw: None)
+        assert "Sonification" in self._top_titles(menu)
+        assert "Speaker" in {a.text() for a in all_menu_actions(menu)}
+
+    def test_no_leftover_submenus(self, offscreen_qapp, sonification):
+        from PySide6.QtWidgets import QMenu
+
+        menu = build_add_menu(NODE_REGISTRY, lambda *a, **kw: None)
+        for _ in range(2):
+            refill_add_menu(menu, NODE_REGISTRY, lambda *a, **kw: None)
+        offscreen_qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert len(menu.findChildren(QMenu)) == _submenu_count(menu_tree(NODE_REGISTRY))
+
+    def test_shortcuts_survive_a_refill(self, offscreen_qapp):
+        menu = build_add_menu(NODE_REGISTRY, lambda *a, **kw: None)
+        refill_add_menu(menu, NODE_REGISTRY, lambda *a, **kw: None)
+        plot = [a for a in all_menu_actions(menu) if a.text() == "Plot"]
+        assert plot and plot[0].shortcut().toString()
+
+    def test_clear_menu_tree_empties_the_menu(self, offscreen_qapp):
+        menu = build_add_menu(NODE_REGISTRY, lambda *a, **kw: None)
+        clear_menu_tree(menu)
+        assert menu.actions() == []
+
+
+def all_menu_actions(menu):
+    for action in menu.actions():
+        if action.menu() is not None:
+            yield from all_menu_actions(action.menu())
+        else:
+            yield action
 
 
 class TestActionsMenu:
@@ -898,6 +971,27 @@ class TestAskName:
 
 @pytest.mark.gui
 class TestGroupsMenu:
+    def test_refresh_stock_follows_the_feature_switch(self, qapp, sonification) -> None:
+        import os
+
+        from PySide6.QtWidgets import QMenu
+        from _pva.base.features import set_sonification
+
+        def folders(menu) -> set[str]:
+            return {a.text() for a in menu._stock_menu.actions() if a.menu() is not None}
+
+        menu = GroupsMenu()
+        assert "Sonification" in folders(menu)
+        os.environ.pop("PVA_SONIFICATION")
+        set_sonification(False)
+        menu.refresh_stock()
+        assert "Sonification" not in folders(menu)
+        set_sonification(True)
+        menu.refresh_stock()
+        assert "Sonification" in folders(menu)
+        # The rebuilt Stock menu still holds its folder submenus.
+        assert menu._stock_menu.findChildren(QMenu)
+
     def test_stock_menu_built_once(self, qapp) -> None:
         menu = GroupsMenu()
         assert menu._stock_menu.actions()  # at least the shipped stock templates

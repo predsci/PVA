@@ -27,12 +27,14 @@ from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QComboBox, QSlider
 
+from .dial import DialKnob
+
 #: The modifier that lets a wheel event through to a field (Qt maps
 #: Command to ``ControlModifier`` on macOS).
 PASS_MODIFIER = Qt.KeyboardModifier.ControlModifier
 
 #: Widget classes that step a value on an unmodified wheel.
-WHEEL_REACTIVE = (QAbstractSpinBox, QComboBox, QSlider)
+WHEEL_REACTIVE = (QAbstractSpinBox, QComboBox, QSlider, DialKnob)
 
 
 class WheelGuard(QObject):

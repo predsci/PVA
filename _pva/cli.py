@@ -141,6 +141,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--frames-dir", dest="frames_dir", type=Path, default=None)
     parser.add_argument("--keep-frames", dest="keep_frames", action="store_true")
     parser.add_argument("--frames-only", dest="frames_only", action="store_true")
+    # Hidden flag; PVA_SONIFICATION=1 is the environment equivalent.
+    parser.add_argument(
+        "--sonification", action="store_true", help=argparse.SUPPRESS
+    )
     return parser
 
 

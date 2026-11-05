@@ -2,8 +2,8 @@
 
 Replaces ``views/lower_strip.py``'s fixed three-way ``QSplitter``
 (Parameters | Terminal | a tabbed Metrics/Canvas/Camera ``QTabWidget``)
-with five real ``QDockWidget``s in the main window's bottom dock area:
-every pane -- Parameters included -- can be tabbed with any other,
+with real ``QDockWidget``s (five, or six with the sonification feature
+on) in the main window's bottom dock area: every pane -- Parameters included -- can be tabbed with any other,
 split side by side, or floated free, and closing one never hides it
 (:meth:`PaneDocks.return_to_tabs`) -- it re-docks (if floating) and
 rejoins the tab group instead.  The window is already a ``QMainWindow``
@@ -11,10 +11,12 @@ rejoins the tab group instead.  The window is already a ``QMainWindow``
 ``ViewportHost`` (the right pane's own nested dock manager) is this
 module's analog, one level down -- neither hosts the other's docks.
 
-- :data:`PANE_KEYS` / :data:`PANE_TITLES` -- the five panes, in their
+- :data:`PANE_KEYS` / :data:`PANE_TITLES` -- the six panes, in their
   default left-to-right order, and their static titles (the View menu
   uses the static titles; a tabified Parameters tab reads its own
-  live title instead).
+  live title instead).  :data:`OPTIONAL_PANES` names the panes that
+  exist only while their feature switch is on; :func:`active_pane_keys`
+  is the live subset.
 - :func:`enablement_for` -- moved verbatim from ``lower_strip.py``: the
   Canvas tab's Actions-dropdown enablement for a ``GraphEditingController.
   describe_selection`` result.
@@ -31,7 +33,7 @@ module's analog, one level down -- neither hosts the other's docks.
   :meth:`PaneDocks.return_to_tabs` for the next event-loop turn; the
   native decorations' own system close button routes through this same
   ``closeEvent``.
-- :class:`PaneDocks` -- owns all five docks: builds them (and the panes
+- :class:`PaneDocks` -- owns the active docks (:func:`active_pane_keys`): builds them (and the panes
   inside), configures the window's dock behavior, applies the default
   arrangement, and exposes the entry points the app/View-menu/quit path
   call instead of touching a dock directly -- :meth:`render_selection`
@@ -94,6 +96,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..base.camera_views import CameraViews
+from ..base.features import feature_enabled
 from ..base.layout import LAYOUT_VERSION, LayoutState
 from ..base.layout import load_layout as _load_layout_file
 from ..base.layout import save_layout as _save_layout_file
@@ -102,6 +105,7 @@ from ..models.metrics import MetricsModel
 from ..models.params import ParameterSetModel
 from ..models.terminal import TerminalModel
 from ..utils.typing import PathLike
+from .audio_pane import AudioPane
 from .camera_tab import CameraTab
 from .canvas.scene import GraphView
 from .canvas_tab import CanvasTab
@@ -124,14 +128,23 @@ if TYPE_CHECKING:
 __all__ = [
     "PANE_KEYS",
     "PANE_TITLES",
+    "OPTIONAL_PANES",
+    "active_pane_keys",
     "badge_title",
     "enablement_for",
     "PaneDock",
     "PaneDocks",
 ]
 
-#: The five dockable bottom panes, in their default left-to-right order.
-PANE_KEYS: tuple[str, ...] = ("parameters", "terminal", "metrics", "canvas", "camera")
+#: The six dockable bottom panes, in their default left-to-right order.
+PANE_KEYS: tuple[str, ...] = (
+    "parameters",
+    "terminal",
+    "metrics",
+    "canvas",
+    "camera",
+    "audio",
+)
 
 #: Each pane's static title (the View menu's raise actions; a tabified
 #: Parameters tab reads its own live ``windowTitle`` instead).
@@ -141,7 +154,22 @@ PANE_TITLES: dict[str, str] = {
     "metrics": "Metrics",
     "canvas": "Canvas",
     "camera": "Camera",
+    "audio": "Audio",
 }
+
+#: Pane key -> the feature switch it needs; a pane listed here is built
+#: only while that feature is enabled.
+OPTIONAL_PANES: dict[str, str] = {"audio": "sonification"}
+
+
+def active_pane_keys() -> tuple[str, ...]:
+    """:data:`PANE_KEYS` without the panes whose feature switch is off."""
+    return tuple(
+        key
+        for key in PANE_KEYS
+        if key not in OPTIONAL_PANES or feature_enabled(OPTIONAL_PANES[key])
+    )
+
 
 #: The glyph that prefixes each severity's count in a badged title.
 _BADGE_GLYPHS: dict[str, str] = {"error": "✗", "warning": "⚠", "info": "•"}
@@ -256,7 +284,8 @@ class PaneDock(QDockWidget):
 
 
 class PaneDocks(QObject):
-    """Owns the five dockable bottom panes.
+    """Owns the active dockable bottom panes (:func:`active_pane_keys`: five,
+    or six with the sonification feature on).
 
     Parameters
     ----------
@@ -289,6 +318,10 @@ class PaneDocks(QObject):
         ``make_camera_node(plotter_node_id) -> int | None`` -- the Views
         card's → Node action (the app passes ``GraphEditingController.
         add_camera_node``); ``None`` (default) disables the button.
+    evaluate_now, log : callable, optional
+        The Audio pane's hooks (``PassDispatch.evaluate_now`` and the
+        terminal log sink, which routes info or warning lines); each
+        defaults to a no-op.
     """
 
     def __init__(
@@ -305,15 +338,20 @@ class PaneDocks(QObject):
         | None = None,
         camera_views: CameraViews | None = None,
         make_camera_node: Callable[[int], int | None] | None = None,
+        evaluate_now: Callable[[int], None] | None = None,
+        log: Callable[[str, str, bool], None] | None = None,
     ) -> None:
         super().__init__(window)
         self.window = window
+        self._graph_model = graph_model
+        self._evaluate_now = evaluate_now or (lambda _node_id: None)
+        self._log = log or (lambda _source, _message, _ok: None)
 
         self.docks: dict[str, PaneDock] = {
             key: PaneDock(
                 key, PANE_TITLES[key], self, window, mirror_title=key != "terminal"
             )
-            for key in PANE_KEYS
+            for key in active_pane_keys()
         }
 
         self.parameter_pane = ParameterPane(self.docks["parameters"])
@@ -335,11 +373,17 @@ class PaneDocks(QObject):
             make_camera_node=make_camera_node,
         )
 
+        self.audio_pane: AudioPane | None = None
+        if "audio" in self.docks:
+            self.audio_pane = self._build_audio_pane(self.docks["audio"])
+
         self.docks["parameters"].setWidget(self.parameter_pane)
         self.docks["terminal"].setWidget(self.terminal_pane)
         self.docks["metrics"].setWidget(self.metrics_pane)
         self.docks["canvas"].setWidget(self.canvas_tab)
         self.docks["camera"].setWidget(self.camera_tab)
+        if self.audio_pane is not None:
+            self.docks["audio"].setWidget(self.audio_pane)
 
         self.parameter_pane.titleChanged.connect(self.docks["parameters"].setWindowTitle)
         self.docks["parameters"].setWindowTitle(self.parameter_pane.title())
@@ -349,14 +393,25 @@ class PaneDocks(QObject):
         self._apply_default_layout()
 
         for dock in self.docks.values():
-            dock.dockLocationChanged.connect(self._schedule_polish)
-            dock.topLevelChanged.connect(self._schedule_polish)
+            self._connect_polish(dock)
         window.installEventFilter(self)
 
         window.tabifiedDockWidgetActivated.connect(self._on_dock_activated)
         app = QApplication.instance()
         if app is not None:
             app.focusChanged.connect(self._on_focus_changed)
+
+    def _build_audio_pane(self, dock: PaneDock) -> AudioPane:
+        return AudioPane(
+            self._graph_model,
+            evaluate_now=self._evaluate_now,
+            log=self._log,
+            parent=dock,
+        )
+
+    def _connect_polish(self, dock: PaneDock) -> None:
+        dock.dockLocationChanged.connect(self._schedule_polish)
+        dock.topLevelChanged.connect(self._schedule_polish)
 
     # -- terminal unread badges --------------------------------------------
 
@@ -415,19 +470,22 @@ class PaneDocks(QObject):
 
     def _apply_default_layout(self) -> None:
         """Parameters | Terminal | one tab group [Metrics, Canvas,
-        Camera] (Metrics current) -- the verified Qt sequence (plan
-        "Verified facts")."""
+        Camera, and Audio when enabled] (Metrics current) -- the verified Qt
+        sequence."""
         window = self.window
         p = self.docks["parameters"]
         t = self.docks["terminal"]
         m = self.docks["metrics"]
         c = self.docks["canvas"]
         k = self.docks["camera"]
+        a = self.docks.get("audio")
         window.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, p)
         window.splitDockWidget(p, t, Qt.Orientation.Horizontal)
         window.splitDockWidget(t, m, Qt.Orientation.Horizontal)
         window.tabifyDockWidget(m, c)
         window.tabifyDockWidget(m, k)
+        if a is not None:
+            window.tabifyDockWidget(m, a)
         m.raise_()
         window.resizeDocks(
             [p, t, m],
@@ -471,6 +529,63 @@ class PaneDocks(QObject):
         dock.show()
         dock.raise_()
         self._schedule_polish()
+
+    def set_pane_enabled(self, key: str, on: bool) -> None:
+        """Add or remove an optional pane (:data:`OPTIONAL_PANES`) while
+        the window is running, following its feature switch.
+
+        Adding builds the dock, places it where a saved layout had it
+        (or, failing that, in the bottom area's largest tab group) and
+        keeps :attr:`docks` in :data:`PANE_KEYS` order.  Removing stops
+        the pane's playback and deletes the dock.  A request that
+        matches the current state does nothing.
+
+        Raises
+        ------
+        KeyError
+            If ``key`` is not an optional pane.
+        """
+        if key not in OPTIONAL_PANES:
+            raise KeyError(key)
+        if on == (key in self.docks):
+            return
+        window = self.window
+        if on:
+            dock = PaneDock(key, PANE_TITLES[key], self, window)
+            self.audio_pane = self._build_audio_pane(dock)
+            dock.setWidget(self.audio_pane)
+            self.docks = {
+                k: dock if k == key else self.docks[k]
+                for k in PANE_KEYS
+                if k == key or k in self.docks
+            }
+            self._connect_polish(dock)
+            # A dock the window has no saved slot for is refused
+            # (restoreDockWidget must come before any addDockWidget,
+            # which would claim the slot and report success).
+            if not window.restoreDockWidget(dock):
+                window.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, dock)
+                self.return_to_tabs(dock)
+            dock.show()
+            self._schedule_polish()
+            return
+        dock = self.docks.pop(key)
+        if self.audio_pane is not None:
+            self.audio_pane.detach_model()
+        for signal in (dock.dockLocationChanged, dock.topLevelChanged):
+            with contextlib.suppress(RuntimeError, TypeError):
+                signal.disconnect(self._schedule_polish)
+        window.removeDockWidget(dock)
+        dock.deleteLater()
+        self.audio_pane = None
+        self._schedule_polish()
+
+    def audio_pass_completed(self, result: Any, roots: tuple[int, ...]) -> None:
+        """Forward a finished pass to the Audio pane when it exists --
+        chained once at startup, so a pane added or removed later is
+        followed without rewiring."""
+        if self.audio_pane is not None:
+            self.audio_pane.pass_completed(result, roots)
 
     def raise_pane(self, key: str) -> None:
         """Bring pane ``key`` to the front -- the View menu's per-pane
@@ -607,9 +722,12 @@ class PaneDocks(QObject):
         pane's model and the Canvas/Camera tabs' graph model, then
         clear the Parameters pane (no selection survives a load) --
         moved verbatim from ``LowerStrip.rebind``."""
+        self._graph_model = graph_model
         self.metrics_pane.set_model(metrics_model)
         self.canvas_tab.set_graph_model(graph_model)
         self.camera_tab.set_graph_model(graph_model)
+        if self.audio_pane is not None:
+            self.audio_pane.set_graph_model(graph_model)
         self.parameter_pane.clear()
 
     # -- live style refresh (the Settings window's Style page) --------------

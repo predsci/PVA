@@ -121,3 +121,13 @@ class TestFormatVersionGate:
         check_file_version(FORMAT_VERSION, "src.pyv", "session file")
         with pytest.raises(SessionError):
             check_file_version(_shifted_minor(1), "src.pyv", "session file")
+
+
+class TestVariantSuffix:
+    def test_file_version_with_letter_refused(self) -> None:
+        with pytest.raises(SessionError):
+            check_file_version(FORMAT_VERSION + "s", "src.pyv", "session file")
+
+    def test_format_version_has_no_suffix(self) -> None:
+        assert parse_version(FORMAT_VERSION) is not None
+        assert FORMAT_VERSION[-1].isdigit()

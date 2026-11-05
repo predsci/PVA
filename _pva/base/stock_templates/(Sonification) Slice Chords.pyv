@@ -1,0 +1,230 @@
+version: 1.12.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [1860, 240]
+- id: 1
+  type: MAS File
+  title: MAS File
+  position: [40, 60]
+  ports: {inputs: top, outputs: right}
+  params:
+    source: psi-data-utils
+    dataset: MAS corona
+    file: br002
+- id: 2
+  type: Read
+  title: Radial Slice
+  position: [370, 60]
+  params:
+    method: index
+    r_index: [0, 0]
+  locks:
+  - r_index
+- id: 3
+  type: Plot
+  title: Plot
+  position: [670, 60]
+  params:
+    axis: 0
+    slice_type: slices
+    cmap: bwr
+    show_scalar_bar: false
+  symmetric:
+  - clim
+- id: 4
+  type: Read
+  title: Theta Slice
+  position: [370, 300]
+  params:
+    method: index
+    t_index: [70, 70]
+  locks:
+  - t_index
+- id: 5
+  type: Extract
+  title: r
+  position: [670, 300]
+  params:
+    component: scale_r
+- id: 6
+  type: Square
+  title: r²
+  position: [970, 300]
+- id: 7
+  type: Multiply
+  title: X · r²
+  position: [1270, 300]
+- id: 8
+  type: Plot
+  title: Plot
+  position: [1570, 300]
+  params:
+    axis: 1
+    slice_type: slices
+    cmap: bwr
+    show_scalar_bar: false
+  symmetric:
+  - clim
+- id: 9
+  type: Read
+  title: Phi Slice
+  position: [370, 540]
+  params:
+    method: index
+    p_index: [0, 0]
+  locks:
+  - p_index
+- id: 10
+  type: Extract
+  title: r
+  position: [670, 540]
+  params:
+    component: scale_r
+- id: 11
+  type: Square
+  title: r²
+  position: [970, 540]
+- id: 12
+  type: Multiply
+  title: X · r²
+  position: [1270, 540]
+- id: 13
+  type: Plot
+  title: Plot
+  position: [1570, 540]
+  params:
+    axis: 2
+    slice_type: slices
+    cmap: bwr
+    show_scalar_bar: false
+  symmetric:
+  - clim
+- id: 14
+  type: Voices
+  title: Theta Voices
+  position: [1900, 420]
+  params:
+    voice_axis: '2'
+    series_order: '1,0'
+- id: 15
+  type: Pitch Map
+  title: Theta Pitch
+  position: [2200, 420]
+  params:
+    percentiles: [1.0, 99.0]
+    per_voice: true
+- id: 16
+  type: Oscillator
+  title: Theta Chord
+  position: [2500, 420]
+- id: 17
+  type: Speaker
+  title: Theta Speaker
+  position: [2800, 420]
+- id: 18
+  type: Voices
+  title: Phi Voices
+  position: [1900, 660]
+  params:
+    voice_axis: '1'
+- id: 19
+  type: Pitch Map
+  title: Phi Pitch
+  position: [2200, 660]
+  params:
+    percentiles: [1.0, 99.0]
+    per_voice: true
+- id: 20
+  type: Oscillator
+  title: Phi Chord
+  position: [2500, 660]
+- id: 21
+  type: Speaker
+  title: Phi Speaker
+  position: [2800, 660]
+edges:
+- {src: 1, dst: 2, port: reader}
+- {src: 2, dst: 3, port: in}
+- {src: 1, dst: 4, port: reader}
+- {src: 4, dst: 5, port: x}
+- {src: 5, dst: 6, port: x}
+- {src: 4, dst: 7, port: a}
+- {src: 6, dst: 7, port: b}
+- {src: 7, dst: 8, port: in}
+- {src: 1, dst: 9, port: reader}
+- {src: 9, dst: 10, port: x}
+- {src: 10, dst: 11, port: x}
+- {src: 9, dst: 12, port: a}
+- {src: 11, dst: 12, port: b}
+- {src: 12, dst: 13, port: in}
+- {src: 3, dst: 0, port: scene}
+- {src: 8, dst: 0, port: scene}
+- {src: 13, dst: 0, port: scene}
+- {src: 7, dst: 14, port: x}
+- {src: 14, dst: 15, port: x}
+- {src: 15, dst: 16, port: f}
+- {src: 16, dst: 17, port: x}
+- {src: 12, dst: 18, port: x}
+- {src: 18, dst: 19, port: x}
+- {src: 19, dst: 20, port: f}
+- {src: 20, dst: 21, port: x}
+groups:
+- {id: 0, name: MAS Reader, members: [1], collapsed: true, parent: null}
+- {id: 1, name: Radial Slice, members: [2, 3], collapsed: false, parent: null}
+- {id: 2, name: Theta Slice (Scaled), members: [4, 5, 6, 7, 8], collapsed: false, parent: null}
+- {id: 3, name: Phi Slice (Scaled), members: [9, 10, 11, 12, 13], collapsed: false, parent: null}
+- {id: 4, name: Theta Chord, members: [14, 15, 16, 17], collapsed: false, parent: null}
+- {id: 5, name: Phi Chord, members: [18, 19, 20, 21], collapsed: false, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    (Sonification) Slice Chords reads one MAS corona Br file and cuts three orthogonal index-space windows from it: a radial shell, a theta cone, and a phi wedge.
+
+    Each Read (method = index) pins one axis to a single index through its lo=hi window and the matching lock (r_index, t_index, or p_index), so the window's width never drifts when you move it.
+
+    The radial slice plots directly; the theta and phi slices additionally multiply by r-squared (Extract scale_r, Square, Multiply) because a constant-index theta/phi cut spans a wedge whose area grows with r, and the r^2 factor corrects the apparent brightness for that.
+
+    Change the r/t/p window on each Read node to move the cut; unlock the axis first if you want an asymmetric window.
+
+    (Sonification) Slice Chords turns the theta and phi slices into chords. Every voice is one radial profile of r-squared Br along the slice (the theta slice gives one voice per longitude, 299 voices; the phi slice gives one per latitude, 142), so the pitch of each voice rises from 220 to 880 Hz with the field strength as the sound sweeps outward over 5 seconds.
+
+    To listen, open the Audio pane, pick Theta Speaker or Phi Speaker, and press Play (the sonification feature switch must be on). The Speaker's Voices setting (mix) sums all voices into one signal. Lower the Pitch Map percentiles or raise its low frequency to tame outliers; the Voices node's voice_axis chooses which axis sings.
+
+    Built from: Groups ▸ Stock ▸ Slices ▸ Radial Slice; Groups ▸ Stock ▸ Slices ▸ Theta Slice (Scaled); Groups ▸ Stock ▸ Slices ▸ Phi Slice (Scaled); Groups ▸ Stock ▸ Sonification ▸ Slice Chord.
+- id: 1
+  title: MAS Reader
+  body: One MAS corona file, read in full and shared by all three orthogonal slices.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Radial Slice
+  body: A single radial index, locked so the window never widens.
+  collapsed: true
+  group: 1
+- id: 3
+  title: Theta Slice (Scaled)
+  body: A single theta index, r-squared-scaled so brightness does not fall off with radius.
+  collapsed: true
+  group: 2
+- id: 4
+  title: Phi Slice (Scaled)
+  body: A single phi index, r-squared-scaled so brightness does not fall off with radius.
+  collapsed: true
+  group: 3
+- id: 5
+  title: Theta Chord
+  body: One voice per longitude, each a radial profile of r-squared Br, rising in pitch with the field and swept outward over 5 seconds.
+  collapsed: true
+  group: 4
+- id: 6
+  title: Phi Chord
+  body: One voice per latitude, each a radial profile of r-squared Br, rising in pitch with the field and swept outward over 5 seconds.
+  collapsed: true
+  group: 5
+camera: null
+plotter: 0

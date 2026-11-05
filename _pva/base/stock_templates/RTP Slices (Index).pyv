@@ -138,7 +138,7 @@ notes:
 
     Change the r/t/p window on each Read node to move the cut; unlock the axis first if you want an asymmetric window.
 
-    Built from: Groups ▸ Stock ▸ Readers ▸ MAS Reader; Groups ▸ Stock ▸ Slices ▸ Radial Slice; Groups ▸ Stock ▸ Slices ▸ Theta Slice (Scaled); Groups ▸ Stock ▸ Slices ▸ Phi Slice (Scaled).
+    Built from: Groups ▸ Stock ▸ Slices ▸ Radial Slice; Groups ▸ Stock ▸ Slices ▸ Theta Slice (Scaled); Groups ▸ Stock ▸ Slices ▸ Phi Slice (Scaled).
 - id: 1
   title: MAS Reader
   body: One MAS corona file, read in full and shared by all three orthogonal slices.

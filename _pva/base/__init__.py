@@ -71,6 +71,7 @@ from .nodes import primitives as _node_primitives
 from .nodes import readers as _readers
 from .nodes import shapes as _shapes
 from .nodes import snapshot as _snapshot
+from .nodes import sonification as _sonification
 
 __all__ = [
     "AlignmentError",

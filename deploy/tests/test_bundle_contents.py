@@ -75,6 +75,13 @@ def test_bundle_contains_stock_templates_and_bundle_id(dist_app):
         f"(searched all of {dist_app})"
     )
 
+    # The Audio pane's playback needs Qt's multimedia plugins in the
+    # bundle (macOS only; the Linux AppImage test below has its own
+    # layout).
+    assert list(dist_app.rglob("plugins/multimedia")), (
+        f"Qt multimedia plugins missing from the bundle (searched all of {dist_app})"
+    )
+
     assert list(dist_app.rglob("chrome.qss")), (
         f"views/chrome.qss missing from the bundle (searched all of {dist_app})"
     )
@@ -207,6 +214,16 @@ def test_collect_all_packages_includes_psi_data():
     and a Reader node's Download picker would be permanently empty."""
     spec_text = (REPO_ROOT / "deploy" / "pva.spec").read_text()
     assert '"psi_data"' in spec_text
+
+
+def test_pva_spec_bundles_qt_multimedia():
+    """The Audio pane imports ``PySide6.QtMultimedia`` lazily, so the
+    spec names it explicitly for PyInstaller's import walk."""
+    spec_text = (REPO_ROOT / "deploy" / "pva.spec").read_text()
+    hidden = next(
+        ln for ln in spec_text.splitlines() if ln.startswith("hiddenimports =")
+    )
+    assert '"PySide6.QtMultimedia"' in hidden
 
 
 def test_pva_spec_declares_document_types():
@@ -384,6 +401,24 @@ def test_collect_data_files_finds_stock_groups(monkeypatch):
     assert len(datas) == (
         2 + n_font_files + n_psi_palette_files + len(pyvt_files) + len(pyv_files)
     )
+
+
+def test_pva_spec_plist_version_drops_variant_letter():
+    """Info.plist versions stay numeric while file names keep the suffix."""
+    import re
+
+    spec_text = (REPO_ROOT / "deploy" / "pva.spec").read_text()
+    assert '"CFBundleVersion": PVA_PLIST_VERSION' in spec_text
+    assert '"CFBundleShortVersionString": PVA_PLIST_VERSION' in spec_text
+    line = next(
+        ln for ln in spec_text.splitlines() if ln.startswith("PVA_PLIST_VERSION =")
+    )
+    ns = {"re": re, "PVA_VERSION": "1.10.1s"}
+    exec(line, ns)
+    assert ns["PVA_PLIST_VERSION"] == "1.10.1"
+    ns["PVA_VERSION"] = "1.10.1"
+    exec(line, ns)
+    assert ns["PVA_PLIST_VERSION"] == "1.10.1"
 
 
 def test_pva_spec_signs_with_the_deploy_identity():

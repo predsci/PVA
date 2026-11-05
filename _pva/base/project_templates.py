@@ -25,7 +25,7 @@ from pathlib import Path
 from ..utils.typing import PathLike
 from .paths import templates_dir
 from .session import EXTENSION
-from .templates import TemplateTree
+from .templates import TemplateTree, template_offered
 
 __all__ = [
     "scan_project_tree",
@@ -34,7 +34,7 @@ __all__ = [
 ]
 
 
-def scan_project_tree(root: PathLike) -> TemplateTree:
+def scan_project_tree(root: PathLike, *, offered_only: bool = False) -> TemplateTree:
     """Recursively scan ``root`` into a :class:`~_pva.base.templates.
     TemplateTree` of ``.pyv`` project templates.
 
@@ -42,8 +42,11 @@ def scan_project_tree(root: PathLike) -> TemplateTree:
     only ``.pyv`` files become entries, labeled by their own filename
     stem (never opened -- unlike :func:`~_pva.base.templates.
     scan_template_tree`'s ``.pyvt`` groups, whose entry label is the
-    file's inner ``name``).  A missing ``root`` returns an empty tree
-    (never an error -- nothing has been saved/shipped there yet).
+    file's inner ``name``) unless ``offered_only`` is set, which opens
+    each to leave out a file using a node type of a disabled feature
+    (:func:`~_pva.base.templates.template_offered`).  A missing ``root``
+    returns an empty tree (never an error -- nothing has been saved/
+    shipped there yet).
     """
     directory = Path(root)
     if not directory.is_dir():
@@ -54,8 +57,12 @@ def scan_project_tree(root: PathLike) -> TemplateTree:
         if entry.name.startswith(".") or entry.name == "__pycache__":
             continue
         if entry.is_dir():
-            folders.append((entry.name, scan_project_tree(entry)))
+            folders.append(
+                (entry.name, scan_project_tree(entry, offered_only=offered_only))
+            )
         elif entry.suffix == EXTENSION:
+            if offered_only and not template_offered(entry):
+                continue
             entries.append((entry.stem, entry))
     folders.sort(key=lambda item: item[0])
     entries.sort(key=lambda item: item[0])
@@ -69,12 +76,13 @@ def stock_project_templates() -> TemplateTree:
 
     Located via :mod:`importlib.resources`, the same way
     :func:`~_pva.base.templates.stock_groups` locates the ``.pyvt``
-    groups tree.
+    groups tree.  Templates using a node type of a disabled feature are
+    left out.
     """
     root = importlib.resources.files("_pva.base") / "stock_templates"
     if not root.is_dir():
         return TemplateTree()
-    return scan_project_tree(Path(str(root)))
+    return scan_project_tree(Path(str(root)), offered_only=True)
 
 
 def user_project_templates(directory: PathLike | None = None) -> TemplateTree:

@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 
 from _pva.views.keymap import COMMAND_LABELS, key_sequences
-from _pva.views.pane_docks import PANE_KEYS, PANE_TITLES
+from _pva.views.pane_docks import PANE_KEYS, PANE_TITLES, active_pane_keys
 
 _CANVAS_COMMANDS = (
     "view.zoom_in",
@@ -21,7 +21,8 @@ class _StubPaneDocks:
     """A recorder standing in for ``PaneDocks`` -- no Qt widgets, no
     real docks -- just captures which method was called with what."""
 
-    def __init__(self) -> None:
+    def __init__(self, keys: tuple[str, ...] | None = None) -> None:
+        self.docks = dict.fromkeys(keys if keys is not None else active_pane_keys())
         self.raised: list[str] = []
         self.reset_calls = 0
 
@@ -52,10 +53,10 @@ class _StubCanvas:
         self.calls.append("fit_all")
 
 
-def _menu(offscreen_qapp):
+def _menu(offscreen_qapp, keys: tuple[str, ...] | None = None):
     from _pva.views.view_menu import ViewMenu
 
-    pane_stub = _StubPaneDocks()
+    pane_stub = _StubPaneDocks(keys)
     canvas_stub = _StubCanvas()
     menu = ViewMenu(pane_stub, canvas_stub)
     return menu, pane_stub, canvas_stub
@@ -70,7 +71,7 @@ class TestViewMenu:
         menu, _pane_stub, _canvas_stub = _menu(offscreen_qapp)
         texts = [action.text() for action in menu.actions() if not action.isSeparator()]
         assert texts == (
-            [PANE_TITLES[key] for key in PANE_KEYS]
+            [PANE_TITLES[key] for key in active_pane_keys()]
             + ["Reset pane layout"]
             + _CANVAS_LABELS
             + ["Font Size"]
@@ -85,7 +86,7 @@ class TestViewMenu:
         assert len(separators) == 3
         first, second, third = separators
         assert actions[first + 1].text() == "Reset pane layout"
-        assert actions[first - 1].text() == PANE_TITLES[PANE_KEYS[-1]]
+        assert actions[first - 1].text() == PANE_TITLES[active_pane_keys()[-1]]
         assert actions[second - 1].text() == "Reset pane layout"
         assert actions[second + 1].text() == _CANVAS_LABELS[0]
         assert actions[third - 1].text() == _CANVAS_LABELS[-1]
@@ -95,9 +96,50 @@ class TestViewMenu:
     def test_pane_action_raises_that_pane(self, offscreen_qapp) -> None:
         menu, pane_stub, _canvas_stub = _menu(offscreen_qapp)
         actions = {a.text(): a for a in menu.actions() if not a.isSeparator()}
-        for key in PANE_KEYS:
+        for key in active_pane_keys():
             actions[PANE_TITLES[key]].trigger()
-        assert pane_stub.raised == list(PANE_KEYS)
+        assert pane_stub.raised == list(active_pane_keys())
+
+    def test_audio_entry_follows_the_feature(self, offscreen_qapp) -> None:
+        menu, _pane_stub, _canvas_stub = _menu(offscreen_qapp)
+        texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+        assert "Audio" not in texts
+        assert len([t for t in texts if t in PANE_TITLES.values()]) == 5
+
+    def test_audio_entry_present_with_the_feature(
+        self, offscreen_qapp, sonification
+    ) -> None:
+        assert active_pane_keys() == PANE_KEYS
+        menu, _pane_stub, _canvas_stub = _menu(offscreen_qapp)
+        texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+        assert texts.index("Audio") == 5
+        assert len([t for t in texts if t in PANE_TITLES.values()]) == 6
+
+    def test_set_pane_action_inserts_and_removes_audio(self, offscreen_qapp) -> None:
+        menu, pane_stub, _canvas_stub = _menu(offscreen_qapp, active_pane_keys())
+        menu.set_pane_action("audio", True)
+        texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+        assert texts.index("Audio") == 5
+        assert [a.text() for a in menu.actions()][5:7] == ["Audio", ""]
+        menu.set_pane_action("audio", True)  # idempotent
+        assert [a.text() for a in menu.actions() if not a.isSeparator()].count("Audio") == 1
+        next(a for a in menu.actions() if a.text() == "Audio").trigger()
+        assert pane_stub.raised == ["audio"]
+        menu.set_pane_action("audio", False)
+        menu.set_pane_action("audio", False)
+        assert "Audio" not in [a.text() for a in menu.actions()]
+
+    def test_set_pane_action_keeps_pane_key_order(self, offscreen_qapp) -> None:
+        keys = ("parameters", "terminal", "canvas", "camera")
+        menu, _pane_stub, _canvas_stub = _menu(offscreen_qapp, keys)
+        menu.set_pane_action("metrics", True)
+        menu.set_pane_action("audio", True)
+        menu.set_pane_action("audio", False)
+        menu.set_pane_action("audio", True)
+        texts = [a.text() for a in menu.actions() if not a.isSeparator()]
+        expected = [PANE_TITLES[k] for k in PANE_KEYS]
+        assert texts[: len(expected)] == expected
+        assert texts[len(expected)] == "Reset pane layout"
 
     def test_reset_action_resets_the_layout(self, offscreen_qapp) -> None:
         menu, pane_stub, _canvas_stub = _menu(offscreen_qapp)
@@ -108,7 +150,7 @@ class TestViewMenu:
     def test_no_shortcuts_on_pane_and_reset_actions(self, offscreen_qapp) -> None:
         menu, _pane_stub, _canvas_stub = _menu(offscreen_qapp)
         actions = {a.text(): a for a in menu.actions() if not a.isSeparator()}
-        for key in PANE_KEYS:
+        for key in active_pane_keys():
             assert actions[PANE_TITLES[key]].shortcut().isEmpty()
         assert actions["Reset pane layout"].shortcut().isEmpty()
 

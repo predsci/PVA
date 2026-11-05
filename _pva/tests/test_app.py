@@ -1445,12 +1445,13 @@ class TestWindowSmoke:
         from PySide6.QtCore import Qt
 
         from _pva.app import build_app
-        from _pva.views.pane_docks import PANE_KEYS
+        from _pva.views.pane_docks import active_pane_keys
 
         window, _core = build_app(show=False)
         try:
             docks = window.pane_docks.docks
-            assert tuple(docks) == PANE_KEYS
+            assert tuple(docks) == active_pane_keys()
+            assert len(docks) == 5
             for dock in docks.values():
                 assert (
                     window.dockWidgetArea(dock)
@@ -1519,6 +1520,68 @@ class TestWindowSmoke:
             assert any(
                 r.source == "help" and r.message == f"opened {FEEDBACK_URL}" for r in records
             )
+        finally:
+            window.close()
+
+    def test_six_panes_with_the_sonification_feature(self, qapp, sonification) -> None:
+        """With the feature on the Audio pane joins the Metrics tab group
+        and the startup terminal line notes the feature."""
+        from _pva.app import build_app
+        from _pva.views.pane_docks import PANE_KEYS
+
+        window, core = build_app(show=False)
+        try:
+            docks = window.pane_docks.docks
+            assert tuple(docks) == PANE_KEYS
+            assert window.pane_docks.audio_pane is not None
+            assert docks["audio"] in window.tabifiedDockWidgets(docks["metrics"])
+            assert any(
+                r.source == "features" and r.message == "Sonification features enabled"
+                for r in core.terminal_model.records()
+            )
+        finally:
+            window.close()
+
+    def test_no_audio_pane_by_default(self, qapp) -> None:
+        from _pva.app import build_app
+
+        window, core = build_app(show=False)
+        try:
+            assert window.pane_docks.audio_pane is None
+            assert not any(r.source == "features" for r in core.terminal_model.records())
+        finally:
+            window.close()
+
+    def test_feature_toggle_shortcut_flips_the_features_file(
+        self, qapp, monkeypatch
+    ) -> None:
+        """The hidden chord, once confirmed, writes ``features.yaml`` and
+        applies the change to the running window."""
+        from _pva import app as app_module
+        from _pva.base.features import SONIFICATION, load_features
+        from _pva.views import feature_toggle
+
+        asked: list[bool] = []
+        monkeypatch.setattr(
+            feature_toggle,
+            "confirm_toggle",
+            lambda _parent, turning_on: (asked.append(turning_on), True)[1],
+        )
+        window, core = app_module.build_app(show=False)
+        try:
+            assert load_features() == {}
+            window._feature_shortcut.activated.emit()
+            assert load_features() == {SONIFICATION: True}
+            assert asked == [True]
+            assert "audio" in window.pane_docks.docks
+            assert any(
+                r.source == "features" and r.message.startswith("Sonification features on")
+                for r in core.terminal_model.records()
+            )
+            window._feature_shortcut.activated.emit()
+            assert load_features() == {SONIFICATION: False}
+            assert asked == [True, False]
+            assert "audio" not in window.pane_docks.docks
         finally:
             window.close()
 
@@ -1601,5 +1664,61 @@ class TestWindowSmoke:
         window, _core = build_app(show=False, stage_hook=lambda: calls.append(None))
         try:
             assert len(calls) >= 6
+        finally:
+            window.close()
+
+
+class TestLiveSonificationToggle:
+    """The sonification switch applied to a running window (needs a real
+    ``build_app``)."""
+
+    def test_pass_forwarder_reaches_a_pane_added_later(self, qapp, monkeypatch) -> None:
+        from _pva.app import build_app
+        from _pva.views.audio_pane import AudioPane
+
+        window, _core = build_app(show=False)
+        seen: list[tuple] = []
+        monkeypatch.setattr(
+            AudioPane, "pass_completed", lambda self, result, roots: seen.append((result, roots))
+        )
+        try:
+            docks = window.pane_docks
+            assert docks.audio_pane is None
+            docks.audio_pass_completed("r0", ())  # absent pane: a no-op
+            assert seen == []
+            docks.set_pane_enabled("audio", True)
+            docks.audio_pass_completed("r1", (1,))
+            assert seen == [("r1", (1,))]
+            docks.set_pane_enabled("audio", False)
+            docks.audio_pass_completed("r2", ())
+            assert seen == [("r1", (1,))]
+        finally:
+            window.close()
+
+    def test_apply_sonification_follows_the_whole_window(self, qapp) -> None:
+        from _pva.app import build_app
+        from _pva.base.features import sonification_enabled
+        from _pva.views.feature_toggle import apply_sonification
+
+        window, _core = build_app(show=False)
+        try:
+            assert sonification_enabled() is False
+            assert "audio" not in window.pane_docks.docks
+            apply_sonification(window, True)
+            assert sonification_enabled() is True
+            assert "audio" in window.pane_docks.docks
+            assert "Audio" in [a.text() for a in window.view_menu.actions()]
+            assert "Sonification" in {
+                a.text() for a in window.add_menu.actions() if a.menu() is not None
+            }
+            assert window.canvas_tab.sonification_button.isVisibleTo(window.canvas_tab)
+            assert window.windowTitle().endswith(" · Sonification")
+            apply_sonification(window, False)
+            assert "audio" not in window.pane_docks.docks
+            assert "Audio" not in [a.text() for a in window.view_menu.actions()]
+            assert not window.canvas_tab.sonification_button.isVisibleTo(
+                window.canvas_tab
+            )
+            assert not window.windowTitle().endswith(" · Sonification")
         finally:
             window.close()

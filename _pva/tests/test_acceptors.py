@@ -12,11 +12,22 @@ from _pva.base.acceptors import (
     source_kinds,
     split_for_menu,
 )
+from _pva.base.features import (
+    SONIFICATION,
+    SONIFICATION_ENV,
+    feature_enabled,
+    reset_feature_cache,
+)
 from _pva.base.nodes import constructors, functions, generators, materializers  # noqa: F401
 from _pva.base.nodes.abc import Kind
 from _pva.base.nodes.constructors import GridScalarNode
 from _pva.base.primitives import Array
 from _pva.base.registries import NODE_REGISTRY
+
+
+_SONIFICATION_TYPES = {
+    name for name, spec in NODE_REGISTRY.items() if spec.feature == SONIFICATION
+}
 
 
 class TestInputPortTable:
@@ -33,9 +44,30 @@ class TestInputPortTable:
         expected = {
             name
             for name, spec in NODE_REGISTRY.items()
-            if spec.menu_path and not issubclass(spec.cls, EventHolderNode)
+            if spec.menu_path
+            and feature_enabled(spec.feature)
+            and not issubclass(spec.cls, EventHolderNode)
         }
         assert set(table) == expected
+
+    def test_table_omits_sonification_by_default(self):
+        table = input_port_table(NODE_REGISTRY)
+        assert not set(table) & _SONIFICATION_TYPES
+
+    def test_table_has_sonification_with_the_feature(self, sonification):
+        table = input_port_table(NODE_REGISTRY)
+        assert _SONIFICATION_TYPES <= set(table)
+
+    def test_cache_distinguishes_the_two_states(self, monkeypatch):
+        off = input_port_table(NODE_REGISTRY)
+        monkeypatch.setenv(SONIFICATION_ENV, "1")
+        reset_feature_cache()
+        on = input_port_table(NODE_REGISTRY)
+        assert on is not off
+        assert set(on) - set(off) == _SONIFICATION_TYPES
+        reset_feature_cache()
+        monkeypatch.delenv(SONIFICATION_ENV)
+        assert input_port_table(NODE_REGISTRY) is off
 
 
 class TestAcceptorsFor:

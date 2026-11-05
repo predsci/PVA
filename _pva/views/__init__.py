@@ -117,6 +117,8 @@ _LAZY: dict[str, str] = {
     "addable_specs": ".menus",
     "menu_tree": ".menus",
     "build_add_menu": ".menus",
+    "clear_menu_tree": ".menus",
+    "refill_add_menu": ".menus",
     "build_acceptor_menu": ".menus",
     "recent_entries": ".menus",
     "FileMenu": ".menus",

@@ -312,8 +312,8 @@ class QuickAddPalette(QWidget):
     Parameters
     ----------
     registry : Registry
-        The node registry (``NODE_REGISTRY``); searched once at
-        construction.
+        The node registry (``NODE_REGISTRY``); searched at construction
+        and again by :meth:`refresh_node_entries`.
     parent : QWidget, optional
         The owning window.
     groups_provider : callable, optional
@@ -337,6 +337,7 @@ class QuickAddPalette(QWidget):
     ) -> None:
         super().__init__(parent, Qt.WindowType.Popup)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._registry = registry
         self._node_entries = palette_entries(registry)
         self._group_entries: list[PaletteEntry] = []
         self._groups_provider = groups_provider
@@ -372,6 +373,11 @@ class QuickAddPalette(QWidget):
     @property
     def _entries(self) -> list[PaletteEntry]:
         return [*self._node_entries, *self._group_entries]
+
+    def refresh_node_entries(self) -> None:
+        """Rebuild the node entries from the registry's current gated
+        state (a feature switch flipped at runtime)."""
+        self._node_entries = palette_entries(self._registry)
 
     def refresh_entries(self) -> None:
         """Rebuild the group entries from the groups provider (a failing

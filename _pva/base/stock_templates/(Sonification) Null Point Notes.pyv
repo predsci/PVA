@@ -1,0 +1,105 @@
+version: 1.12.0
+nodes:
+- id: 0
+  type: XYZ Plotter
+  title: Plotter
+  position: [1530, 0]
+- id: 1
+  type: MAS File
+  title: Coronal run
+  position: [40, 60]
+  params:
+    source: psi-data-utils-run
+    dataset: MAS corona
+    quantities:
+    - {name: br, quantity: ''}
+    - {name: bt, quantity: ''}
+    - {name: bp, quantity: ''}
+- id: 2
+  type: Vector Field
+  title: B field
+  position: [340, 60]
+- id: 3
+  type: Read
+  title: Read All
+  position: [640, 60]
+- id: 4
+  type: Null Points
+  title: Null Points
+  position: [940, 60]
+- id: 5
+  type: Plot
+  title: Plot
+  position: [1240, 60]
+  params:
+    point_size: 10.0
+    render_points_as_spheres: true
+    cmap: coolwarm
+    clim: [-1.0, 1.0]
+- id: 6
+  type: Pitch Map
+  title: Radius Pitch
+  position: [1570, 180]
+- id: 7
+  type: Absolute
+  title: '|det J|'
+  position: [1570, 300]
+  params:
+    target: [det]
+- id: 8
+  type: Level Map
+  title: Strength
+  position: [1870, 300]
+  params:
+    low: 0.2
+    percentiles: [1.0, 99.0]
+- id: 9
+  type: Notes
+  title: Null Notes
+  position: [2170, 180]
+- id: 10
+  type: Speaker
+  title: Speaker
+  position: [2470, 180]
+edges:
+- {src: 1, dst: 2, port: r, component: br}
+- {src: 1, dst: 2, port: t, component: bt}
+- {src: 1, dst: 2, port: p, component: bp}
+- {src: 2, dst: 3, port: reader}
+- {src: 3, dst: 4, port: v}
+- {src: 4, dst: 5, port: in}
+- {src: 4, dst: 6, port: x, component: points_r}
+- {src: 4, dst: 7, port: x}
+- {src: 7, dst: 8, port: x, component: det}
+- {src: 6, dst: 9, port: f}
+- {src: 8, dst: 9, port: a}
+- {src: 9, dst: 10, port: x}
+- {src: 5, dst: 0, port: scene}
+groups:
+- {id: 0, name: Null Points, members: [1, 2, 3, 4, 5], collapsed: false, parent: null}
+- {id: 1, name: Null Point Audio, members: [6, 7, 8, 9, 10], collapsed: false, parent: null}
+notes:
+- id: 0
+  title: README
+  position: [0, -320]
+  collapsed: false
+  body: |-
+    (Sonification) Null Point Notes plays the magnetic null points of a MAS corona run as a short melody: one note per null, in the order the finder reports them. A null is where the magnetic field vanishes; the Null Points node locates them in the B field by trilinear interpolation of the grid.
+
+    Low notes are nulls near the Sun and high notes are nulls far out (the radius sets the pitch, 220 to 880 Hz), and a note is louder for a stronger Jacobian determinant |det J|, with the weakest nulls still audible. The Plot shows the same nulls as spheres colored by type.
+
+    To listen (the sonification feature switch must be on), open the Audio pane, pick the Speaker, and press Play. Change the Notes node's note_duration and spacing to speed the melody up or slow it down.
+
+    Built from: Groups ▸ Stock ▸ Fields ▸ Null Points; Groups ▸ Stock ▸ Sonification ▸ Note Sequence.
+- id: 1
+  title: Null Points
+  body: The B field of a MAS corona run, searched for magnetic null points and drawn as spheres colored by type.
+  collapsed: true
+  group: 0
+- id: 2
+  title: Null Point Audio
+  body: One note per null; radius sets the pitch and the Jacobian determinant magnitude sets the loudness.
+  collapsed: true
+  group: 1
+camera: null
+plotter: 0

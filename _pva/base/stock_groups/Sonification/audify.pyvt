@@ -1,0 +1,15 @@
+version: 1.12.0
+name: Audify
+nodes:
+- type: Audify
+  title: Audify
+  position: [0, 0]
+  ports: {inputs: left, outputs: right}
+- type: Speaker
+  title: Speaker
+  position: [300, 0]
+  ports: {inputs: left, outputs: right}
+edges:
+- {src: 0, dst: 1, port: x}
+groups: []
+notes: []

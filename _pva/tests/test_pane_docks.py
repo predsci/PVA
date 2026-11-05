@@ -7,12 +7,14 @@ fixture; never import ``_pva.app`` or pyvista here)."""
 
 from __future__ import annotations
 
+from PySide6.QtCore import QEvent
+
 from _pva.base import Graph
 from _pva.base.layout import LAYOUT_VERSION
 from _pva.models.graph import GraphModel
 from _pva.models.metrics import MetricsModel
 from _pva.models.terminal import TerminalModel
-from _pva.views.pane_docks import PANE_KEYS, PANE_TITLES
+from _pva.views.pane_docks import PANE_KEYS, PANE_TITLES, active_pane_keys
 
 
 def _build(_offscreen_qapp):
@@ -92,14 +94,132 @@ class TestCameraTabKwargs:
         _close(window, offscreen_qapp)
 
 
+class TestSetPaneEnabled:
+    """The optional Audio pane is added and removed at runtime."""
+
+    def test_enabling_adds_a_sixth_dock_tabified_with_metrics(
+        self, offscreen_qapp
+    ) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        assert "audio" not in docks.docks
+        docks.set_pane_enabled("audio", True)
+        assert tuple(docks.docks) == PANE_KEYS
+        assert len(docks.docks) == 6
+        audio = docks.docks["audio"]
+        assert docks.audio_pane is not None
+        assert audio.widget() is docks.audio_pane
+        metrics = docks.docks["metrics"]
+        assert audio in window.tabifiedDockWidgets(metrics)
+        assert set(window.tabifiedDockWidgets(metrics)) == {
+            docks.docks["canvas"],
+            docks.docks["camera"],
+            audio,
+        }
+        _close(window, offscreen_qapp)
+
+    def test_disabling_removes_the_dock_and_stops_playback(
+        self, offscreen_qapp, monkeypatch
+    ) -> None:
+        from _pva.views.audio_pane import AudioPane
+
+        stopped: list[bool] = []
+        original = AudioPane.stop
+        monkeypatch.setattr(
+            AudioPane, "stop", lambda self: (stopped.append(True), original(self))
+        )
+        docks, window, _view = _build(offscreen_qapp)
+        docks.set_pane_enabled("audio", True)
+        audio = docks.docks["audio"]
+        docks.set_pane_enabled("audio", False)
+        assert "audio" not in docks.docks
+        assert docks.audio_pane is None
+        assert stopped == [True]
+        offscreen_qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert audio not in window.findChildren(type(audio))
+        assert tuple(docks.docks) == active_pane_keys()
+        _close(window, offscreen_qapp)
+
+    def test_idempotent(self, offscreen_qapp) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        docks.set_pane_enabled("audio", False)
+        assert len(docks.docks) == 5
+        docks.set_pane_enabled("audio", True)
+        first = docks.docks["audio"]
+        docks.set_pane_enabled("audio", True)
+        assert docks.docks["audio"] is first
+        assert len(docks.docks) == 6
+        _close(window, offscreen_qapp)
+
+    def test_a_pane_added_later_follows_the_graph_model(self, offscreen_qapp) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        fresh = GraphModel(Graph())
+        docks.rebind(fresh, MetricsModel(Graph()))
+        docks.set_pane_enabled("audio", True)
+        assert docks.audio_pane._graph_model is fresh
+        _close(window, offscreen_qapp)
+
+    def test_a_saved_slot_is_reused_when_enabled(self, offscreen_qapp) -> None:
+        from PySide6.QtCore import Qt
+
+        # A layout saved with Audio standing alone, restored into a
+        # window that launched without it: enabling the pane takes the
+        # saved slot instead of joining the Metrics tab group.
+        docks, window, _view = _build(offscreen_qapp)
+        docks.set_pane_enabled("audio", True)
+        audio = docks.docks["audio"]
+        window.removeDockWidget(audio)
+        window.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, audio)
+        audio.show()
+        window.resize(1200, 800)
+        window.show()
+        offscreen_qapp.processEvents()
+        state = window.saveState(LAYOUT_VERSION)
+        _close(window, offscreen_qapp)
+
+        docks, window, _view = _build(offscreen_qapp)
+        window.resize(1200, 800)
+        window.show()
+        offscreen_qapp.processEvents()
+        assert window.restoreState(state, LAYOUT_VERSION)
+        docks.set_pane_enabled("audio", True)
+        audio = docks.docks["audio"]
+        assert audio not in window.tabifiedDockWidgets(docks.docks["metrics"])
+        _close(window, offscreen_qapp)
+
+    def test_required_panes_are_not_optional(self, offscreen_qapp) -> None:
+        import pytest
+
+        docks, window, _view = _build(offscreen_qapp)
+        with pytest.raises(KeyError):
+            docks.set_pane_enabled("terminal", False)
+        _close(window, offscreen_qapp)
+
+
 class TestDefaultLayout:
     """Parameters | Terminal | one tab group [Metrics, Canvas, Camera]
     (Metrics current) -- the default arrangement (plan "Verified
     facts")."""
 
-    def test_keys_match_pane_keys(self, offscreen_qapp) -> None:
+    def test_keys_match_active_pane_keys(self, offscreen_qapp) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        assert tuple(docks.docks) == active_pane_keys()
+        _close(window, offscreen_qapp)
+
+    def test_audio_pane_absent_by_default(self, offscreen_qapp) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        assert len(docks.docks) == 5
+        assert "audio" not in docks.docks
+        assert docks.audio_pane is None
+        _close(window, offscreen_qapp)
+
+    def test_audio_pane_present_with_the_feature(
+        self, offscreen_qapp, sonification
+    ) -> None:
         docks, window, _view = _build(offscreen_qapp)
         assert tuple(docks.docks) == PANE_KEYS
+        assert len(docks.docks) == 6
+        assert docks.audio_pane is not None
+        assert docks.docks["audio"].widget() is docks.audio_pane
         _close(window, offscreen_qapp)
 
     def test_every_dock_starts_in_the_bottom_area(self, offscreen_qapp) -> None:
@@ -116,6 +236,17 @@ class TestDefaultLayout:
         canvas = docks.docks["canvas"]
         camera = docks.docks["camera"]
         assert set(window.tabifiedDockWidgets(metrics)) == {canvas, camera}
+        _close(window, offscreen_qapp)
+
+    def test_audio_joins_the_tab_group_with_the_feature(
+        self, offscreen_qapp, sonification
+    ) -> None:
+        docks, window, _view = _build(offscreen_qapp)
+        metrics = docks.docks["metrics"]
+        canvas = docks.docks["canvas"]
+        camera = docks.docks["camera"]
+        audio = docks.docks["audio"]
+        assert set(window.tabifiedDockWidgets(metrics)) == {canvas, camera, audio}
         _close(window, offscreen_qapp)
 
     def test_parameters_is_not_tabified(self, offscreen_qapp) -> None:
@@ -393,7 +524,7 @@ class TestReturnToTabs:
         offscreen_qapp.processEvents()
         offscreen_qapp.processEvents()
 
-        for key in PANE_KEYS:
+        for key in active_pane_keys():
             docks.docks[key].close()
             offscreen_qapp.processEvents()
             assert not docks.docks[key].isHidden(), key

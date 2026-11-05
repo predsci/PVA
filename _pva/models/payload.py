@@ -29,6 +29,7 @@ from dataclasses import replace
 
 from astropy import units as u
 
+from ..base.audio import AudioSignal
 from ..base.dataset import (
     POINT_COMPONENTS,
     SCALE_COMPONENTS,
@@ -220,6 +221,19 @@ def _number_summary(n: Number) -> PayloadSummary:
     )
 
 
+def _audio_summary(a: AudioSignal) -> PayloadSummary:
+    channels = "mono" if a.channels == 1 else "stereo"
+    voices = f"{a.n_voices} voices · " if a.voices else ""
+    return PayloadSummary(
+        kind="audio",
+        caption=f"audio · {voices}{channels} · {a.duration:.2f} s @ {a.sample_rate} Hz",
+        shape=tuple(a.shape),
+        dtype="float32",
+        unit="",
+        nbytes=a.nbytes,
+    )
+
+
 def summarize_payload(payload: object) -> PayloadSummary | None:
     """Describe ``payload`` for display, or ``None`` for a non-data
     payload (an ``Engine`` handle, a ``RenderSpec``, ``None``, a
@@ -255,6 +269,8 @@ def summarize_payload(payload: object) -> PayloadSummary | None:
         return _array_summary(payload)
     if isinstance(payload, Number):
         return _number_summary(payload)
+    if isinstance(payload, AudioSignal):
+        return _audio_summary(payload)
     return None
 
 

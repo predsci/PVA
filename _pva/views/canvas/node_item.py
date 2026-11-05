@@ -109,6 +109,7 @@ _PAYLOAD_CURRENCY: dict[str, str] = {
     "fieldlines": "dataset",
     "array": "primitive",
     "number": "primitive",
+    "audio": "primitive",
     #: A directory-set generator handle -- it lands on a wire as
     #: ``generator(reader)``, same as a single-file reader.
     "fileset": "generator",

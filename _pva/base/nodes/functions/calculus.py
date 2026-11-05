@@ -35,8 +35,8 @@ Vector algebra (separate node shapes): :class:`CrossNode` /
 grids (strict: exactly the three canonical ``VECTOR_COMPONENTS`` keys)
 sharing one aligned grid; dot yields a scalar variant (value array
 named ``dot``), cross yields a vector variant under the same canonical
-names, and magnitude yields a scalar variant (value array named
-``magnitude``) from its one vector input.  Component units must be
+names, and magnitude yields a scalar variant (its one value
+array, addressed as ``values``) from its one vector input.  Component units must be
 uniform within each input; a two-input op's output unit is the product
 of the two, and magnitude's is the components' own unit.
 :class:`NullPointsNode` locates magnetic null points in a vector-variant
@@ -613,8 +613,8 @@ class DotNode(_VectorAlgebraBase):
 )
 class MagnitudeNode(_VectorAlgebraBase):
     """Euclidean magnitude of a vector-variant grid: a scalar-variant
-    grid on ``v``'s own grid (value array named ``magnitude``), in the
-    unit of the components."""
+    grid on ``v``'s own grid (its one value array, addressed as
+    ``values``), in the unit of the components."""
 
     __slots__ = ()
 

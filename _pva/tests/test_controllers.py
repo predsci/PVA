@@ -36,6 +36,7 @@ from _pva.base.nodes.materializers import (
     launch_points_from,
 )
 from _pva.base.nodes.snapshot import SnapshotNode
+from _pva.base.nodes.sonification import SpeakerNode
 from _pva.base.arming import plotter_chords
 from _pva.base.nodes.accumulator import AccumulatorNode
 from _pva.base.nodes.holders import (
@@ -459,6 +460,31 @@ class TestDemandRoots:
         assert unconnected.id not in roots  # active but no connected ports
         assert unwired.id not in roots  # active + connected but no Plotter
         assert inactive.id not in roots
+
+    def test_speaker_roots(self, rig: Rig, sonification) -> None:
+        from _pva.base.audio import AudioSignal
+
+        snap = SnapshotNode(AudioSignal(np.zeros(100), 8000))
+        speaker = SpeakerNode()
+        off = SpeakerNode()
+        unwired = SpeakerNode()
+        rig.add(snap, speaker, off, unwired)
+        rig.model.connect(snap.id, speaker.id, "x")
+        rig.model.connect(snap.id, off.id, "x")
+        off.params.set("active", False)
+        roots = rig.scheduler.demand_roots()
+        assert speaker.id in roots  # no Plotter anywhere in the graph
+        assert off.id not in roots
+        assert unwired.id not in roots  # nothing to play yet
+
+    def test_speaker_is_not_a_root_without_the_feature(self, rig: Rig) -> None:
+        from _pva.base.audio import AudioSignal
+
+        snap = SnapshotNode(AudioSignal(np.zeros(100), 8000))
+        speaker = SpeakerNode()
+        rig.add(snap, speaker)
+        rig.model.connect(snap.id, speaker.id, "x")
+        assert speaker.id not in rig.scheduler.demand_roots()
 
     def test_auto_exporter_roots(self, rig: Rig) -> None:
         src, on, unwired, off = (

@@ -37,7 +37,7 @@ group is something the user does afterward, in the file system.
 
 File format (``.pyvt``, plain YAML, key order canonical)::
 
-    version: 1.11.1
+    version: 1.12.0
     name: MAS Reader
     nodes:
       - type: File
@@ -131,7 +131,7 @@ from .opacity_functions import (
     resolve,
 )
 from .paths import groups_dir
-from .registries import NODE_REGISTRY
+from .registries import NODE_REGISTRY, hidden_types
 from .session import (
     INTEGER_TWINS,
     TWIN_INTEGERS,
@@ -165,6 +165,8 @@ __all__ = [
     "load_template",
     "instantiate_template",
     "TemplateTree",
+    "template_node_types",
+    "template_offered",
     "scan_template_tree",
     "stock_groups_dir",
     "stock_groups",
@@ -1107,7 +1109,33 @@ class TemplateTree:
         yield from self.entries
 
 
-def scan_template_tree(root: PathLike) -> TemplateTree:
+def template_node_types(path: PathLike) -> tuple[str, ...]:
+    """The node type of every node in a ``.pyvt`` or ``.pyv`` file.
+
+    Raises
+    ------
+    SessionError
+        On an unreadable or malformed file.
+    """
+    source = Path(path)
+    try:
+        doc = yaml.safe_load(source.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise SessionError(f"cannot read template file {source}: {exc}") from exc
+    nodes = doc.get("nodes") if isinstance(doc, dict) else None
+    if not isinstance(nodes, list):
+        raise SessionError(f"template file {source} has no node list")
+    return tuple(
+        str(node["type"]) for node in nodes if isinstance(node, dict) and "type" in node
+    )
+
+
+def template_offered(path: PathLike) -> bool:
+    """Whether no node in the file belongs to a disabled feature."""
+    return not hidden_types(template_node_types(path))
+
+
+def scan_template_tree(root: PathLike, *, offered_only: bool = False) -> TemplateTree:
     """Recursively scan ``root`` into a :class:`TemplateTree`.
 
     Hidden names (a leading ``.``) and ``__pycache__`` are skipped;
@@ -1115,7 +1143,9 @@ def scan_template_tree(root: PathLike) -> TemplateTree:
     ``name`` -- a malformed file raises :class:`SessionError` exactly
     as :func:`load_template` does elsewhere).  A missing ``root``
     returns an empty tree (never an error -- nothing has been saved/
-    shipped there yet).
+    shipped there yet).  With ``offered_only``, a file using a node
+    type of a disabled feature is left out (:func:`template_offered`),
+    and so is a folder left with no entries anywhere below it.
     """
     directory = Path(root)
     if not directory.is_dir():
@@ -1126,8 +1156,13 @@ def scan_template_tree(root: PathLike) -> TemplateTree:
         if entry.name.startswith(".") or entry.name == "__pycache__":
             continue
         if entry.is_dir():
-            folders.append((entry.name, scan_template_tree(entry)))
+            subtree = scan_template_tree(entry, offered_only=offered_only)
+            if offered_only and subtree.is_empty:
+                continue
+            folders.append((entry.name, subtree))
         elif entry.suffix == TEMPLATE_EXTENSION:
+            if offered_only and not template_offered(entry):
+                continue
             entries.append((load_template(entry).name, entry))
     folders.sort(key=lambda item: item[0])
     entries.sort(key=lambda item: item[0])
@@ -1147,9 +1182,10 @@ def stock_groups() -> TemplateTree:
     """Stock groups shipped under ``_pva/base/stock_groups/``,
     as a nested :class:`TemplateTree`.
 
-    Located through :func:`stock_groups_dir`.
+    Located through :func:`stock_groups_dir`.  Groups using a node type
+    of a disabled feature are left out.
     """
-    return scan_template_tree(stock_groups_dir())
+    return scan_template_tree(stock_groups_dir(), offered_only=True)
 
 
 def user_groups(directory: PathLike | None = None) -> TemplateTree:

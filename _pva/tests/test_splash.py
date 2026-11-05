@@ -61,7 +61,11 @@ class TestDrawContents:
 
     def test_app_version_matches_pva_dunder_version(self):
         assert branding.app_version() == _pva.__version__
-        assert re.match(r"^\d+\.\d+\.\d+", branding.app_version())
+        assert re.fullmatch(r"\d+\.\d+\.\d+[a-z]?", branding.app_version())
+
+    def test_app_version_keeps_variant_suffix(self, monkeypatch):
+        monkeypatch.setattr(_pva, "__version__", "1.10.1s")
+        assert branding.app_version() == "1.10.1s"
 
 
 class TestCopyright:
