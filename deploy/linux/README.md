@@ -108,7 +108,7 @@ succeeded.
 
 `pyhdf` (pulled in by `psi-io[hdf4]`/`mapflpy[hdf4]`) has no Linux
 wheel on PyPI. The Dockerfile installs it from conda-forge *before*
-the pip step (`conda create -n pyvisual-apps-deploy python=3.13.9
+the pip step (`conda create -n pva-deploy python=3.13.9
 pyhdf`, then `conda env update ... -f environment.yml`), so pip sees
 `pyhdf` already satisfied — one code path for both arches, no HDF4
 source build. If conda-forge has no `pyhdf` build for the target
@@ -185,7 +185,7 @@ chmod +x PVA-<version>-<arch>.AppImage
 ## Tests
 
 ```sh
-conda run -n pyvisual-apps-dev python -m pytest deploy/tests -q
+conda run -n pva python -m pytest deploy/tests -q
 ```
 
 `test_linux_bundle_contains_data_payload` (in

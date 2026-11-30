@@ -24,10 +24,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY environment.yml /tmp/environment.yml
 RUN curl -fsSL -o /tmp/miniforge.sh https://github.com/conda-forge/miniforge/releases/latest/download/Miniforge3-Linux-$(uname -m).sh \
   && bash /tmp/miniforge.sh -b -p /opt/conda && rm /tmp/miniforge.sh \
-  && /opt/conda/bin/conda create -y -n pyvisual-apps-deploy python=3.13.9 pyhdf \
-  && /opt/conda/bin/conda env update -n pyvisual-apps-deploy -f /tmp/environment.yml \
+  && /opt/conda/bin/conda create -y -n pva-deploy python=3.13.9 pyhdf \
+  && /opt/conda/bin/conda env update -n pva-deploy -f /tmp/environment.yml \
   && /opt/conda/bin/conda clean -afy
-ENV PATH=/opt/conda/envs/pyvisual-apps-deploy/bin:/opt/conda/bin:$PATH \
+ENV PATH=/opt/conda/envs/pva-deploy/bin:/opt/conda/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 LIBGL_ALWAYS_SOFTWARE=1 QT_QPA_PLATFORM=
 # appimagetool (continuous tag; arch-named asset), extracted ahead of time
 # rather than run directly: its runtime stub is a static-PIE ELF that an

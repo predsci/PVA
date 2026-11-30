@@ -3,7 +3,7 @@
 Run explicitly (``pyproject.toml``'s ``testpaths`` is not modified for
 this pre-release deploy tooling)::
 
-    conda run -n pyvisual-apps-dev python -m pytest deploy/tests -q
+    conda run -n pva python -m pytest deploy/tests -q
 """
 
 from __future__ import annotations
@@ -189,7 +189,7 @@ def test_dry_run_reports_arch_env_subdir_and_dmg():
     assert result.returncode == 0, result.stderr
     assert "Arch:             x86_64" in result.stdout
     assert "Conda subdir:     osx-64" in result.stdout
-    expected_env = "pyvisual-apps-deploy" if HOST_ARCH == "x86_64" else "pyvisual-apps-deploy-x86_64"
+    expected_env = "pva-deploy" if HOST_ARCH == "x86_64" else "pva-deploy-x86_64"
     assert f"Conda env:        {expected_env}" in result.stdout
     expected_timeout = "180" if HOST_ARCH == "x86_64" else "900"
     assert f"Smoke timeout:    {expected_timeout}" in result.stdout
@@ -210,7 +210,7 @@ def test_dry_run_host_arch_uses_default_env_and_timeout():
     result = _run("--dry-run", "--skip-env")
     assert result.returncode == 0, result.stderr
     assert f"Arch:             {HOST_ARCH}" in result.stdout
-    assert "Conda env:        pyvisual-apps-deploy " in result.stdout
+    assert "Conda env:        pva-deploy " in result.stdout
     assert "Smoke timeout:    180" in result.stdout
     assert str(REPO_ROOT / "pva-deploy" / f"{HOST_ARCH}-macos15" / "dist") in result.stdout
     assert f"PVA-{_resolved_version()}-{HOST_ARCH}-macos15.dmg" in result.stdout
@@ -223,9 +223,9 @@ def test_dry_run_macos12_variant():
     result = _run("--dry-run", "--skip-env", "--variant", "macos12", "--arch", "x86_64")
     assert result.returncode == 0, result.stderr
     expected_env = (
-        "pyvisual-apps-deploy-macos12"
+        "pva-deploy-macos12"
         if HOST_ARCH == "x86_64"
-        else "pyvisual-apps-deploy-x86_64-macos12"
+        else "pva-deploy-x86_64-macos12"
     )
     assert f"Conda env:        {expected_env}" in result.stdout
     recipe_line = next(
