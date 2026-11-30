@@ -4,7 +4,7 @@ and ``deploy/.dockerignore``.
 Run explicitly (``pyproject.toml``'s ``testpaths`` is not modified for
 this pre-release deploy tooling)::
 
-    conda run -n pyvisual-apps-dev python -m pytest deploy/tests -q
+    conda run -n pva python -m pytest deploy/tests -q
 """
 
 from __future__ import annotations
@@ -91,7 +91,7 @@ def test_dockerfile_bakes_env_from_deploy_recipe():
     text = DOCKERFILE.read_text()
     assert "ARG BASE_IMAGE" in text
     assert "COPY environment.yml" in text
-    assert "pyvisual-apps-deploy" in text
+    assert "pva-deploy" in text
     assert "appimagetool" in text
     assert "xvfb" in text
 

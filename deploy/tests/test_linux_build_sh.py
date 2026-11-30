@@ -8,7 +8,7 @@ neither Docker nor the deploy conda env.
 Run explicitly (``pyproject.toml``'s ``testpaths`` is not modified for
 this pre-release deploy tooling)::
 
-    conda run -n pyvisual-apps-dev python -m pytest deploy/tests -q
+    conda run -n pva python -m pytest deploy/tests -q
 """
 
 from __future__ import annotations

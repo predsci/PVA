@@ -9,7 +9,7 @@
 #
 # Build with: ./deploy.sh (creates/updates this env automatically), or
 # directly: conda env create -f deploy/environment.yml
-name: pyvisual-apps-deploy
+name: pva-deploy
 channels:
   - conda-forge
 dependencies:

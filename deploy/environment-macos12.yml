@@ -14,7 +14,7 @@
 #
 # Build with: ./deploy.sh (creates/updates this env automatically), or
 # directly: conda env create -f deploy/environment-macos12.yml
-name: pyvisual-apps-deploy-macos12
+name: pva-deploy-macos12
 channels:
   - conda-forge
 dependencies:

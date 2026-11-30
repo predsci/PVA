@@ -6,7 +6,7 @@
 # Runs INSIDE the pva-linux-builder image (started by ../../deploy-linux.sh);
 # not meant to be run bare on a developer's Linux box, though it will work
 # there too provided pyinstaller/xvfb-run/appimagetool are on PATH and the
-# pyvisual-apps-deploy conda env (deploy/environment.yml) is active.
+# pva-deploy conda env (deploy/environment.yml) is active.
 #
 # Env vars:
 #   PVA_VERSION       required; app version stamped into the AppImage filename

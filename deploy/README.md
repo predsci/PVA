@@ -23,11 +23,11 @@ Qt whose wheels support macOS 12, while 6.10 and later need macOS 15.
 
 | variant  | PySide6 | `LSMinimumSystemVersion` | recipe                          | default conda env (host arch)  |
 |----------|---------|--------------------------|---------------------------------|--------------------------------|
-| macos15  | 6.11.1  | 15.0                     | `deploy/environment.yml`        | `pyvisual-apps-deploy`         |
-| macos12  | 6.9.3   | 12.0                     | `deploy/environment-macos12.yml`| `pyvisual-apps-deploy-macos12` |
+| macos15  | 6.11.1  | 15.0                     | `deploy/environment.yml`        | `pva-deploy`                   |
+| macos12  | 6.9.3   | 12.0                     | `deploy/environment-macos12.yml`| `pva-deploy-macos12`           |
 
 A foreign arch adds its arch before the variant suffix
-(`pyvisual-apps-deploy-x86_64`, `pyvisual-apps-deploy-x86_64-macos12`).
+(`pva-deploy-x86_64`, `pva-deploy-x86_64-macos12`).
 Both variants share the app name and bundle id, so a user installs one.
 
 Known legacy limitation: on the `-macos12` build, a Plotter tab dragged
@@ -70,8 +70,8 @@ matplotlib font-cache build, which alone can take minutes -- the smoke
 test's hang-safety ceiling defaults to 900s under Rosetta versus 180s
 on the host arch (`--smoke-timeout` overrides either).
 
-The conda env defaults to `pyvisual-apps-deploy` when building the host
-arch, or `pyvisual-apps-deploy-<arch>` for a foreign arch, each with a
+The conda env defaults to `pva-deploy` when building the host
+arch, or `pva-deploy-<arch>` for a foreign arch, each with a
 `-macos12` suffix for that variant (`--env` overrides this).
 
 The Audit phase runs between Build and Sign: it scans every Mach-O in
@@ -97,8 +97,8 @@ there are any.
                     installed (`softwareupdate --install-rosetta`).
 --variant NAME     macos15|macos12 (default: macos15); picks the Qt
                     build, recipe, and plist floor (see Variants)
---env NAME         conda env to build in (default pyvisual-apps-deploy
-                    on the host arch, pyvisual-apps-deploy-<arch>
+--env NAME         conda env to build in (default pva-deploy
+                    on the host arch, pva-deploy-<arch>
                     otherwise, plus a -macos12 suffix for that variant;
                     created/updated from the variant's recipe)
 --env-only         stop after the Environment phase (create/update the
@@ -268,7 +268,7 @@ Requires `PySide6` (present in every PVA conda env) and macOS's
 ## Tests
 
 ```sh
-conda run -n pyvisual-apps-dev python -m pytest deploy/tests -q
+conda run -n pva python -m pytest deploy/tests -q
 ```
 
 (`pyproject.toml`'s `testpaths` does not cover this pre-release deploy
@@ -289,8 +289,8 @@ the deploy env, install pytest there once (it is deliberately not part
 of `deploy/environment.yml`, and `pva.spec` excludes it from the bundle):
 
 ```sh
-conda install -n pyvisual-apps-deploy pytest -y
-conda run -n pyvisual-apps-deploy python -m pytest deploy/tests -q
+conda install -n pva-deploy pytest -y
+conda run -n pva-deploy python -m pytest deploy/tests -q
 ```
 
 ## Smoke test

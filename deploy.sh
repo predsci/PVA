@@ -14,8 +14,8 @@
 #                       (deploy/environment.yml); macos12 = PySide6 6.9.3,
 #                       LSMinimumSystemVersion 12.0
 #                       (deploy/environment-macos12.yml).
-#   --env NAME         conda env to build in (default pyvisual-apps-deploy
-#                       on the host arch, pyvisual-apps-deploy-<arch>
+#   --env NAME         conda env to build in (default pva-deploy
+#                       on the host arch, pva-deploy-<arch>
 #                       otherwise, plus a -macos12 suffix for that variant;
 #                       created/updated from the variant's recipe)
 #   --env-only         stop after the Environment phase (create/update the
@@ -162,8 +162,8 @@ Usage: ./deploy.sh [options]
                      (deploy/environment.yml); macos12 = PySide6 6.9.3,
                      LSMinimumSystemVersion 12.0
                      (deploy/environment-macos12.yml).
-  --env NAME         conda env to build in (default pyvisual-apps-deploy
-                     on the host arch, pyvisual-apps-deploy-<arch>
+  --env NAME         conda env to build in (default pva-deploy
+                     on the host arch, pva-deploy-<arch>
                      otherwise, plus a -macos12 suffix for that variant;
                      created/updated from the variant's recipe)
   --env-only         stop after the Environment phase (create/update the
@@ -281,16 +281,16 @@ _conda_subdir_for_arch() {
 }
 
 # (target arch, host arch, variant) -> default conda env name: the plain
-# name on the host arch (matches every existing env/build folder), an
+# name on the host arch (matches the pva-deploy* build folders), an
 # arch-suffixed name otherwise so a native and a foreign-arch env can
 # coexist, then the variant's suffix so each variant gets its own env.
 _default_env_for_arch() {
     local target="$1" host="$2" variant="$3" suffix
     suffix="$(_variant_env_suffix "${variant}")"
     if [[ "${target}" == "${host}" ]]; then
-        echo "pyvisual-apps-deploy${suffix}"
+        echo "pva-deploy${suffix}"
     else
-        echo "pyvisual-apps-deploy-${target}${suffix}"
+        echo "pva-deploy-${target}${suffix}"
     fi
 }
 

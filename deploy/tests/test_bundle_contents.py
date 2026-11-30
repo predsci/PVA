@@ -295,7 +295,7 @@ def test_env_recipes_differ_only_in_pyside6_pin():
     assert len(current) == len(legacy)
     differing = [(a, b) for a, b in zip(current, legacy) if a != b]
     assert differing == [
-        ("name: pyvisual-apps-deploy", "name: pyvisual-apps-deploy-macos12"),
+        ("name: pva-deploy", "name: pva-deploy-macos12"),
         ("    - pyside6==6.11.1", "    - pyside6==6.9.3"),
     ]
 
